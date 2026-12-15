@@ -265,6 +265,22 @@ class ApiV2Tests(unittest.TestCase):
             self.assertEqual(brief.status_code, 200, brief.text)
             self.assertEqual(client.get(f"/api/v1/tasks/{brief.json()['task_id']}", headers=bearer).status_code, 200)
 
+    def test_no_auth_tester_mode_bypasses_login_safely(self):
+        with patch.dict("os.environ", {"MAJELIS_NO_AUTH": "1"}):
+            with TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                sess = client.get("/api/session").json()
+                self.assertFalse(sess["setup_required"])
+                self.assertTrue(sess["authenticated"])
+                self.assertTrue(sess["no_auth_mode"])
+                self.assertEqual(client.get("/api/rooms").status_code, 200)
+                csrf = client.get("/api/csrf").json()["csrf_token"]
+                res = client.post(
+                    "/api/rooms",
+                    json={"name": "RuangTester", "seat_ids": ["muse"]},
+                    headers={**ORIGIN_IP, "X-CSRF-Token": csrf},
+                )
+                self.assertEqual(res.status_code, 200, res.text)
+
 
 if __name__ == "__main__":
     unittest.main()

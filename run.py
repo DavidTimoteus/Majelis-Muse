@@ -110,11 +110,25 @@ def rotate_key() -> None:
     print("Kunci diputar. Simpan secret.key.bak hanya sampai Anda memverifikasi akses penyedia.")
 
 
+def set_auth_mode(enabled: bool) -> None:
+    """Toggle local tester no-login mode via data/.no_auth."""
+    DATA.mkdir(parents=True, exist_ok=True)
+    flag = auth.NO_AUTH_FLAG
+    if enabled:
+        flag.unlink(missing_ok=True)
+        print("Mode login username & password DIAKTIFKAN kembali.")
+    else:
+        flag.write_text("no-auth tester mode\n", encoding="utf-8")
+        print("Mode tester TANPA LOGIN diaktifkan. Buka http://127.0.0.1:8765 langsung masuk workspace.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Majelis AI (loopback only)")
     parser.add_argument("--reset-password", action="store_true", help="Set a new owner password")
     parser.add_argument("--backup", action="store_true", help="Create a consistent SQLite snapshot")
     parser.add_argument("--rotate-key", action="store_true", help="Rotate the local AES-GCM master key")
+    parser.add_argument("--disable-auth", action="store_true", help="Matikan login (mode tester)")
+    parser.add_argument("--enable-auth", action="store_true", help="Aktifkan kembali login username & password")
     args = parser.parse_args()
     if args.reset_password:
         reset_password()
@@ -122,6 +136,10 @@ def main() -> None:
         backup()
     elif args.rotate_key:
         rotate_key()
+    elif args.disable_auth:
+        set_auth_mode(False)
+    elif args.enable_auth:
+        set_auth_mode(True)
     else:
         start()
 

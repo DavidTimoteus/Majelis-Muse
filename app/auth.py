@@ -10,8 +10,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import secrets
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Final
 
 from fastapi import HTTPException, Request, Response, status
@@ -26,6 +28,23 @@ LOGIN_ATTEMPT_WINDOW: Final[timedelta] = timedelta(minutes=15)
 SESSION_EXPIRE: Final[timedelta] = timedelta(hours=24)
 IDLE_TIMEOUT: Final[timedelta] = timedelta(hours=8)
 SESSION_COOKIE: Final[str] = "majelis_session"
+NO_AUTH_FLAG: Final[Path] = Path(__file__).parent.parent / "data" / ".no_auth"
+NO_AUTH_SESSION_ID: Final[str] = "local-no-auth"
+_NO_AUTH_CSRF_TOKEN: Final[str] = secrets.token_urlsafe(32)
+
+
+def is_no_auth_mode() -> bool:
+    """True when local tester no-login mode is enabled via env or data/.no_auth."""
+    env = os.environ.get("MAJELIS_NO_AUTH")
+    if env == "1":
+        return True
+    if env == "0":
+        return False
+    return NO_AUTH_FLAG.exists() and db.DB_FILE.resolve().parent == NO_AUTH_FLAG.resolve().parent
+
+
+def no_auth_csrf_token() -> str:
+    return _NO_AUTH_CSRF_TOKEN
 
 # OWASP minimum for scrypt: N=2^17, r=8, p=1 (~128 MiB). maxmem must exceed
 # 128*N*r = 128 MiB; 200 MiB leaves headroom for the derived key.
@@ -142,6 +161,13 @@ def _parse_time(value: str, fallback: datetime) -> datetime:
 
 def get_authenticated_session(request: Request) -> dict | None:
     """Return a valid session, enforcing absolute and idle expiry."""
+    if is_no_auth_mode():
+        return {
+            "session_id": NO_AUTH_SESSION_ID,
+            "user_id": 1,
+            "csrf_hash": csrf_hash(_NO_AUTH_CSRF_TOKEN),
+            "no_auth": True,
+        }
     session_id = get_session_id(request)
     if not session_id:
         return None

@@ -222,6 +222,8 @@ def _public_provider(row: dict | None) -> dict | None:
 
 
 def _csrf_for(session_id: str, conn) -> str:
+    if session_id == auth.NO_AUTH_SESSION_ID:
+        return auth.no_auth_csrf_token()
     token = _csrf_tokens.get(session_id)
     if token:
         return token
@@ -266,18 +268,20 @@ def health() -> dict[str, str]:
 
 @app.get("/api/session", tags=["auth"])
 def session_state(request: Request) -> dict:
+    no_auth = auth.is_no_auth_mode()
     with db.get_db() as conn:
-        setup_required = db.user_count(conn) == 0
+        setup_required = False if no_auth else (db.user_count(conn) == 0)
     session = auth.get_authenticated_session(request)
     display_name = ""
     if session:
         with db.get_db() as conn:
             row = conn.execute("SELECT display_name FROM users WHERE id = ?", (session["user_id"],)).fetchone()
-            display_name = str(row["display_name"]) if row else ""
+            display_name = str(row["display_name"]) if row else ("Pemilik (Tester)" if no_auth else "")
     return {
         "setup_required": setup_required,
         "authenticated": session is not None,
         "display_name": display_name,
+        "no_auth_mode": no_auth,
     }
 
 
