@@ -1,0 +1,22 @@
+# Runtime state and provider credentials
+data/
+*.db
+*.db-shm
+*.db-wal
+*.key
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/

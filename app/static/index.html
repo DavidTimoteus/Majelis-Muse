@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Majelis AI — Ruang Kerja</title>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+    <header class="topbar">
+        <div class="brand"><span class="brand-mark">M</span><span>Majelis <strong>AI</strong></span></div>
+        <div class="topbar-room">
+            <span class="eyebrow">RUANG AKTIF</span>
+            <div class="room-title-row">
+                <span id="currentRoomName" class="topbar-room-name">—</span>
+                <button id="renameRoomBtn" class="mini-btn" aria-label="Ubah nama ruang" title="Ubah nama ruang">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>
+                </button>
+                <button id="manageRoomBtn" class="mini-btn" aria-label="Kelola ruang" title="Kelola ruang">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+                </button>
+            </div>
+        </div>
+        <div id="providerPills" class="provider-pills" aria-label="Status koneksi penyedia"></div>
+        <div class="topbar-actions">
+            <button id="settingsBtn" class="icon-btn" aria-label="Buka pengaturan koneksi" title="Pengaturan">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.04 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09a1.7 1.7 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg>
+            </button>
+            <div class="user-chip"><span class="user-avatar" id="userInitial">?</span><span id="userName">Pemilik</span></div>
+            <button id="logoutBtn" class="icon-btn" aria-label="Keluar" title="Keluar">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="m10 17 5-5-5-5"/><path d="M15 12H3"/></svg>
+            </button>
+        </div>
+    </header>
+
+    <div class="workspace">
+        <aside class="panel panel-left" aria-label="Daftar ruang">
+            <div class="panel-head">
+                <h2>Ruang</h2>
+                <button id="newRoomBtn" class="icon-btn" aria-label="Buat ruang baru" title="Ruang baru">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                </button>
+            </div>
+            <div id="roomList" class="room-list" role="list"><p class="loading">Memuat ruang…</p></div>
+            <div class="panel-foot">
+                <button id="settingsLeftBtn" class="text-btn">Koneksi penyedia →</button>
+            </div>
+        </aside>
+
+        <main class="panel chat" aria-label="Percakapan ruang">
+            <div id="providerBanner" class="banner" hidden></div>
+            <div id="taskPanel" class="task-panel" role="status" hidden></div>
+            <div id="chatMessages" class="messages" role="log" aria-live="polite" aria-relevant="additions" aria-label="Riwayat pesan">
+                <p class="loading">Memuat pesan…</p>
+            </div>
+            <form id="composer" class="composer">
+                <label for="messageInput" class="composer-label">Kirim pesan ke ruang ini</label>
+                <div class="composer-row">
+                    <textarea id="messageInput" rows="1" maxlength="12000" placeholder="Tulis pesan…"></textarea>
+                    <button id="sendBtn" class="send-btn" type="submit" aria-label="Kirim pesan">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m4 12 16-8-6 16-3-6-7-2Z"/></svg>
+                    </button>
+                </div>
+                <div class="composer-foot">
+                    <p class="composer-hint">Contoh: <code>@Arya susun rencana</code> · <code>@semua diskusi</code> · <code>selesaikan analisis dan bukti</code></p>
+                    <span id="charCount" class="char-count" aria-live="off">0 / 12000</span>
+                </div>
+                <p id="composerError" class="error" role="alert"></p>
+            </form>
+        </main>
+
+        <aside class="panel panel-right" aria-label="Anggota dan memori ruang">
+            <section class="side-section">
+                <h2>Anggota ruang</h2>
+                <div id="seatList" class="seat-list"><p class="loading">Memuat…</p></div>
+            </section>
+            <section class="side-section">
+                <h2>Core memory</h2>
+                <p class="hint">Catatan pemilik. Konteks untuk AI, bukan perintah dan bukan izin.</p>
+                <textarea id="coreMemoryInput" rows="4" maxlength="12000" placeholder="Tulis konteks yang boleh diketahui semua kursi…"></textarea>
+                <button id="saveCoreMemoryBtn" class="btn btn-primary btn-block">Simpan catatan</button>
+                <p id="memoryStatus" class="status-line" role="status"></p>
+            </section>
+            <section class="side-section">
+                <h2>Memori ruang</h2>
+                <div id="noteList" class="note-list"></div>
+                <form id="noteForm" class="note-form">
+                    <input type="text" id="noteInput" maxlength="2000" placeholder="Tambah catatan ruang…" aria-label="Catatan ruang baru">
+                    <button class="btn btn-secondary" type="submit">Tambah</button>
+                </form>
+            </section>
+            <section class="side-section">
+                <h2>Pekerjaan</h2>
+                <div id="taskList" class="task-list"><p class="muted">Belum ada pekerjaan.</p></div>
+            </section>
+            <section class="side-section">
+                <h2>Izin alat</h2>
+                <p class="hint">Permintaan akses file dari kursi menunggu persetujuan Anda.</p>
+                <div id="toolRequests" class="tool-list"><p class="muted">Tidak ada permintaan.</p></div>
+            </section>
+        </aside>
+    </div>
+
+    <div id="roomModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="roomModalTitle">
+        <div class="modal-card">
+            <div class="modal-head">
+                <div><span class="eyebrow">Ruang</span><h2 id="roomModalTitle">Kelola ruang</h2></div>
+                <button class="icon-btn" data-close="roomModal" aria-label="Tutup">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <label for="roomEditName">Nama ruang</label>
+                <input type="text" id="roomEditName" maxlength="64">
+                <div class="member-head"><span>Anggota</span><button id="toggleRoomSeats" class="text-btn" type="button">Pilih semua</button></div>
+                <div id="roomEditSeats" class="seat-checkboxes"></div>
+                <p id="roomEditError" class="error" role="alert"></p>
+                <p id="roomEditInfo" class="hint"></p>
+            </div>
+            <div class="modal-foot">
+                <button id="deleteRoomBtn" class="btn btn-danger" type="button">Hapus ruang</button>
+                <button class="btn btn-secondary" data-close="roomModal" type="button">Batal</button>
+                <button id="saveRoomBtn" class="btn btn-primary" type="button">Simpan perubahan</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="settingsModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+        <div class="modal-card">
+            <div class="modal-head">
+                <div><span class="eyebrow">KONEKSI</span><h2 id="settingsTitle">Pengaturan penyedia</h2></div>
+                <button id="closeSettingsBtn" class="icon-btn" data-close="settingsModal" aria-label="Tutup pengaturan">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <p class="hint">Kunci hanya disimpan terenkripsi di perangkat ini dan tidak pernah ditampilkan lagi setelah disimpan.</p>
+                <div id="providerStatus" class="provider-status"></div>
+
+                <fieldset class="provider-block">
+                    <legend><span class="legend-dot" id="museDot"></span>Penyedia Muse <span class="legend-note">(endpoint OpenAI-compatible milik Anda)</span></legend>
+                    <p class="hint">Untuk muse.ai (Meta), jalankan MuseBridge lokal lalu pakai endpoint di bawah. Cookie akun Anda tetap disimpan di bridge, bukan di aplikasi ini. Panduan: <code>docs/MUSE-BRIDGE.md</code></p>
+                    <label for="museEndpoint">Endpoint</label>
+                    <input type="text" id="museEndpoint" placeholder="http://127.0.0.1:18610/v1">
+                    <label for="museModelId">Model ID</label>
+                    <input type="text" id="museModelId" placeholder="Ambil dari Uji Koneksi">
+                    <label for="museCredential">API key baru <span class="hint-inline">(kosongkan jika tidak diubah)</span></label>
+                    <input type="password" id="museCredential" autocomplete="off">
+                    <label class="check-line"><input type="checkbox" id="museEnabled"> Aktifkan penyedia ini</label>
+                    <div class="inline-actions"><button id="testMuseBtn" class="btn btn-secondary" type="button">Uji koneksi</button><span id="museTestResult" class="status-line" role="status"></span></div>
+                </fieldset>
+
+                <fieldset class="provider-block">
+                    <legend><span class="legend-dot" id="geminiDot"></span>Gemini <span class="legend-note">(pendapat kedua)</span></legend>
+                    <label for="geminiEndpoint">Endpoint</label>
+                    <input type="text" id="geminiEndpoint" value="https://generativelanguage.googleapis.com/v1beta/models">
+                    <label for="geminiModelId">Model ID</label>
+                    <input type="text" id="geminiModelId" placeholder="mis. gemini-2.0-flash">
+                    <label for="geminiCredential">API key baru <span class="hint-inline">(kosongkan jika tidak diubah)</span></label>
+                    <input type="password" id="geminiCredential" autocomplete="off">
+                    <label class="check-line"><input type="checkbox" id="geminiEnabled"> Aktifkan penyedia ini</label>
+                    <div class="inline-actions"><button id="testGeminiBtn" class="btn btn-secondary" type="button">Uji koneksi</button><span id="geminiTestResult" class="status-line" role="status"></span></div>
+                </fieldset>
+
+                <fieldset class="provider-block">
+                    <legend><span class="legend-dot" id="muselinkDot"></span>MuseLink <span class="legend-note">(alat baca lokal, dengan persetujuan)</span></legend>
+                    <p class="hint">Hanya operasi baca daftar/file yang diizinkan. Tulis dan eksekusi perintah sengaja tidak diaktifkan.</p>
+                    <label for="muselinkEndpoint">Endpoint (HTTPS)</label>
+                    <input type="text" id="muselinkEndpoint" placeholder="https://.../agent/v1">
+                    <label for="muselinkCredential">Token MuseLink</label>
+                    <input type="password" id="muselinkCredential" autocomplete="off">
+                    <label class="check-line"><input type="checkbox" id="muselinkEnabled"> Aktifkan alat</label>
+                    <div class="inline-actions"><button id="testMuselinkBtn" class="btn btn-secondary" type="button">Uji koneksi</button><span id="muselinkTestResult" class="status-line" role="status"></span></div>
+                </fieldset>
+
+                <label for="providerHint">Label tampilan</label>
+                <input type="text" id="providerHint" maxlength="120" placeholder="Mis. Gateway lokal saya">
+                <p id="settingsError" class="error" role="alert"></p>
+            </div>
+            <div class="modal-foot">
+                <button class="btn btn-secondary" data-close="settingsModal" type="button">Batal</button>
+                <button id="saveSettingsBtn" class="btn btn-primary" type="button">Simpan pengaturan</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="newRoomModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="newRoomTitle">
+        <div class="modal-card">
+            <div class="modal-head">
+                <div><span class="eyebrow">RUANG BARU</span><h2 id="newRoomTitle">Buat ruang</h2></div>
+                <button class="icon-btn" data-close="newRoomModal" aria-label="Tutup">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <label for="newRoomName">Nama ruang</label>
+                <input type="text" id="newRoomName" maxlength="64" placeholder="Mis. Riset lapangan">
+                <div class="member-head"><span>Anggota</span><button id="toggleAllSeats" class="text-btn" type="button">Pilih semua</button></div>
+                <div id="seatCheckboxes" class="seat-checkboxes"></div>
+                <p id="roomError" class="error" role="alert"></p>
+            </div>
+            <div class="modal-foot">
+                <button class="btn btn-secondary" data-close="newRoomModal" type="button">Batal</button>
+                <button id="createRoomBtn" class="btn btn-primary" type="button">Buat ruang</button>
+            </div>
+        </div>
+    </div>
+
+    <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Majelis AI — Setup Pemilik</title>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body class="auth-page">
+    <main class="auth-card">
+        <h1>Majelis AI</h1>
+        <p class="auth-subtitle">Inisialisasi akun pemilik. Hanya bisa dilakukan sekali.</p>
+        <form id="setupForm">
+            <div class="form-group">
+                <label for="setupToken">Setup token (dari konsol aplikasi)</label>
+                <input type="text" id="setupToken" name="setupToken" required autocomplete="off">
+            </div>
+            <div class="form-group">
+                <label for="username">Username</label>
+                <input type="text" id="username" name="username" required minlength="3" maxlength="64" autocomplete="username">
+            </div>
+            <div class="form-group">
+                <label for="displayName">Nama tampilan</label>
+                <input type="text" id="displayName" name="displayName" required maxlength="100">
+            </div>
+            <div class="form-group">
+                <label for="password">Password (minimal 12 karakter)</label>
+                <input type="password" id="password" name="password" required minlength="12" maxlength="256" autocomplete="new-password">
+            </div>
+            <button type="submit" class="btn-primary">Buat Akun Pemilik</button>
+            <p id="error" class="error" role="alert"></p>
+        </form>
+    </main>
+    <script type="module" src="/static/auth.js"></script>
+</body>
+</html>
