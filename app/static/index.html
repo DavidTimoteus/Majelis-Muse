@@ -3,282 +3,266 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Majelis AI — Ruang Kerja</title>
+    <title>Majelis Muse — Hub Penghubung Akun muse.ai</title>
     <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-    <header class="topbar">
-        <div class="brand"><span class="brand-mark">M</span><span>Majelis <strong>AI</strong></span></div>
-        <div class="topbar-room">
-            <span class="eyebrow">RUANG AKTIF</span>
-            <div class="room-title-row">
-                <span id="currentRoomName" class="topbar-room-name">—</span>
-                <button id="renameRoomBtn" class="mini-btn" aria-label="Ubah nama ruang" title="Ubah nama ruang">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>
+<div class="app">
+    <aside class="sidebar" aria-label="Daftar percakapan">
+        <header class="sidebar-head">
+            <div class="brand">
+                <span class="brand-dot">M</span>
+                <div>
+                    <strong>Majelis Muse</strong>
+                    <small>Hub Multi-Akun muse.ai</small>
+                </div>
+            </div>
+            <div class="head-actions">
+                <button id="newRoomBtn" class="icon-btn" type="button" title="Chat baru / Grup Muse" aria-label="Chat baru atau Grup Muse">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
                 </button>
-                <button id="manageRoomBtn" class="mini-btn" aria-label="Kelola ruang" title="Kelola ruang">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
-                </button>
-                <button id="scheduleBtn" class="mini-btn" aria-label="Jadwal diskusi" title="Jadwal diskusi">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                <button id="accountsBtn" class="icon-btn" type="button" title="Kelola Akun muse.ai" aria-label="Kelola Akun muse.ai">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.04 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09a1.7 1.7 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg>
                 </button>
             </div>
+        </header>
+        <div class="search-box">
+            <input id="roomSearch" type="search" placeholder="Cari room atau akun Muse…">
         </div>
-        <div id="providerPills" class="provider-pills" aria-label="Status koneksi penyedia"></div>
-        <div class="topbar-actions">
-            <button id="settingsBtn" class="icon-btn" aria-label="Buka pengaturan koneksi" title="Pengaturan">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.04 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09a1.7 1.7 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg>
+        <nav id="roomList" class="room-list"></nav>
+        <footer class="sidebar-foot">
+            <button id="statusBtn" class="status-btn" type="button">
+                <span id="statusDot" class="dot"></span>
+                <span id="statusText">Memuat akun Muse…</span>
             </button>
-            <div class="user-chip"><span class="user-avatar" id="userInitial">?</span><span id="userName">Pemilik</span></div>
-            <button id="logoutBtn" class="icon-btn" aria-label="Keluar" title="Keluar">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="m10 17 5-5-5-5"/><path d="M15 12H3"/></svg>
-            </button>
-        </div>
-    </header>
+        </footer>
+    </aside>
 
-    <div class="workspace">
-        <aside class="panel panel-left" aria-label="Daftar ruang">
-            <div class="panel-head">
-                <h2>Ruang</h2>
-                <button id="newRoomBtn" class="icon-btn" aria-label="Buat ruang baru" title="Ruang baru">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-                </button>
+    <main class="chat-pane">
+        <section id="emptyState" class="empty-state">
+            <div class="empty-card">
+                <h1>Penghubung Antar Akun muse.ai</h1>
+                <p>Hubungkan beberapa akun <strong>muse.ai</strong> milikmu di sini. Chat 1-on-1 atau gabungkan beberapa akun Muse ke dalam satu grup agar mereka saling berdiskusi dan estafet kerja.</p>
+                <div class="empty-actions">
+                    <button id="heroAddAccountBtn" class="btn primary" type="button">1. Tambah Akun muse.ai</button>
+                    <button id="heroNewRoomBtn" class="btn secondary" type="button">2. Buat Grup Penghubung</button>
+                </div>
             </div>
-            <div id="roomList" class="room-list" role="list"><p class="loading">Memuat ruang…</p></div>
-            <div class="panel-foot">
-                <button id="settingsLeftBtn" class="text-btn">Koneksi penyedia →</button>
-            </div>
-        </aside>
+        </section>
 
-        <main class="panel chat" aria-label="Percakapan ruang">
-            <div id="providerBanner" class="banner" hidden></div>
-            <div id="taskPanel" class="task-panel" role="status" hidden></div>
-            <div id="chatMessages" class="messages" role="log" aria-live="polite" aria-relevant="additions" aria-label="Riwayat pesan">
-                <p class="loading">Memuat pesan…</p>
-            </div>
+        <section id="chatView" class="chat-view" hidden>
+            <header class="chat-head">
+                <div class="chat-head-info">
+                    <h2 id="chatTitle">—</h2>
+                    <p id="chatSubtitle">—</p>
+                </div>
+                <div class="chat-head-actions">
+                    <span id="typingBadge" class="typing-badge" hidden>Sedang menjawab…</span>
+                    <button id="scheduleBtn" class="icon-btn" type="button" title="Jadwal diskusi" aria-label="Jadwal diskusi">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                    </button>
+                    <button id="roomSettingsBtn" class="icon-btn" type="button" title="Pengaturan room" aria-label="Pengaturan room">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
+                    </button>
+                </div>
+            </header>
+
+            <div id="messageList" class="messages" role="log" aria-live="polite"></div>
+
             <form id="composer" class="composer">
-                <label for="messageInput" class="composer-label">Kirim pesan ke ruang ini</label>
+                <div id="modeBar" class="mode-bar" hidden>
+                    <span class="mode-label">Mode Grup:</span>
+                    <button type="button" class="mode-pill" data-mode="discuss">Diskusi 2x</button>
+                    <button type="button" class="mode-pill" data-mode="relay">Estafet Relay</button>
+                    <button type="button" class="mode-pill" data-mode="all">Giliran 1x</button>
+                    <button type="button" class="mode-pill" data-mode="none">Manual @tag</button>
+                </div>
                 <div id="mentionMenu" class="mention-menu" hidden></div>
-                <div id="attachmentBar" class="attachment-bar" hidden></div>
+                <div id="attachTray" class="attach-tray" hidden></div>
                 <div class="composer-row">
-                    <input type="file" id="attachInput" hidden multiple>
-                    <button id="attachBtn" class="icon-btn" type="button" aria-label="Lampirkan file" title="Lampirkan file">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    <input id="fileInput" type="file" multiple hidden>
+                    <button id="attachBtn" class="icon-btn" type="button" title="Lampirkan gambar / file" aria-label="Lampirkan file">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                     </button>
-                    <textarea id="messageInput" rows="1" maxlength="12000" placeholder="Tulis pesan… (Enter kirim, Shift+Enter baris baru)"></textarea>
-                    <button id="sendBtn" class="send-btn" type="submit" aria-label="Kirim pesan">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m4 12 16-8-6 16-3-6-7-2Z"/></svg>
+                    <textarea id="composerInput" rows="1" maxlength="12000" placeholder="Ketik pesan… (@nama untuk panggil akun Muse tertentu, Enter kirim)"></textarea>
+                    <button id="stopBtn" class="icon-btn danger" type="button" title="Hentikan balasan" aria-label="Hentikan balasan" hidden>
+                        <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                    </button>
+                    <button id="sendBtn" class="send-btn" type="submit" title="Kirim" aria-label="Kirim pesan">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
                     </button>
                 </div>
-                <div class="composer-foot">
-                    <p class="composer-hint">Contoh: <code>@Arya susun rencana</code> · <code>@all diskusi 2 putaran</code> · <code>@semua panggil semua</code></p>
-                    <span id="charCount" class="char-count" aria-live="off">0 / 12000</span>
-                </div>
-                <p id="composerError" class="error" role="alert"></p>
+                <p id="composerError" class="error-line" role="alert"></p>
             </form>
-        </main>
+        </section>
+    </main>
+</div>
 
-        <aside class="panel panel-right" aria-label="Anggota dan memori ruang">
-            <section class="side-section">
-                <h2>Anggota ruang</h2>
-                <div id="seatList" class="seat-list"><p class="loading">Memuat…</p></div>
-            </section>
-            <section class="side-section">
-                <h2>Core memory</h2>
-                <p class="hint">Catatan pemilik. Konteks untuk AI, bukan perintah dan bukan izin.</p>
-                <textarea id="coreMemoryInput" rows="4" maxlength="12000" placeholder="Tulis konteks yang boleh diketahui semua kursi…"></textarea>
-                <button id="saveCoreMemoryBtn" class="btn btn-primary btn-block">Simpan catatan</button>
-                <p id="memoryStatus" class="status-line" role="status"></p>
-            </section>
-            <section class="side-section">
-                <h2>Memori ruang</h2>
-                <div id="noteList" class="note-list"></div>
-                <form id="noteForm" class="note-form">
-                    <input type="text" id="noteInput" maxlength="2000" placeholder="Tambah catatan ruang…" aria-label="Catatan ruang baru">
-                    <button class="btn btn-secondary" type="submit">Tambah</button>
-                </form>
-            </section>
-            <section class="side-section">
-                <h2>Pekerjaan</h2>
-                <div id="taskList" class="task-list"><p class="muted">Belum ada pekerjaan.</p></div>
-            </section>
-            <section class="side-section">
-                <h2>Izin alat</h2>
-                <p class="hint">Permintaan akses file dari kursi menunggu persetujuan Anda.</p>
-                <div id="toolRequests" class="tool-list"><p class="muted">Tidak ada permintaan.</p></div>
-            </section>
-        </aside>
-    </div>
-
-    <div id="roomModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="roomModalTitle">
-        <div class="modal-card">
-            <div class="modal-head">
-                <div><span class="eyebrow">Ruang</span><h2 id="roomModalTitle">Kelola ruang</h2></div>
-                <button class="icon-btn" data-close="roomModal" aria-label="Tutup">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
-                </button>
-            </div>
-            <div class="modal-body">
-                <label for="roomEditName">Nama ruang</label>
-                <input type="text" id="roomEditName" maxlength="64">
-                <label for="roomEditMode">Mode balasan otomatis</label>
-                <select id="roomEditMode">
-                    <option value="auto_pipeline">Alur kerja Majelis (otomatis)</option>
-                    <option value="discuss">Diskusi grup 2 putaran</option>
-                    <option value="all_once">Semua anggota 1 putaran</option>
-                    <option value="mentions_only">Hanya saat disebut @nama</option>
-                    <option value="default_seat">Kursi utama saja</option>
-                </select>
-                <div class="member-head"><span>Anggota</span><button id="toggleRoomSeats" class="text-btn" type="button">Pilih semua</button></div>
-                <div id="roomEditSeats" class="seat-checkboxes"></div>
-                <p id="roomEditError" class="error" role="alert"></p>
-                <p id="roomEditInfo" class="hint"></p>
-            </div>
-            <div class="modal-foot">
-                <button id="deleteRoomBtn" class="btn btn-danger" type="button">Hapus ruang</button>
-                <button class="btn btn-secondary" data-close="roomModal" type="button">Batal</button>
-                <button id="saveRoomBtn" class="btn btn-primary" type="button">Simpan perubahan</button>
-            </div>
+<!-- Modal 1: Kelola Akun muse.ai -->
+<div id="accountsModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="accountsTitle">
+    <div class="modal-card wide">
+        <div class="modal-head">
+            <div><span class="eyebrow">KONEKSI</span><h2 id="accountsTitle">Kelola Akun muse.ai</h2></div>
+            <button class="icon-btn" data-close="accountsModal" type="button" aria-label="Tutup">✕</button>
         </div>
-    </div>
+        <div class="modal-body">
+            <div id="accountList" class="account-list"></div>
 
-    <div id="settingsModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
-        <div class="modal-card">
-            <div class="modal-head">
-                <div><span class="eyebrow">KONEKSI</span><h2 id="settingsTitle">Pengaturan penyedia</h2></div>
-                <button id="closeSettingsBtn" class="icon-btn" data-close="settingsModal" aria-label="Tutup pengaturan">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
-                </button>
+            <div class="divider"></div>
+            <div class="tabs">
+                <button type="button" class="tab-btn active" data-tab="tabCookie">Tempel Cookie Muse</button>
+                <button type="button" class="tab-btn" data-tab="tabEmail">Auto-Login Email/OTP</button>
+                <button type="button" class="tab-btn" data-tab="tabExternal">AI Eksternal (Opsional)</button>
             </div>
-            <div class="modal-body">
-                <p class="hint">Kunci hanya disimpan terenkripsi di perangkat ini dan tidak pernah ditampilkan lagi setelah disimpan.</p>
-                <div id="providerStatus" class="provider-status"></div>
 
-                <fieldset class="provider-block">
-                    <legend><span class="legend-dot" id="museDot"></span>Penyedia Muse <span class="legend-note">(endpoint OpenAI-compatible milik Anda)</span></legend>
-                    <p class="hint">Untuk muse.ai (Meta), jalankan MuseBridge lokal lalu pakai endpoint di bawah. Cookie akun Anda tetap disimpan di bridge, bukan di aplikasi ini. Panduan: <code>docs/MUSE-BRIDGE.md</code></p>
-                    <label for="museEndpoint">Endpoint</label>
-                    <input type="text" id="museEndpoint" placeholder="http://127.0.0.1:18610/v1">
-                    <label for="museModelId">Model ID</label>
-                    <input type="text" id="museModelId" placeholder="Ambil dari Uji Koneksi">
-                    <label for="museCredential">API key baru <span class="hint-inline">(kosongkan jika tidak diubah)</span></label>
-                    <input type="password" id="museCredential" autocomplete="off">
-                    <label class="check-line"><input type="checkbox" id="museEnabled"> Aktifkan penyedia ini</label>
-                    <div class="inline-actions"><button id="testMuseBtn" class="btn btn-secondary" type="button">Uji koneksi</button><span id="museTestResult" class="status-line" role="status"></span></div>
-                </fieldset>
-
-                <fieldset class="provider-block">
-                    <legend><span class="legend-dot" id="geminiDot"></span>Gemini <span class="legend-note">(pendapat kedua)</span></legend>
-                    <label for="geminiEndpoint">Endpoint</label>
-                    <input type="text" id="geminiEndpoint" value="https://generativelanguage.googleapis.com/v1beta/models">
-                    <label for="geminiModelId">Model ID</label>
-                    <input type="text" id="geminiModelId" placeholder="mis. gemini-2.0-flash">
-                    <label for="geminiCredential">API key baru <span class="hint-inline">(kosongkan jika tidak diubah)</span></label>
-                    <input type="password" id="geminiCredential" autocomplete="off">
-                    <label class="check-line"><input type="checkbox" id="geminiEnabled"> Aktifkan penyedia ini</label>
-                    <div class="inline-actions"><button id="testGeminiBtn" class="btn btn-secondary" type="button">Uji koneksi</button><span id="geminiTestResult" class="status-line" role="status"></span></div>
-                </fieldset>
-
-                <fieldset class="provider-block">
-                    <legend><span class="legend-dot" id="muselinkDot"></span>MuseLink <span class="legend-note">(alat baca lokal, dengan persetujuan)</span></legend>
-                    <p class="hint">Hanya operasi baca daftar/file yang diizinkan. Tulis dan eksekusi perintah sengaja tidak diaktifkan.</p>
-                    <label for="muselinkEndpoint">Endpoint (HTTPS)</label>
-                    <input type="text" id="muselinkEndpoint" placeholder="https://.../agent/v1">
-                    <label for="muselinkCredential">Token MuseLink</label>
-                    <input type="password" id="muselinkCredential" autocomplete="off">
-                    <label class="check-line"><input type="checkbox" id="muselinkEnabled"> Aktifkan alat</label>
-                    <div class="inline-actions"><button id="testMuselinkBtn" class="btn btn-secondary" type="button">Uji koneksi</button><span id="muselinkTestResult" class="status-line" role="status"></span></div>
-                </fieldset>
-
-                <fieldset class="provider-block">
-                    <legend>Multi-Akun &amp; Muse Langsung (v2.0)</legend>
-                    <p class="hint">Tambahkan banyak akun Muse (tempel Cookie muse.ai langsung via protokol Noise), OpenAI-compatible (9Router/OpenRouter/NIM/Ollama), atau Gemini.</p>
-                    <div id="accountList" class="provider-status"></div>
-                    <label for="acctName">Nama akun</label>
-                    <input type="text" id="acctName" placeholder="Mis. Muse Utama / 9Router Lokal">
-                    <label for="acctKind">Jenis</label>
-                    <select id="acctKind">
-                        <option value="muse_direct">Muse Langsung (Cookie / Noise)</option>
-                        <option value="openai_compat">OpenAI-compatible (9Router / OpenRouter / NIM / Ollama)</option>
-                        <option value="gemini">Google Gemini</option>
-                    </select>
-                    <label for="acctEndpoint">Endpoint (kosongkan untuk Muse Langsung)</label>
-                    <input type="text" id="acctEndpoint" placeholder="http://127.0.0.1:20128/v1">
-                    <label for="acctModel">Model ID</label>
-                    <input type="text" id="acctModel" placeholder="mis. gpt-4o / gemini-2.5-flash">
-                    <label for="acctSecret">Cookie Muse (hatch_sess=...) atau API Key</label>
-                    <input type="password" id="acctSecret" autocomplete="off">
-                    <div class="inline-actions"><button id="addAccountBtn" class="btn btn-secondary" type="button">Tambah akun</button></div>
-                </fieldset>
-
-                <label for="providerHint">Label tampilan</label>
-                <input type="text" id="providerHint" maxlength="120" placeholder="Mis. Gateway lokal saya">
-                <p id="settingsError" class="error" role="alert"></p>
+            <div id="tabCookie" class="tab-pane active">
+                <label for="cName">Nama Akun Muse (dipakai untuk @tag)</label>
+                <input id="cName" type="text" placeholder="Mis. Muse-1 / Muse-Riset" maxlength="48">
+                <label for="cRole">Peran / Instruksi Singkat (opsional)</label>
+                <input id="cRole" type="text" placeholder="Mis. Fokus riset data dan validasi fakta">
+                <label for="cCookie">Cookie muse.ai (DevTools hatch_sess=..., JSON Cookie-Editor, atau cookies.txt)</label>
+                <textarea id="cCookie" rows="3" placeholder="hatch_sess=...; hatch_gw=...; datr=..."></textarea>
+                <label for="cProxy">Proxy Khusus Akun Ini (opsional)</label>
+                <input id="cProxy" type="text" placeholder="http://user:pass@host:port atau kosongkan">
+                <button id="saveCookieBtn" class="btn primary" type="button">Simpan Akun Muse</button>
             </div>
-            <div class="modal-foot">
-                <button class="btn btn-secondary" data-close="settingsModal" type="button">Batal</button>
-                <button id="saveSettingsBtn" class="btn btn-primary" type="button">Simpan pengaturan</button>
-            </div>
-        </div>
-    </div>
 
-    <div id="newRoomModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="newRoomTitle">
-        <div class="modal-card">
-            <div class="modal-head">
-                <div><span class="eyebrow">RUANG BARU</span><h2 id="newRoomTitle">Buat ruang</h2></div>
-                <button class="icon-btn" data-close="newRoomModal" aria-label="Tutup">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
-                </button>
-            </div>
-            <div class="modal-body">
-                <label for="newRoomName">Nama ruang</label>
-                <input type="text" id="newRoomName" maxlength="64" placeholder="Mis. Riset lapangan">
-                <div class="member-head"><span>Anggota</span><button id="toggleAllSeats" class="text-btn" type="button">Pilih semua</button></div>
-                <div id="seatCheckboxes" class="seat-checkboxes"></div>
-                <p id="roomError" class="error" role="alert"></p>
-            </div>
-            <div class="modal-foot">
-                <button class="btn btn-secondary" data-close="newRoomModal" type="button">Batal</button>
-                <button id="createRoomBtn" class="btn btn-primary" type="button">Buat ruang</button>
-            </div>
-        </div>
-    </div>
-
-    <div id="scheduleModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="scheduleModalTitle">
-        <div class="modal-card">
-            <div class="modal-head">
-                <div><span class="eyebrow">OTOMASI</span><h2 id="scheduleModalTitle">Jadwal diskusi ruang</h2></div>
-                <button class="icon-btn" data-close="scheduleModal" aria-label="Tutup">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
-                </button>
-            </div>
-            <div class="modal-body">
-                <div id="scheduleList" class="sched-list"></div>
-                <label for="schedName">Nama jadwal</label>
-                <input type="text" id="schedName" maxlength="80" placeholder="Mis. Ringkasan pagi">
-                <label for="schedPrompt">Pesan / prompt (pakai @all untuk diskusi 2 putaran)</label>
-                <textarea id="schedPrompt" rows="2" maxlength="4000" placeholder="@all tinjau prioritas hari ini"></textarea>
-                <label for="schedType">Pengulangan</label>
-                <select id="schedType">
-                    <option value="daily">Harian</option>
-                    <option value="weekdays">Hari kerja (Sen–Jum)</option>
-                    <option value="interval">Setiap N menit</option>
-                </select>
-                <div class="inline-actions">
-                    <input type="text" id="schedTime" value="09:00" placeholder="HH:MM" aria-label="Jam jadwal">
-                    <input type="number" id="schedInterval" value="60" min="1" max="1440" aria-label="Interval menit">
-                    <input type="text" id="schedWinStart" placeholder="Mulai (09:00)" aria-label="Jendela mulai">
-                    <input type="text" id="schedWinEnd" placeholder="Selesai (17:00)" aria-label="Jendela selesai">
+            <div id="tabEmail" class="tab-pane">
+                <label for="eName">Nama Akun Muse</label>
+                <input id="eName" type="text" placeholder="Mis. Muse-2" maxlength="48">
+                <label for="eRole">Peran / Instruksi Singkat (opsional)</label>
+                <input id="eRole" type="text" placeholder="Mis. Reviewer & penulis tajam">
+                <label for="eEmail">Email Akun muse.ai</label>
+                <div class="row-gap">
+                    <input id="eEmail" type="email" placeholder="nama@email.com">
+                    <button id="startLoginBtn" class="btn secondary" type="button">Kirim Kode OTP</button>
                 </div>
-                <p id="scheduleError" class="error" role="alert"></p>
+                <div id="otpBox" hidden>
+                    <label for="eCode">Kode Verifikasi 6 Digit / Password</label>
+                    <div class="row-gap">
+                        <input id="eCode" type="text" placeholder="Masukkan kode dari email">
+                        <button id="completeLoginBtn" class="btn primary" type="button">Selesaikan Login</button>
+                    </div>
+                </div>
             </div>
-            <div class="modal-foot">
-                <button class="btn btn-secondary" data-close="scheduleModal" type="button">Tutup</button>
-                <button id="saveScheduleBtn" class="btn btn-primary" type="button">Tambah jadwal</button>
+
+            <div id="tabExternal" class="tab-pane">
+                <label for="xKind">Jenis AI Eksternal</label>
+                <select id="xKind">
+                    <option value="openai">OpenAI-compatible (9Router / OpenRouter / NIM / Ollama)</option>
+                    <option value="gemini">Google Gemini</option>
+                </select>
+                <label for="xName">Nama Bot</label>
+                <input id="xName" type="text" placeholder="Mis. Gemini-2.5 / DeepSeek">
+                <label for="xEndpoint">Endpoint</label>
+                <input id="xEndpoint" type="text" placeholder="http://127.0.0.1:20128/v1 atau https://generativelanguage.googleapis.com/v1beta/models">
+                <label for="xModel">Model ID</label>
+                <input id="xModel" type="text" placeholder="mis. gemini-2.5-flash / gpt-4o">
+                <label for="xKey">API Key</label>
+                <input id="xKey" type="password" autocomplete="off">
+                <button id="saveExtBtn" class="btn primary" type="button">Simpan AI Eksternal</button>
             </div>
+
+            <p id="accountsMsg" class="status-line" role="status"></p>
         </div>
     </div>
+</div>
 
-    <script type="module" src="/static/app.js"></script>
+<!-- Modal 2: Buat Chat 1-on-1 / Grup Penghubung -->
+<div id="newRoomModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="newRoomTitle">
+    <div class="modal-card">
+        <div class="modal-head">
+            <div><span class="eyebrow">RUANG BARU</span><h2 id="newRoomTitle">Hubungkan Akun Muse</h2></div>
+            <button class="icon-btn" data-close="newRoomModal" type="button" aria-label="Tutup">✕</button>
+        </div>
+        <div class="modal-body">
+            <label for="rKind">Tipe Ruang</label>
+            <select id="rKind">
+                <option value="group">Grup Penghubung (2+ Akun Muse saling berdiskusi / estafet)</option>
+                <option value="direct">Chat 1-on-1 (langsung dengan 1 Akun Muse)</option>
+            </select>
+            <label for="rName">Nama Ruang</label>
+            <input id="rName" type="text" placeholder="Mis. Ruang Diskusi Muse 1 & 2" maxlength="64">
+            <div id="rModeWrap">
+                <label for="rMode">Mode Penghubung Grup</label>
+                <select id="rMode">
+                    <option value="discuss">Diskusi 2 Putaran (A → B → A → B, saling menanggapi)</option>
+                    <option value="relay">Estafet Relay (Output A diteruskan ke B → C)</option>
+                    <option value="all">Giliran 1 Putaran (semua jawab sekali berurutan)</option>
+                    <option value="none">Manual (hanya yang di-@tag yang menjawab)</option>
+                </select>
+            </div>
+            <label>Pilih Akun Muse yang Terhubung</label>
+            <div id="rMemberChecks" class="check-grid"></div>
+            <p id="newRoomErr" class="error-line" role="alert"></p>
+        </div>
+        <div class="modal-foot">
+            <button class="btn secondary" data-close="newRoomModal" type="button">Batal</button>
+            <button id="createRoomBtn" class="btn primary" type="button">Buat Ruang</button>
+        </div>
+    </div>
+</div>
+
+<!-- Modal 3: Pengaturan Room -->
+<div id="roomSettingsModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="roomSettingsTitle">
+    <div class="modal-card">
+        <div class="modal-head">
+            <div><span class="eyebrow">PENGATURAN</span><h2 id="roomSettingsTitle">Kelola Ruang</h2></div>
+            <button class="icon-btn" data-close="roomSettingsModal" type="button" aria-label="Tutup">✕</button>
+        </div>
+        <div class="modal-body">
+            <label for="editRoomName">Nama Ruang</label>
+            <input id="editRoomName" type="text" maxlength="64">
+            <label for="editRoomMode">Mode Penghubung</label>
+            <select id="editRoomMode">
+                <option value="discuss">Diskusi 2 Putaran</option>
+                <option value="relay">Estafet Relay</option>
+                <option value="all">Giliran 1 Putaran</option>
+                <option value="none">Manual @tag</option>
+            </select>
+            <label>Anggota Akun di Ruang Ini</label>
+            <div id="editMemberChecks" class="check-grid"></div>
+            <p id="editRoomErr" class="error-line" role="alert"></p>
+        </div>
+        <div class="modal-foot">
+            <button id="deleteRoomBtn" class="btn danger" type="button">Hapus Ruang</button>
+            <button class="btn secondary" data-close="roomSettingsModal" type="button">Batal</button>
+            <button id="saveRoomBtn" class="btn primary" type="button">Simpan</button>
+        </div>
+    </div>
+</div>
+
+<!-- Modal 4: Jadwal Diskusi -->
+<div id="scheduleModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="schedTitle">
+    <div class="modal-card">
+        <div class="modal-head">
+            <div><span class="eyebrow">OTOMASI</span><h2 id="schedTitle">Jadwal Diskusi Room</h2></div>
+            <button class="icon-btn" data-close="scheduleModal" type="button" aria-label="Tutup">✕</button>
+        </div>
+        <div class="modal-body">
+            <div id="schedList" class="sched-list"></div>
+            <label for="sName">Nama Jadwal</label>
+            <input id="sName" type="text" placeholder="Mis. Sinkronisasi Pagi">
+            <label for="sPrompt">Pesan Pemicu (mis. @all bahas progres hari ini)</label>
+            <textarea id="sPrompt" rows="2"></textarea>
+            <div class="row-gap">
+                <select id="sType">
+                    <option value="daily">Harian</option>
+                    <option value="weekdays">Senin–Jumat</option>
+                    <option value="interval">Tiap N Menit</option>
+                </select>
+                <input id="sTime" type="text" value="09:00" placeholder="HH:MM">
+                <input id="sInterval" type="number" value="60" min="1" max="1440">
+            </div>
+            <p id="schedErr" class="error-line" role="alert"></p>
+        </div>
+        <div class="modal-foot">
+            <button class="btn secondary" data-close="scheduleModal" type="button">Tutup</button>
+            <button id="saveSchedBtn" class="btn primary" type="button">Tambah Jadwal</button>
+        </div>
+    </div>
+</div>
+
+<script type="module" src="/static/app.js"></script>
 </body>
 </html>

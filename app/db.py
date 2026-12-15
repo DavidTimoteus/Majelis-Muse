@@ -1,0 +1,510 @@
+"""SQLite persistence for Majelis Muse — Multi-Account muse.ai Hub.
+
+Single-file WAL database (data/musehub.db). Secrets are stored strictly as
+AES-GCM ciphertext; plaintext credentials never touch this module.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Final, Iterator
+
+DB_FILE: Final[Path] = Path(__file__).parent.parent / "data" / "musehub.db"
+ACCOUNT_KINDS: Final[frozenset[str]] = frozenset({"muse", "openai", "gemini"})
+AUTO_MODES: Final[frozenset[str]] = frozenset({"none", "all", "discuss", "relay"})
+AVATAR_COLORS: Final[tuple[str, ...]] = (
+    "#6366f1", "#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#8b5cf6", "#ef4444", "#14b8a6",
+)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@contextmanager
+def get_db() -> Iterator[sqlite3.Connection]:
+    DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_FILE), timeout=10.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=10000")
+        yield conn
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with get_db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'muse',
+                role_prompt TEXT NOT NULL DEFAULT '',
+                endpoint TEXT NOT NULL DEFAULT '',
+                model_id TEXT NOT NULL DEFAULT '',
+                vm_id TEXT NOT NULL DEFAULT '',
+                proxy_url TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                encrypted_secret BLOB NOT NULL,
+                hint TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'idle',
+                last_error TEXT NOT NULL DEFAULT '',
+                last_checked_at TEXT,
+                color TEXT NOT NULL DEFAULT '#6366f1',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rooms (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'group',
+                auto_mode TEXT NOT NULL DEFAULT 'discuss',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS room_members (
+                room_id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                muse_session_id TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (room_id, account_id),
+                FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE,
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL,
+                sender_name TEXT NOT NULL,
+                sender_kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'done',
+                error_text TEXT NOT NULL DEFAULT '',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                storage_rel TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                prompt TEXT NOT NULL,
+                schedule_type TEXT NOT NULL DEFAULT 'daily',
+                time_hm TEXT NOT NULL DEFAULT '09:00',
+                interval_minutes INTEGER NOT NULL DEFAULT 60,
+                weekdays TEXT NOT NULL DEFAULT '1,2,3,4,5',
+                window_start TEXT NOT NULL DEFAULT '',
+                window_end TEXT NOT NULL DEFAULT '',
+                date_start TEXT NOT NULL DEFAULT '',
+                date_end TEXT NOT NULL DEFAULT '',
+                timezone TEXT NOT NULL DEFAULT 'Asia/Jakarta',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                next_run_at TEXT,
+                last_run_at TEXT,
+                last_status TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                run_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
+            CREATE INDEX IF NOT EXISTS idx_schedules_due ON scheduled_tasks(enabled, next_run_at);
+            """
+        )
+
+
+# ---------------------------------------------------------------------------
+# Accounts (muse.ai accounts + optional external AI)
+# ---------------------------------------------------------------------------
+
+
+def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> list[dict]:
+    cols = (
+        "*"
+        if include_secret
+        else "id, name, kind, role_prompt, endpoint, model_id, vm_id, proxy_url, "
+             "enabled, hint, status, last_error, last_checked_at, color, created_at, updated_at"
+    )
+    rows = conn.execute(f"SELECT {cols} FROM accounts ORDER BY kind='muse' DESC, created_at ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_account(conn: sqlite3.Connection, account_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def upsert_account(
+    conn: sqlite3.Connection,
+    *,
+    account_id: str | None,
+    name: str,
+    kind: str,
+    ciphertext: bytes,
+    role_prompt: str = "",
+    endpoint: str = "",
+    model_id: str = "",
+    vm_id: str = "",
+    proxy_url: str = "",
+    hint: str = "",
+    enabled: bool = True,
+    status: str = "idle",
+    color: str | None = None,
+) -> str:
+    aid = (account_id or f"{kind}-{uuid.uuid4().hex[:8]}").strip()
+    now = now_iso()
+    if not color:
+        count = int(conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
+        color = AVATAR_COLORS[count % len(AVATAR_COLORS)]
+    conn.execute(
+        """
+        INSERT INTO accounts
+            (id, name, kind, role_prompt, endpoint, model_id, vm_id, proxy_url,
+             enabled, encrypted_secret, hint, status, color, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            kind = excluded.kind,
+            role_prompt = excluded.role_prompt,
+            endpoint = excluded.endpoint,
+            model_id = excluded.model_id,
+            vm_id = CASE WHEN excluded.vm_id != '' THEN excluded.vm_id ELSE accounts.vm_id END,
+            proxy_url = excluded.proxy_url,
+            enabled = excluded.enabled,
+            encrypted_secret = excluded.encrypted_secret,
+            hint = excluded.hint,
+            status = excluded.status,
+            updated_at = excluded.updated_at
+        """,
+        (
+            aid, name.strip()[:48], kind, role_prompt.strip()[:3000], endpoint.strip()[:300],
+            model_id.strip()[:200], vm_id.strip()[:120], proxy_url.strip()[:300],
+            int(bool(enabled)), ciphertext, hint[:120], status[:40], color, now, now,
+        ),
+    )
+    return aid
+
+
+def set_account_status(
+    conn: sqlite3.Connection, account_id: str, status: str, *, error: str = "", vm_id: str | None = None
+) -> None:
+    if vm_id is not None:
+        conn.execute(
+            "UPDATE accounts SET status = ?, last_error = ?, vm_id = ?, last_checked_at = ? WHERE id = ?",
+            (status[:40], error[:300], vm_id[:120], now_iso(), account_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE accounts SET status = ?, last_error = ?, last_checked_at = ? WHERE id = ?",
+            (status[:40], error[:300], now_iso(), account_id),
+        )
+
+
+def delete_account(conn: sqlite3.Connection, account_id: str) -> bool:
+    cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+    return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Rooms & Members (1-on-1 and Multi-Account Groups)
+# ---------------------------------------------------------------------------
+
+
+def list_rooms(conn: sqlite3.Connection) -> list[dict]:
+    rooms = [
+        dict(r)
+        for r in conn.execute("SELECT * FROM rooms ORDER BY updated_at DESC, created_at DESC").fetchall()
+    ]
+    for room in rooms:
+        room["members"] = get_room_members(conn, room["id"])
+        last = conn.execute(
+            "SELECT sender_name, content, created_at FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT 1",
+            (room["id"],),
+        ).fetchone()
+        room["last_message"] = dict(last) if last else None
+    return rooms
+
+
+def get_room(conn: sqlite3.Connection, room_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+    if not row:
+        return None
+    data = dict(row)
+    data["members"] = get_room_members(conn, room_id)
+    return data
+
+
+def get_room_members(conn: sqlite3.Connection, room_id: str) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT a.id, a.name, a.kind, a.role_prompt, a.endpoint, a.model_id, a.vm_id,
+               a.proxy_url, a.enabled, a.status, a.color, rm.sort_order, rm.muse_session_id
+        FROM room_members rm JOIN accounts a ON a.id = rm.account_id
+        WHERE rm.room_id = ? ORDER BY rm.sort_order ASC, a.name ASC
+        """,
+        (room_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def find_direct_room(conn: sqlite3.Connection, account_id: str) -> dict | None:
+    row = conn.execute(
+        """
+        SELECT r.id FROM rooms r
+        JOIN room_members rm ON rm.room_id = r.id
+        WHERE r.kind = 'direct' AND rm.account_id = ?
+        LIMIT 1
+        """,
+        (account_id,),
+    ).fetchone()
+    return get_room(conn, row["id"]) if row else None
+
+
+def create_room(
+    conn: sqlite3.Connection, name: str, kind: str, member_ids: list[str], auto_mode: str = "discuss"
+) -> str:
+    rid = f"room-{uuid.uuid4().hex[:10]}"
+    now = now_iso()
+    mode = auto_mode if auto_mode in AUTO_MODES else "discuss"
+    conn.execute(
+        "INSERT INTO rooms (id, name, kind, auto_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (rid, name.strip()[:64], kind, mode, now, now),
+    )
+    for idx, aid in enumerate(member_ids):
+        conn.execute(
+            "INSERT OR IGNORE INTO room_members (room_id, account_id, sort_order) VALUES (?, ?, ?)",
+            (rid, aid, idx),
+        )
+    return rid
+
+
+def update_room(
+    conn: sqlite3.Connection,
+    room_id: str,
+    *,
+    name: str | None = None,
+    auto_mode: str | None = None,
+    member_ids: list[str] | None = None,
+) -> bool:
+    room = get_room(conn, room_id)
+    if not room:
+        return False
+    new_name = (name.strip()[:64] if name else room["name"])
+    new_mode = (auto_mode if auto_mode in AUTO_MODES else room["auto_mode"])
+    conn.execute(
+        "UPDATE rooms SET name = ?, auto_mode = ?, updated_at = ? WHERE id = ?",
+        (new_name, new_mode, now_iso(), room_id),
+    )
+    if member_ids is not None:
+        old_sessions = {m["id"]: m.get("muse_session_id", "") for m in room["members"]}
+        conn.execute("DELETE FROM room_members WHERE room_id = ?", (room_id,))
+        for idx, aid in enumerate(member_ids):
+            conn.execute(
+                "INSERT OR IGNORE INTO room_members (room_id, account_id, sort_order, muse_session_id) VALUES (?, ?, ?, ?)",
+                (room_id, aid, idx, old_sessions.get(aid, "")),
+            )
+    return True
+
+
+def set_member_muse_session(conn: sqlite3.Connection, room_id: str, account_id: str, session_id: str) -> None:
+    conn.execute(
+        "UPDATE room_members SET muse_session_id = ? WHERE room_id = ? AND account_id = ?",
+        (session_id[:120], room_id, account_id),
+    )
+
+
+def delete_room(conn: sqlite3.Connection, room_id: str) -> bool:
+    cur = conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
+    return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Messages & Attachments
+# ---------------------------------------------------------------------------
+
+
+def add_message(
+    conn: sqlite3.Connection,
+    room_id: str,
+    sender_id: str,
+    sender_name: str,
+    sender_kind: str,
+    content: str,
+    *,
+    status: str = "done",
+    error_text: str = "",
+    attachments: list[dict] | None = None,
+) -> dict:
+    now = now_iso()
+    att_json = json.dumps(attachments or [], ensure_ascii=False)
+    cur = conn.execute(
+        """
+        INSERT INTO messages
+            (room_id, sender_id, sender_name, sender_kind, content, status, error_text, attachments_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (room_id, sender_id, sender_name[:64], sender_kind, content, status, error_text[:400], att_json, now),
+    )
+    conn.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (now, room_id))
+    return get_message(conn, int(cur.lastrowid or 0)) or {}
+
+
+def update_message(
+    conn: sqlite3.Connection,
+    msg_id: int,
+    *,
+    content: str | None = None,
+    status: str | None = None,
+    error_text: str | None = None,
+    attachments: list[dict] | None = None,
+) -> dict | None:
+    row = get_message(conn, msg_id)
+    if not row:
+        return None
+    new_content = row["content"] if content is None else content
+    new_status = row["status"] if status is None else status
+    new_error = row["error_text"] if error_text is None else error_text[:400]
+    new_att = row["attachments_json"] if attachments is None else json.dumps(attachments, ensure_ascii=False)
+    conn.execute(
+        "UPDATE messages SET content = ?, status = ?, error_text = ?, attachments_json = ? WHERE id = ?",
+        (new_content, new_status, new_error, new_att, msg_id),
+    )
+    return get_message(conn, msg_id)
+
+
+def get_message(conn: sqlite3.Connection, msg_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+    if not row:
+        return None
+    d = dict(row)
+    d["attachments"] = json.loads(d.get("attachments_json") or "[]")
+    return d
+
+
+def list_messages(conn: sqlite3.Connection, room_id: str, limit: int = 80, after_id: int | None = None) -> list[dict]:
+    if after_id is not None:
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE room_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+            (room_id, after_id, min(max(limit, 1), 300)),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM (SELECT * FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            (room_id, min(max(limit, 1), 300)),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["attachments"] = json.loads(d.get("attachments_json") or "[]")
+        out.append(d)
+    return out
+
+
+def add_attachment(conn: sqlite3.Connection, room_id: str, meta: dict) -> dict:
+    conn.execute(
+        """
+        INSERT INTO attachments (id, room_id, filename, mime_type, size_bytes, storage_rel, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (meta["id"], room_id, meta["filename"], meta["mime_type"], meta["size_bytes"], meta["storage_rel"], now_iso()),
+    )
+    return {**meta, "url": f"/api/media/{meta['id']}"}
+
+
+def get_attachment(conn: sqlite3.Connection, att_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM attachments WHERE id = ?", (att_id,)).fetchone()
+    return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Schedules & KV
+# ---------------------------------------------------------------------------
+
+
+def list_schedules(conn: sqlite3.Connection, room_id: str | None = None) -> list[dict]:
+    if room_id:
+        rows = conn.execute("SELECT * FROM scheduled_tasks WHERE room_id = ? ORDER BY id DESC", (room_id,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM scheduled_tasks ORDER BY id DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_schedule(conn: sqlite3.Connection, sid: int) -> dict | None:
+    row = conn.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (sid,)).fetchone()
+    return dict(row) if row else None
+
+
+def create_schedule(conn: sqlite3.Connection, fields: dict) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO scheduled_tasks
+            (room_id, name, prompt, schedule_type, time_hm, interval_minutes, weekdays,
+             window_start, window_end, date_start, date_end, timezone, enabled, next_run_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            fields["room_id"], fields.get("name", "")[:80], fields["prompt"][:4000],
+            fields["schedule_type"], fields.get("time_hm", "09:00"),
+            int(fields.get("interval_minutes", 60)), fields.get("weekdays", "1,2,3,4,5"),
+            fields.get("window_start", ""), fields.get("window_end", ""),
+            fields.get("date_start", ""), fields.get("date_end", ""),
+            fields.get("timezone", "Asia/Jakarta"), int(bool(fields.get("enabled", True))),
+            fields.get("next_run_at"), now_iso(),
+        ),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def delete_schedule(conn: sqlite3.Connection, sid: int) -> bool:
+    return conn.execute("DELETE FROM scheduled_tasks WHERE id = ?", (sid,)).rowcount > 0
+
+
+def claim_due_schedule(conn: sqlite3.Connection, sid: int, expected_next: str, new_next: str | None) -> bool:
+    cur = conn.execute(
+        """
+        UPDATE scheduled_tasks
+        SET next_run_at = ?, last_run_at = ?, run_count = run_count + 1,
+            enabled = CASE WHEN ? IS NULL THEN 0 ELSE enabled END
+        WHERE id = ? AND enabled = 1 AND next_run_at = ?
+        """,
+        (new_next, now_iso(), new_next, sid, expected_next),
+    )
+    return cur.rowcount == 1
+
+
+def record_schedule_result(conn: sqlite3.Connection, sid: int, status: str, error: str = "") -> None:
+    conn.execute(
+        "UPDATE scheduled_tasks SET last_status = ?, last_error = ? WHERE id = ?",
+        (status[:32], error[:120], sid),
+    )
