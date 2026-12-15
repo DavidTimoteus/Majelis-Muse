@@ -19,6 +19,9 @@
                 <button id="manageRoomBtn" class="mini-btn" aria-label="Kelola ruang" title="Kelola ruang">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
                 </button>
+                <button id="scheduleBtn" class="mini-btn" aria-label="Jadwal diskusi" title="Jadwal diskusi">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                </button>
             </div>
         </div>
         <div id="providerPills" class="provider-pills" aria-label="Status koneksi penyedia"></div>
@@ -55,14 +58,20 @@
             </div>
             <form id="composer" class="composer">
                 <label for="messageInput" class="composer-label">Kirim pesan ke ruang ini</label>
+                <div id="mentionMenu" class="mention-menu" hidden></div>
+                <div id="attachmentBar" class="attachment-bar" hidden></div>
                 <div class="composer-row">
-                    <textarea id="messageInput" rows="1" maxlength="12000" placeholder="Tulis pesan…"></textarea>
+                    <input type="file" id="attachInput" hidden multiple>
+                    <button id="attachBtn" class="icon-btn" type="button" aria-label="Lampirkan file" title="Lampirkan file">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    </button>
+                    <textarea id="messageInput" rows="1" maxlength="12000" placeholder="Tulis pesan… (Enter kirim, Shift+Enter baris baru)"></textarea>
                     <button id="sendBtn" class="send-btn" type="submit" aria-label="Kirim pesan">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m4 12 16-8-6 16-3-6-7-2Z"/></svg>
                     </button>
                 </div>
                 <div class="composer-foot">
-                    <p class="composer-hint">Contoh: <code>@Arya susun rencana</code> · <code>@semua diskusi</code> · <code>selesaikan analisis dan bukti</code></p>
+                    <p class="composer-hint">Contoh: <code>@Arya susun rencana</code> · <code>@all diskusi 2 putaran</code> · <code>@semua panggil semua</code></p>
                     <span id="charCount" class="char-count" aria-live="off">0 / 12000</span>
                 </div>
                 <p id="composerError" class="error" role="alert"></p>
@@ -112,6 +121,14 @@
             <div class="modal-body">
                 <label for="roomEditName">Nama ruang</label>
                 <input type="text" id="roomEditName" maxlength="64">
+                <label for="roomEditMode">Mode balasan otomatis</label>
+                <select id="roomEditMode">
+                    <option value="auto_pipeline">Alur kerja Majelis (otomatis)</option>
+                    <option value="discuss">Diskusi grup 2 putaran</option>
+                    <option value="all_once">Semua anggota 1 putaran</option>
+                    <option value="mentions_only">Hanya saat disebut @nama</option>
+                    <option value="default_seat">Kursi utama saja</option>
+                </select>
                 <div class="member-head"><span>Anggota</span><button id="toggleRoomSeats" class="text-btn" type="button">Pilih semua</button></div>
                 <div id="roomEditSeats" class="seat-checkboxes"></div>
                 <p id="roomEditError" class="error" role="alert"></p>
@@ -173,6 +190,27 @@
                     <div class="inline-actions"><button id="testMuselinkBtn" class="btn btn-secondary" type="button">Uji koneksi</button><span id="muselinkTestResult" class="status-line" role="status"></span></div>
                 </fieldset>
 
+                <fieldset class="provider-block">
+                    <legend>Multi-Akun &amp; Muse Langsung (v2.0)</legend>
+                    <p class="hint">Tambahkan banyak akun Muse (tempel Cookie muse.ai langsung via protokol Noise), OpenAI-compatible (9Router/OpenRouter/NIM/Ollama), atau Gemini.</p>
+                    <div id="accountList" class="provider-status"></div>
+                    <label for="acctName">Nama akun</label>
+                    <input type="text" id="acctName" placeholder="Mis. Muse Utama / 9Router Lokal">
+                    <label for="acctKind">Jenis</label>
+                    <select id="acctKind">
+                        <option value="muse_direct">Muse Langsung (Cookie / Noise)</option>
+                        <option value="openai_compat">OpenAI-compatible (9Router / OpenRouter / NIM / Ollama)</option>
+                        <option value="gemini">Google Gemini</option>
+                    </select>
+                    <label for="acctEndpoint">Endpoint (kosongkan untuk Muse Langsung)</label>
+                    <input type="text" id="acctEndpoint" placeholder="http://127.0.0.1:20128/v1">
+                    <label for="acctModel">Model ID</label>
+                    <input type="text" id="acctModel" placeholder="mis. gpt-4o / gemini-2.5-flash">
+                    <label for="acctSecret">Cookie Muse (hatch_sess=...) atau API Key</label>
+                    <input type="password" id="acctSecret" autocomplete="off">
+                    <div class="inline-actions"><button id="addAccountBtn" class="btn btn-secondary" type="button">Tambah akun</button></div>
+                </fieldset>
+
                 <label for="providerHint">Label tampilan</label>
                 <input type="text" id="providerHint" maxlength="120" placeholder="Mis. Gateway lokal saya">
                 <p id="settingsError" class="error" role="alert"></p>
@@ -202,6 +240,41 @@
             <div class="modal-foot">
                 <button class="btn btn-secondary" data-close="newRoomModal" type="button">Batal</button>
                 <button id="createRoomBtn" class="btn btn-primary" type="button">Buat ruang</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="scheduleModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="scheduleModalTitle">
+        <div class="modal-card">
+            <div class="modal-head">
+                <div><span class="eyebrow">OTOMASI</span><h2 id="scheduleModalTitle">Jadwal diskusi ruang</h2></div>
+                <button class="icon-btn" data-close="scheduleModal" aria-label="Tutup">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <div id="scheduleList" class="sched-list"></div>
+                <label for="schedName">Nama jadwal</label>
+                <input type="text" id="schedName" maxlength="80" placeholder="Mis. Ringkasan pagi">
+                <label for="schedPrompt">Pesan / prompt (pakai @all untuk diskusi 2 putaran)</label>
+                <textarea id="schedPrompt" rows="2" maxlength="4000" placeholder="@all tinjau prioritas hari ini"></textarea>
+                <label for="schedType">Pengulangan</label>
+                <select id="schedType">
+                    <option value="daily">Harian</option>
+                    <option value="weekdays">Hari kerja (Sen–Jum)</option>
+                    <option value="interval">Setiap N menit</option>
+                </select>
+                <div class="inline-actions">
+                    <input type="text" id="schedTime" value="09:00" placeholder="HH:MM" aria-label="Jam jadwal">
+                    <input type="number" id="schedInterval" value="60" min="1" max="1440" aria-label="Interval menit">
+                    <input type="text" id="schedWinStart" placeholder="Mulai (09:00)" aria-label="Jendela mulai">
+                    <input type="text" id="schedWinEnd" placeholder="Selesai (17:00)" aria-label="Jendela selesai">
+                </div>
+                <p id="scheduleError" class="error" role="alert"></p>
+            </div>
+            <div class="modal-foot">
+                <button class="btn btn-secondary" data-close="scheduleModal" type="button">Tutup</button>
+                <button id="saveScheduleBtn" class="btn btn-primary" type="button">Tambah jadwal</button>
             </div>
         </div>
     </div>

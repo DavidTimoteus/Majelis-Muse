@@ -1,4 +1,5 @@
 // Majelis AI client — same-origin only. All model text is rendered with textContent.
+import { initV2 } from "/static/v2.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -43,8 +44,9 @@ class MajelisApp {
 
         await Promise.all([this.loadRooms(), this.loadSeats(), this.loadProviders(), this.loadCoreMemory()]);
         if (this.state.rooms.length) await this.selectRoom(this.state.rooms[0].name);
+        initV2(this);
         this.pollTimer = setInterval(() => {
-            if (!document.hidden && !this.refreshing) this.refresh();
+            if (!document.hidden && !this.refreshing && !(this.v2 && this.v2.sseConnected)) this.refresh();
         }, 1500);
     }
 
@@ -76,6 +78,12 @@ class MajelisApp {
             this.sendMessage();
         });
         const input = document.getElementById("messageInput");
+        input.addEventListener("keydown", (event) => {
+            if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+                event.preventDefault();
+                this.sendMessage();
+            }
+        });
         input.addEventListener("input", () => {
             input.style.height = "auto";
             input.style.height = Math.min(input.scrollHeight, 180) + "px";
@@ -158,17 +166,18 @@ class MajelisApp {
             const [messages, notes, tasks, tools] = await Promise.all([
                 this.api(messagePath),
                 this.api(`/api/rooms/${encodeURIComponent(room)}/memory`),
-                this.api("/api/tasks"),
+                this.api(`/api/tasks?room_id=${encodeURIComponent(room)}`),
                 this.api("/api/tools/requests"),
             ]);
             if (this.state.currentRoom !== room) return;
+            const hadNewMessages = full || messages.messages.length > 0;
             if (full) this.state.messages = messages.messages;
             else if (messages.messages.length) this.state.messages = [...this.state.messages, ...messages.messages];
             this.loadedRoom = room;
             this.state.notes = notes.notes;
             this.state.tasks = tasks.tasks;
             this.state.tools = tools.requests;
-            this.renderMessages();
+            if (hadNewMessages) this.renderMessages();
             this.renderNotes();
             this.renderTaskList();
             this.renderToolRequests();
@@ -363,6 +372,8 @@ class MajelisApp {
         try {
             const detail = await this.api(`/api/rooms/${encodeURIComponent(this.state.currentRoom)}`);
             document.getElementById("roomEditName").value = detail.room.name;
+            const modeSel = document.getElementById("roomEditMode");
+            if (modeSel) modeSel.value = detail.room.auto_mode || "auto_pipeline";
             const holder = document.getElementById("roomEditSeats");
             holder.replaceChildren();
             const active = new Set(detail.members.map((member) => member.id || member.seat_id));

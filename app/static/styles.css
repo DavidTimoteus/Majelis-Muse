@@ -408,3 +408,69 @@ body.auth-page {
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
+
+
+/* v2.0 components: @mention menu, attachments bar, schedules, selects */
+.mention-menu {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 6px;
+    padding: 4px;
+    background: var(--surface, #101215);
+    border: 1px solid var(--border, rgba(236, 240, 247, 0.07));
+    border-radius: 6px;
+    max-height: 180px;
+    overflow-y: auto;
+}
+.mention-item {
+    text-align: left;
+    background: transparent;
+    color: var(--text, #f3f5f7);
+    border: 0;
+    padding: 6px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 0.85rem;
+}
+.mention-item:hover, .mention-item:focus-visible {
+    background: rgba(107, 116, 214, 0.16);
+}
+.attachment-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 6px;
+}
+.attach-chip {
+    font-size: 0.78rem;
+    padding: 3px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--border, rgba(236, 240, 247, 0.12));
+    color: var(--text, #f3f5f7);
+    text-decoration: none;
+}
+.sched-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 12px;
+}
+.sched-row {
+    padding: 8px;
+    border: 1px solid var(--border, rgba(236, 240, 247, 0.08));
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.sched-title { font-weight: 600; font-size: 0.88rem; }
+.modal select {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--bg, #090a0c);
+    color: var(--text, #f3f5f7);
+    border: 1px solid var(--border, rgba(236, 240, 247, 0.12));
+    margin-bottom: 8px;
+}

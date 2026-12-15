@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 import httpx
 
 MAX_RESPONSE_BYTES: Final = 2_000_000
-DEFAULT_TIMEOUT: Final = 30.0
+DEFAULT_TIMEOUT: Final = 120.0
 
 
 # ---------------------------------------------------------------------------
@@ -41,10 +41,10 @@ def _content_text(content: object) -> str:
 
 
 def _extract_sse(payload: str) -> str:
-    """Collect text from OpenAI SSE `data:` frames."""
+    """Collect text from OpenAI SSE `data:` frames using explicit LF/CRLF splits (FM-10 safe)."""
     collected: list[str] = []
-    for line in payload.splitlines():
-        line = line.strip()
+    for raw_line in payload.replace("\r\n", "\n").split("\n"):
+        line = raw_line.strip()
         if not line.startswith("data:"):
             continue
         data = line[5:].strip()
@@ -384,7 +384,7 @@ def build_client(setting: dict, credential: str, **kwargs: Any) -> _BaseClient:
     """Construct the matching adapter from a decrypted setting row."""
     provider_type = setting["provider_type"]
     shared = dict(endpoint=setting["endpoint"], credential=credential, model_id=setting["model_id"], **kwargs)
-    if provider_type == "muse":
+    if provider_type in {"muse", "openai_compat", "openrouter", "nim", "ollama"}:
         return MuseClient(**shared)
     if provider_type == "gemini":
         return GeminiClient(**shared)

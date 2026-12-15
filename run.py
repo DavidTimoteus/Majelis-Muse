@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 import shutil
 import socket
 from datetime import datetime, timezone
@@ -66,7 +67,7 @@ def backup() -> None:
     target = folder / f"majelis-{stamp}.db"
     connection = sqlite3.connect(str(DATA / "majelis.db"))
     try:
-        connection.execute(f"VACUUM INTO '{target}'")
+        connection.execute("VACUUM INTO ?", (str(target),))
     finally:
         connection.close()
     if KEY_PATH.exists():
@@ -80,6 +81,10 @@ def rotate_key() -> None:
     store = SecretStore(KEY_PATH)
     old_key = store._get_key()
     new_key = AESGCM.generate_key(bit_length=256)
+    new_key_tmp = KEY_PATH.with_suffix(".key.new")
+    new_key_tmp.write_bytes(new_key)
+    if KEY_PATH.exists():
+        shutil.copy2(KEY_PATH, KEY_PATH.with_suffix(".key.bak"))
     with db.get_db() as conn:
         rows = conn.execute("SELECT provider_type, encrypted_credential FROM provider_settings").fetchall()
         updated: list[tuple[bytes, str]] = []
@@ -87,16 +92,21 @@ def rotate_key() -> None:
             blob = bytes(row["encrypted_credential"])
             aad = row["provider_type"].encode("utf-8")
             plaintext = AESGCM(old_key).decrypt(blob[:12], blob[12:], aad)
-            nonce = __import__("os").urandom(12)
+            nonce = os.urandom(12)
             updated.append((nonce + AESGCM(new_key).encrypt(nonce, plaintext, aad), row["provider_type"]))
-        for blob, provider_type in updated:
-            conn.execute(
-                "UPDATE provider_settings SET encrypted_credential = ? WHERE provider_type = ?",
-                (blob, provider_type),
-            )
-    if KEY_PATH.exists():
-        shutil.copy2(KEY_PATH, KEY_PATH.with_suffix(".key.bak"))
-    KEY_PATH.write_bytes(new_key)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for blob, provider_type in updated:
+                conn.execute(
+                    "UPDATE provider_settings SET encrypted_credential = ? WHERE provider_type = ?",
+                    (blob, provider_type),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            new_key_tmp.unlink(missing_ok=True)
+            raise
+    os.replace(new_key_tmp, KEY_PATH)
     print("Kunci diputar. Simpan secret.key.bak hanya sampai Anda memverifikasi akses penyedia.")
 
 

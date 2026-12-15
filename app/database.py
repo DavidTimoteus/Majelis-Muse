@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final, Iterator
 
+from app import db_v2
 from app.domain import DEFAULT_ROOMS, SEATS
 
 DB_FILE: Final[Path] = Path(__file__).parent.parent / "data" / "majelis.db"
@@ -44,7 +45,7 @@ def get_db() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-SCHEMA_VERSION: Final[int] = 3
+SCHEMA_VERSION: Final[int] = 4
 
 
 def _columns(conn, table: str) -> set[str]:
@@ -255,6 +256,7 @@ def init_db() -> None:
             "INSERT OR IGNORE INTO core_memory (id, content, updated_at) VALUES (1, '', ?)",
             (stamp,),
         )
+        db_v2.init_v2_schema(conn)
         _migrate(conn)
 
 
@@ -346,7 +348,8 @@ def clear_login_attempts(db: sqlite3.Connection, username: str) -> None:
 
 def get_all_rooms(db: sqlite3.Connection) -> list[dict]:
     rows = db.execute(
-        "SELECT name, seat_ids, task_summary, task_status, created_at FROM rooms ORDER BY is_system DESC, name"
+        "SELECT name, seat_ids, task_summary, task_status, created_at, is_system, auto_mode, default_seat_id "
+        "FROM rooms ORDER BY is_system DESC, name"
     ).fetchall()
     return [dict(row) for row in rows]
 
@@ -354,7 +357,7 @@ def get_all_rooms(db: sqlite3.Connection) -> list[dict]:
 def get_room_members(db: sqlite3.Connection, room_id: str) -> list[dict]:
     rows = db.execute(
         """
-        SELECT s.id, s.name, s.role, s.persona, s.provider
+        SELECT s.id, s.name, s.role, s.persona, s.provider, s.account_id, s.skills, s.soul
         FROM room_members rm JOIN seats s ON s.id = rm.seat_id
         WHERE rm.room_id = ? ORDER BY s.rowid
         """,
@@ -391,7 +394,7 @@ def update_room(db: sqlite3.Connection, room_id: str, name: str, seat_ids: list[
             (name, ",".join(seat_ids), room_id),
         )
         if name != room_id:
-            for table in ("room_members", "messages", "tasks", "room_memory"):
+            for table in ("room_members", "messages", "tasks", "room_memory", "tool_requests", "attachments", "scheduled_tasks"):
                 db.execute(f"UPDATE {table} SET room_id = ? WHERE room_id = ?", (name, room_id))
         db.execute("DELETE FROM room_members WHERE room_id = ?", (name,))
         for seat_id in seat_ids:

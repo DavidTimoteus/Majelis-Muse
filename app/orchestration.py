@@ -13,9 +13,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Final
 
-from app import database as db
+from app import database as db, db_v2
 from app.crypto import SecretStore
 from app.domain import SEATS, ContextBudgetExceeded, build_context
+from app.events import bus
+from app.muse_protocol import DirectMuseClient
 from app.muselink import ALLOWED_OPERATIONS
 from app.providers import ProviderResult, _BaseClient, build_client
 
@@ -90,17 +92,65 @@ class RoomOrchestrator:
                 continue
         return clients
 
+    def _client_for_seat(self, seat: dict) -> Any | None:
+        """Resolve provider client: seat account_id > legacy provider_settings > matching v2 account."""
+        if self._providers is not None:
+            return self._providers.get(seat["provider"])
+        account_id = seat.get("account_id")
+        if account_id:
+            acct = db_v2.get_account(self.db, account_id)
+            if acct and acct["enabled"]:
+                return self._build_account_client(acct)
+        legacy = self.clients().get(seat["provider"])
+        if legacy is not None:
+            return legacy
+        # Fallback to first enabled v2 account matching seat's provider family
+        target_kinds = {"gemini"} if seat["provider"] == "gemini" else {"muse_direct", "openai_compat"}
+        for acct in db_v2.list_accounts(self.db, include_secret=True):
+            if acct["enabled"] and acct["kind"] in target_kinds:
+                return self._build_account_client(acct)
+        return None
+
+    def _build_account_client(self, acct: dict) -> Any | None:
+        try:
+            secret = self._secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{acct['id']}".encode("utf-8"))
+        except (ValueError, RuntimeError):
+            return None
+        if acct["kind"] == "muse_direct":
+            return DirectMuseClient(secret, vm_id=acct.get("vm_id") or "")
+        return build_client(
+            {"provider_type": acct["kind"], "endpoint": acct["endpoint"], "model_id": acct["model_id"]}, secret
+        )
+
     def _context(
         self, room_id: str, seat: Any, user_text: str, artifacts: list[str] | None = None
     ) -> list[dict[str, str]]:
-        transcript = [
-            {"role": "user" if m["kind"] == "user" else "assistant", "content": m["content"]}
-            for m in db.get_room_messages(self.db, room_id, limit=30)
-        ]
+        seat_id = seat.get("id", "") if isinstance(seat, dict) else ""
+        raw_messages = db.get_room_messages(self.db, room_id, limit=30)
+        # Avoid duplicating the just-persisted owner message that also arrives as user_text.
+        if (
+            raw_messages
+            and raw_messages[-1]["kind"] == "user"
+            and raw_messages[-1]["content"].strip() == user_text.strip()
+        ):
+            raw_messages = raw_messages[:-1]
+        transcript: list[dict[str, str]] = []
+        for m in raw_messages:
+            if m["kind"] == "system":
+                continue
+            speaker = m.get("speaker_name") or m.get("speaker_id") or "User"
+            is_self = m["kind"] == "assistant" and seat_id and m.get("speaker_id") == seat_id
+            if is_self:
+                transcript.append({"role": "assistant", "content": m["content"]})
+            else:
+                transcript.append({"role": "user", "content": f"[{speaker}]: {m['content']}"})
         notes = [note["content"] for note in db.get_room_memory(self.db, room_id)]
+        persona_text = f"{seat['name']} — {seat['role']}. {seat['persona']}"
+        if isinstance(seat, dict) and seat.get("skills"):
+            persona_text += f"\n\nSKILLS:\n{seat['skills']}"
         return build_context(
             core_memory=db.get_core_memory(self.db),
-            persona=f"{seat['name']} — {seat['role']}. {seat['persona']}",
+            persona=persona_text,
             room_memory=notes,
             transcript=transcript,
             user_text=user_text,
@@ -124,7 +174,11 @@ class RoomOrchestrator:
 
     @staticmethod
     def _is_group_call(text: str) -> bool:
-        return any(word.startswith("@semua") for word in text.split())
+        return any(word.lower().rstrip(",.:;!?") == "@semua" for word in text.split())
+
+    @staticmethod
+    def _is_discuss_call(text: str) -> bool:
+        return any(word.lower().rstrip(",.:;!?") in {"@all", "@diskusi"} for word in text.split())
 
     def _fail_step(
         self, step_id: int | None, task_id: int, required: bool, message: str
@@ -177,17 +231,17 @@ class RoomOrchestrator:
         if reason:
             return ProviderResult.failure(reason)
         task = db.get_task(self.db, task_id)
-        clients = self.clients()
         step_id = db.create_task_step(self.db, task_id, seat["id"], seat["name"]) if record_step else None
 
         provider_key = seat["provider"]
-        if provider_key not in clients:
+        client = self._client_for_seat(seat)
+        if client is None:
             return self._fail_step(step_id, task_id, required, f"{provider_key} belum dikonfigurasi atau tidak aktif.")
         context, context_error = self._safe_context(room_id, seat, user_text, artifacts)
         if context_error:
             return self._fail_step(step_id, task_id, required, context_error)
 
-        result = await self._call_client(clients[provider_key], context or [], task)
+        result = await self._call_client(client, context or [], task)
         if not result.ok or not result.text:
             return self._fail_step(step_id, task_id, required, result.error or "Provider tidak mengembalikan teks.")
 
@@ -196,6 +250,7 @@ class RoomOrchestrator:
         db.add_message(
             self.db, room_id, seat["id"], seat["name"], result.text, "assistant", task_id, step_id
         )
+        bus.publish("message.created", {"room_id": room_id, "task_id": task_id, "speaker": seat["name"]})
         self._queue_tool_requests(room_id, task_id, seat["name"], result.text)
         return result
 
@@ -247,8 +302,7 @@ class RoomOrchestrator:
         return mode, bool(payload.get("visual", False)), False
 
     async def _classify(self, room_id: str, text: str, task_id: int) -> tuple[str | None, bool]:
-        clients = self.clients()
-        muse = clients.get("muse")
+        muse = self._client_for_seat({"id": "muse", "provider": "muse"})
         if muse is None:
             db.update_task_status(self.db, task_id, "failed", "muse_not_configured")
             return None, False
@@ -293,7 +347,7 @@ class RoomOrchestrator:
 
     async def _handle_mentions(self, room_id: str, text: str, task_id: int, members: list[dict]) -> None:
         for member in self._mentions(text, members):
-            if member["id"] == "gemini" and "gemini" not in self.clients():
+            if member["id"] == "gemini" and self._client_for_seat(member) is None:
                 db.add_message(
                     self.db, room_id, "system", "Sistem",
                     "Gemini tidak aktif. Tidak ada pengganti otomatis.", "system", task_id,
@@ -303,6 +357,21 @@ class RoomOrchestrator:
             if not result.ok:
                 return
         self._finish_if_running(task_id)
+
+    async def _handle_discuss(self, room_id: str, text: str, task_id: int, members: list[dict]) -> None:
+        """Two-round bounded group discussion (A -> B -> ... -> A -> B -> ...), stop-aware."""
+        rounds = 1 if len(members) <= 1 else 2
+        failures: list[str] = []
+        for round_idx in range(1, rounds + 1):
+            for member in members:
+                if self._guard_task(task_id, required=False):
+                    return
+                prompt = text if round_idx == 1 else f"[Putaran {round_idx} — tanggapi dan tajamkan pendapat anggota sebelumnya]\n{text}"
+                result = await self._invoke(room_id, member, prompt, task_id, required=False)
+                if not result.ok:
+                    failures.append(f"{member['name']}: {result.error}")
+        db.update_task_status(self.db, task_id, "completed", "; ".join(failures) or None)
+        bus.publish("task.updated", {"room_id": room_id, "task_id": task_id, "status": "completed"})
 
     async def _handle_group(self, room_id: str, text: str, task_id: int, members: list[dict]) -> None:
         failures: list[str] = []
@@ -318,9 +387,37 @@ class RoomOrchestrator:
         db.update_task_status(self.db, task_id, "completed", "; ".join(failures) or None)
 
     async def _handle_casual(self, room_id: str, text: str, task_id: int, seat_map: dict[str, dict]) -> None:
-        muse = seat_map.get("muse") or {"id": "muse", "name": "Muse", "role": "Admin", "persona": ""}
+        muse = seat_map.get("muse") or {
+            "id": "muse", "name": "Muse", "role": "Admin", "persona": "", "provider": "muse",
+        }
         result = await self._invoke(room_id, muse, text, task_id, required=True, record_step=False)
         self._finish_if_running(task_id, result)
+
+    async def _dispatch_auto_mode(
+        self, auto_mode: str, room: dict, text: str, task_id: int, members: list[dict], seat_map: dict[str, dict]
+    ) -> str | None:
+        room_id = room.get("name") or ""
+        if auto_mode == "mentions_only":
+            db.update_task_status(self.db, task_id, "completed")
+            bus.publish("task.updated", {"room_id": room_id, "task_id": task_id, "status": "completed"})
+            return "mentions_only"
+        if auto_mode == "discuss":
+            await self._handle_discuss(room_id, text, task_id, members)
+            return "discuss"
+        if auto_mode == "all_once":
+            await self._handle_group(room_id, text, task_id, members)
+            bus.publish("task.updated", {"room_id": room_id, "task_id": task_id})
+            return "group_call"
+        if auto_mode == "default_seat":
+            target = seat_map.get(room.get("default_seat_id") or "") or (members[0] if members else None)
+            if target:
+                res = await self._invoke(room_id, target, text, task_id, required=True)
+                self._finish_if_running(task_id, res)
+            else:
+                db.update_task_status(self.db, task_id, "failed", "no_room_members")
+            bus.publish("task.updated", {"room_id": room_id, "task_id": task_id})
+            return "default_seat"
+        return None
 
     async def process_task(self, task_id: int) -> str:
         task = db.get_task(self.db, task_id)
@@ -328,23 +425,38 @@ class RoomOrchestrator:
             return "skipped"
         db.update_task_status(self.db, task_id, "running")
         room_id, text = task["room_id"], task["original_prompt"]
+        bus.publish("task.updated", {"room_id": room_id, "task_id": task_id, "status": "running"})
+        room = db.get_room(self.db, room_id) or {"name": room_id}
         members = db.get_room_members(self.db, room_id)
         seat_map = {member["id"]: member for member in members}
 
         if self._mentions(text, members):
             await self._handle_mentions(room_id, text, task_id, members)
+            bus.publish("task.updated", {"room_id": room_id, "task_id": task_id})
             return "seat"
+        if self._is_discuss_call(text):
+            await self._handle_discuss(room_id, text, task_id, members)
+            return "discuss"
         if self._is_group_call(text):
             await self._handle_group(room_id, text, task_id, members)
+            bus.publish("task.updated", {"room_id": room_id, "task_id": task_id})
             return "group_call"
+
+        handled = await self._dispatch_auto_mode(room.get("auto_mode") or "auto_pipeline", room, text, task_id, members, seat_map)
+        if handled is not None:
+            return handled
 
         mode, visual = await self._classify(room_id, text, task_id)
         if mode is None:
+            bus.publish("task.updated", {"room_id": room_id, "task_id": task_id, "status": "failed"})
             return "failed"
         if mode == "casual":
             await self._handle_casual(room_id, text, task_id, seat_map)
+            bus.publish("task.updated", {"room_id": room_id, "task_id": task_id})
             return "casual"
-        return await self._work(room_id, text, task_id, seat_map, visual)
+        out = await self._work(room_id, text, task_id, seat_map, visual)
+        bus.publish("task.updated", {"room_id": room_id, "task_id": task_id})
+        return out
 
     async def _run_step(
         self,
@@ -375,22 +487,40 @@ class RoomOrchestrator:
             return True
         return not required
 
+    async def _run_sequence(
+        self, room_id: str, text: str, task_id: int, seat_map: dict[str, dict],
+        artifacts: list[str], steps: tuple[tuple[str, str], ...],
+    ) -> tuple[bool, bool]:
+        ran = False
+        for seat_id, label in steps:
+            if seat_id not in seat_map:
+                continue
+            ran = True
+            if not await self._run_step(room_id, text, task_id, seat_map, artifacts, seat_id, label):
+                return False, ran
+        return True, ran
+
     async def _work(
         self, room_id: str, text: str, task_id: int, seat_map: dict[str, dict], visual: bool
     ) -> str:
         artifacts: list[str] = []
-        first = WORK_PIPELINE[:5]
-        if visual and "nara" in seat_map:
-            first = first + (("nara", "Rancang konsep visual"),)
-        for seat_id, label in first:
-            if not await self._run_step(room_id, text, task_id, seat_map, artifacts, seat_id, label):
-                return "work"
-        if not await self._run_step(room_id, text, task_id, seat_map, artifacts, "baskara", "Berikan perspektif dan risiko"):
+        first = WORK_PIPELINE[:5] + ((("nara", "Rancang konsep visual"),) if visual and "nara" in seat_map else ())
+        ok, ran1 = await self._run_sequence(room_id, text, task_id, seat_map, artifacts, first)
+        if not ok:
             return "work"
-        if "gemini" in seat_map:
+        ok, ran2 = await self._run_sequence(room_id, text, task_id, seat_map, artifacts, (("baskara", "Berikan perspektif dan risiko"),))
+        if not ok:
+            return "work"
+        ran3 = "gemini" in seat_map
+        if ran3:
             await self._run_step(room_id, text, task_id, seat_map, artifacts, "gemini", "Berikan second opinion", required=False)
-        for seat_id, label in WORK_PIPELINE[6:]:  # Darma final review, then Muse synthesis
-            if not await self._run_step(room_id, text, task_id, seat_map, artifacts, seat_id, label):
+        ok, ran4 = await self._run_sequence(room_id, text, task_id, seat_map, artifacts, WORK_PIPELINE[6:])
+        if not ok:
+            return "work"
+        if not (ran1 or ran2 or ran3 or ran4) and seat_map:
+            fallback = tuple((sid, "Kerjakan permintaan") for sid in seat_map)
+            ok, _ = await self._run_sequence(room_id, text, task_id, seat_map, artifacts, fallback)
+            if not ok:
                 return "work"
         self._finish_if_running(task_id)
         return "work"
@@ -407,9 +537,17 @@ async def _process_room_queue(orchestrator: RoomOrchestrator, room_id: str) -> N
             ]
         if not pending:
             return
-        with db.get_db() as conn:
-            worker = RoomOrchestrator(conn, orchestrator._providers, orchestrator._secrets)
-            await worker.process_task(pending[0]["id"])
+        task_id = pending[0]["id"]
+        try:
+            with db.get_db() as conn:
+                worker = RoomOrchestrator(conn, orchestrator._providers, orchestrator._secrets)
+                await asyncio.wait_for(worker.process_task(task_id), timeout=TASK_DEADLINE.total_seconds() + 30)
+        except asyncio.TimeoutError:
+            with db.get_db() as conn:
+                db.update_task_status(conn, task_id, "failed", "reply_watchdog_timeout")
+        except Exception as exc:  # never leave a task stuck in running
+            with db.get_db() as conn:
+                db.update_task_status(conn, task_id, "failed", f"worker_error:{type(exc).__name__}"[:200])
 
 
 async def run_room_queue(orchestrator: RoomOrchestrator) -> None:

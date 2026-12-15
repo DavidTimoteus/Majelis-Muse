@@ -12,18 +12,20 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Final
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app import auditlog, auth, database as db
+from app import auditlog, auth, database as db, routes_v2
 from app.crypto import SecretStore
 from app.domain import SEATS
+from app.events import bus
 from app.muselink import MuseLinkClient, decode_read_payload
 from app.orchestration import RoomOrchestrator, run_room_queue
 from app.providers import ProviderResult, build_client, validate_provider_url
+from app.scheduler import DiscussionScheduler
 
 STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
 KEY_PATH: Final[Path] = Path(__file__).parent.parent / "data" / "secret.key"
@@ -41,12 +43,26 @@ PROVIDER_TEST_LIMIT: Final[int] = 10
 _provider_test_calls: dict[str, list[float]] = {}
 
 
+def _allowed_origins(request: Request) -> set[str]:
+    port = request.url.port or 8765
+    return {
+        EXPECTED_ORIGIN,
+        f"http://127.0.0.1:{port}",
+        f"http://localhost:{port}",
+        f"http://[::1]:{port}",
+    }
+
+
 class OriginGuard(BaseHTTPMiddleware):
-    """Reject mutations whose Origin is missing or is not the bind origin."""
+    """Reject cookie-based mutations whose Origin is missing or not a loopback origin."""
 
     async def dispatch(self, request: Request, call_next):
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-            if request.headers.get("origin", "").rstrip("/") != EXPECTED_ORIGIN:
+            # Bearer-authenticated local Briefing API (/api/v1/...) does not use cookies.
+            if request.url.path.startswith("/api/v1/") and request.headers.get("authorization", "").startswith("Bearer "):
+                return await call_next(request)
+            origin = request.headers.get("origin", "").rstrip("/")
+            if origin not in _allowed_origins(request):
                 return JSONResponse({"detail": "Origin tidak valid"}, status_code=403)
         return await call_next(request)
 
@@ -96,9 +112,14 @@ async def lifespan(application: FastAPI):
             _issue_setup_token()
     auditlog.log_event("startup", interrupted_tasks=interrupted)
     queue = asyncio.create_task(run_room_queue(RoomOrchestrator(None)))
+    scheduler = DiscussionScheduler()
+    scheduler.start()
+    routes_v2.LOGIN_MANAGER.start_sweeper()
     try:
         yield
     finally:
+        await scheduler.aclose()
+        await routes_v2.LOGIN_MANAGER.aclose()
         queue.cancel()
         try:
             await queue
@@ -107,9 +128,10 @@ async def lifespan(application: FastAPI):
         _setup_token = None
 
 
-app = FastAPI(title="Majelis AI", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Majelis AI", version="2.0.0", lifespan=lifespan)
 app.add_middleware(SecurityHeaders)
 app.add_middleware(OriginGuard)
+app.include_router(routes_v2.router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -434,14 +456,18 @@ def send_message(request: Request, payload: MessageIn) -> JSONResponse:
         deadline = (auth._utcnow() + timedelta(seconds=600)).isoformat()
         task_id = db.create_task(conn, payload.room_id, payload.text, "auto", deadline_at=deadline)
     auditlog.log_event("task_created", task_id=task_id, room=payload.room_id)
+    bus.publish("message.created", {"room_id": payload.room_id, "task_id": task_id})
     return JSONResponse({"task_id": task_id, "status": "queued"}, status_code=202)
 
 
 @app.get("/api/tasks", tags=["tasks"])
-def list_tasks(request: Request) -> dict:
+def list_tasks(request: Request, room_id: str | None = None) -> dict:
     auth.require_session(request)
     with db.get_db() as conn:
-        return {"tasks": db.get_active_tasks(conn)}
+        tasks = db.get_active_tasks(conn)
+    if room_id:
+        tasks = [task for task in tasks if task["room_id"] == room_id]
+    return {"tasks": tasks}
 
 
 @app.get("/api/tasks/{task_id}", tags=["tasks"])
@@ -469,6 +495,7 @@ def cancel_task(request: Request, task_id: int) -> dict:
         if not db.cancel_task(conn, task_id):
             raise HTTPException(status_code=409, detail="Tugas tidak dapat dibatalkan.")
     auditlog.log_event("task_cancelled", task_id=task_id)
+    bus.publish("task.updated", {"task_id": task_id, "status": "cancelled"})
     return {"ok": True}
 
 
