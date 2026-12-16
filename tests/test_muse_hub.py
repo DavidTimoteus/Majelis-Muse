@@ -138,6 +138,10 @@ class ApiAndPureMuseUiTests(unittest.TestCase):
             self.assertEqual(up.status_code, 200)
             self.assertEqual(len(client.get(f"/api/rooms/{rid}/attachments").json()["attachments"]), 1)
 
+            # Verify POST /messages runs inside async event loop (no HTTP 500 RuntimeError)
+            sent = client.post(f"/api/rooms/{rid}/messages", json={"text": "tes pesan ke ruang"})
+            self.assertEqual(sent.status_code, 200, sent.text)
+
     def test_ui_pure_muse_and_safe_dom(self):
         static = Path(__file__).parent.parent / "app" / "static"
         html = (static / "index.html").read_text(encoding="utf-8")

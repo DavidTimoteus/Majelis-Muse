@@ -60,6 +60,9 @@ def _headers(cookies: str, access_token: str | None = None) -> dict[str, str]:
         "User-Agent": UA,
         "Referer": "https://muse.ai/",
         "Origin": "https://muse.ai",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
         "Accept": "application/json",
         "Content-Type": "application/json",
         "Cookie": cookies,
@@ -106,12 +109,14 @@ def fetch_access_token(cookies: str, *, proxy_url: str = "") -> str:
         "https://muse.ai/api/auth/check",
         headers=_headers(cookies),
         proxies=_proxies(proxy_url),
-        json={},
+        data=b"",
         impersonate="chrome",
         timeout=25,
     )
     if r.status_code in (401, 403):
-        raise MuseError("Sesi Muse tidak valid (/api/auth/check).")
+        raise MuseError(f"Sesi Muse kedaluwarsa (/api/auth/check HTTP {r.status_code}).")
+    if r.status_code != 200:
+        raise MuseError(f"muse.ai /api/auth/check HTTP {r.status_code}.")
     token = (r.json() or {}).get("access_token") or ""
     if not token:
         raise MuseError("access_token kosong dari muse.ai.")
@@ -123,7 +128,7 @@ def fetch_hatch_token(cookies: str, access_token: str, vm_id: str, *, proxy_url:
         "https://muse.ai/api/hatch/token",
         headers=_headers(cookies, access_token),
         proxies=_proxies(proxy_url),
-        json={"vm_id": vm_id, "vmName": vm_id},
+        json={"vmAddress": f"wss://{vm_id}.metaaivm.com/", "vmName": vm_id},
         impersonate="chrome",
         timeout=25,
     )
@@ -142,7 +147,7 @@ def wake_vm(cookies: str, access_token: str, vm_id: str, *, proxy_url: str = "")
             "https://muse.ai/api/hatch/vm/wake",
             headers=_headers(cookies, access_token),
             proxies=_proxies(proxy_url),
-            json={"vm_id": vm_id},
+            json={"vm_id": vm_id, "retry_count": 0},
             impersonate="chrome",
             timeout=15,
         )
@@ -155,7 +160,7 @@ def extract_history_events(hist: Any) -> list[dict[str, Any]]:
     if isinstance(hist, list):
         return [e for e in hist if isinstance(e, dict)]
     if isinstance(hist, dict):
-        for key in ("events", "messages", "items"):
+        for key in ("chat_events", "events", "messages", "items"):
             val = hist.get(key)
             if isinstance(val, list):
                 return [e for e in val if isinstance(e, dict)]
@@ -229,7 +234,7 @@ class MuseGateway:
         self._handshake(timeout)
 
     def _connect_with_wake(self, url: str, access: str, timeout: float):
-        from curl_cffi.requests.websockets import WebSocket
+        from curl_cffi.requests import WebSocket
 
         last_exc: Exception | None = None
         for attempt in range(3):
@@ -318,6 +323,15 @@ class MuseGateway:
             raise MuseError(f"Muse VM HTTP {status}: {data.decode('utf-8', 'replace')[:200]}")
         return json.loads(data.decode("utf-8") or "{}")
 
+    def fire_json(self, method: str, *, body: dict | None = None) -> None:
+        """Send a request frame without blocking for a full streaming response (used by chat.stream)."""
+        route = ROUTES[method]
+        raw = json.dumps(body).encode("utf-8") if body is not None else b""
+        with self._lock:
+            sid = self._stream_id
+            self._stream_id += 2
+            self._send_req(sid, route["http"], route["path"], raw)
+
     def upload_file(self, rel_path: str, data: bytes) -> None:
         self.call_json(
             "fs.write",
@@ -361,9 +375,11 @@ class MuseAccountClient:
         try:
             info = await asyncio.to_thread(fetch_session_info, self.cookies, proxy_url=self.proxy_url)
             self.vm_id = str(info.get("vm_id") or "")
-            return True, f"VM {self.vm_id}", self.vm_id
+            access = await asyncio.to_thread(fetch_access_token, self.cookies, proxy_url=self.proxy_url)
+            await asyncio.to_thread(fetch_hatch_token, self.cookies, access, self.vm_id, proxy_url=self.proxy_url)
+            return True, f"Tersambung penuh · VM {self.vm_id}", self.vm_id
         except Exception as exc:
-            return False, str(exc), ""
+            return False, str(exc), self.vm_id
 
     async def wake(self) -> tuple[bool, str]:
         try:
@@ -391,16 +407,27 @@ class MuseAccountClient:
                 gw = await self._gw_live()
                 sid = session_id
                 if not sid:
-                    res = await asyncio.to_thread(gw.call_json, "session.start", body={"title": room_title[:60]})
-                    sid = str(res.get("session_id") or res.get("thread_id") or res.get("id") or "")
+                    try:
+                        res = await asyncio.to_thread(
+                            gw.call_json,
+                            "session.start",
+                            body={"method": "/api/session/start", "params": {"origin": "fresh", "lifecycle": "persistent"}},
+                        )
+                        sid = str((res or {}).get("session_id") or (res or {}).get("id") or "")
+                    except Exception:
+                        sid = ""
                 hist_before = await asyncio.to_thread(
                     gw.call_json, "chat.history", query={"session_id": sid, "limit": 20} if sid else {"limit": 20}
                 )
                 baseline = max((event_seq(e) for e in extract_history_events(hist_before)), default=0)
-                body: dict[str, Any] = {"message": prompt}
+                body: dict[str, Any] = {
+                    "items": [{"type": "text", "text": prompt}],
+                    "node_id": "",
+                    "capabilities": {},
+                }
                 if sid:
                     body["session_id"] = sid
-                await asyncio.to_thread(gw.call_json, "chat.stream", body=body)
+                await asyncio.to_thread(gw.fire_json, "chat.stream", body=body)
                 text = await self._poll_history(gw, sid, baseline, on_delta, cancel_event, timeout)
                 return ReplyResult(ok=bool(text), text=text, error="" if text else "Muse tidak membalas.", session_id=sid)
         except Exception as exc:

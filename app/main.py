@@ -317,7 +317,7 @@ def get_messages(room_id: str, limit: int = 80, after_id: int | None = None) -> 
 
 
 @app.post("/api/rooms/{room_id}/messages")
-def send_message(room_id: str, payload: MessageIn) -> dict:
+async def send_message(room_id: str, payload: MessageIn) -> dict:
     try:
         msg = HUB.submit_user_message(room_id, payload.text.strip(), payload.attachments)
     except ValueError as exc:
@@ -395,7 +395,7 @@ def remove_schedule(schedule_id: int) -> dict:
 
 
 @app.post("/api/schedules/{schedule_id}/run")
-def run_schedule(schedule_id: int) -> dict:
+async def run_schedule(schedule_id: int) -> dict:
     with db.get_db() as conn:
         item = db.get_schedule(conn, schedule_id)
     if not item:
