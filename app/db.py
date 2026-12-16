@@ -1,7 +1,7 @@
 """SQLite persistence for Majelis Muse Studio — 100% Pure muse.ai Agent Workspace.
 
 Single-file WAL database (data/musehub.db). Secrets (Muse cookies) are stored
-strictly as AES-GCM ciphertext.
+strictly as AES-GCM ciphertext. All migrations are idempotent & additive.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from typing import Final, Iterator
 
 DB_FILE: Final[Path] = Path(__file__).parent.parent / "data" / "musehub.db"
 AUTO_MODES: Final[frozenset[str]] = frozenset({"none", "all", "discuss", "relay"})
+TASK_STATUSES: Final[frozenset[str]] = frozenset({"todo", "running", "done"})
 AVATAR_STYLES: Final[tuple[str, ...]] = ("cat", "fox", "owl", "bot", "bear", "bunny")
 AVATAR_COLORS: Final[tuple[str, ...]] = (
     "#e06d53", "#3b9b7a", "#4f6ef7", "#d98a2b", "#a855c7", "#2b9eb3", "#d65d7a", "#5f8d4e",
@@ -140,6 +141,28 @@ def init_db() -> None:
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS workspace_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                assignee_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'todo',
+                result_snippet TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS room_artifacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                source_sender TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -147,14 +170,31 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
             CREATE INDEX IF NOT EXISTS idx_schedules_due ON scheduled_tasks(enabled, next_run_at);
+            CREATE INDEX IF NOT EXISTS idx_tasks_room ON workspace_tasks(room_id, id);
+            CREATE INDEX IF NOT EXISTS idx_artifacts_room ON room_artifacts(room_id, id);
             """
         )
-        # Idempotent additive columns for existing musehub.db files
         _ensure_column(conn, "accounts", "desk_role", "TEXT NOT NULL DEFAULT 'Agen Muse'")
         _ensure_column(conn, "accounts", "avatar_style", "TEXT NOT NULL DEFAULT 'cat'")
         _ensure_column(conn, "rooms", "brief", "TEXT NOT NULL DEFAULT ''")
-        # Remove any legacy non-muse accounts so workspace stays 100% pure muse.ai
         conn.execute("DELETE FROM accounts WHERE kind != 'muse'")
+
+
+# ---------------------------------------------------------------------------
+# Key-Value Settings
+# ---------------------------------------------------------------------------
+
+
+def kv_get(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+    return str(row["value"]) if row else default
+
+
+def kv_set(conn: sqlite3.Connection, key: str, value: str) -> None:
+    if not value:
+        conn.execute("DELETE FROM kv WHERE key = ?", (key,))
+    else:
+        conn.execute("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 
 
 # ---------------------------------------------------------------------------
@@ -215,7 +255,7 @@ def upsert_account(
             enabled = excluded.enabled,
             encrypted_secret = excluded.encrypted_secret,
             hint = excluded.hint,
-            status = excluded.status,
+            status = CASE WHEN excluded.status != 'idle' THEN excluded.status ELSE accounts.status END,
             updated_at = excluded.updated_at
         """,
         (
@@ -346,6 +386,10 @@ def set_member_muse_session(conn: sqlite3.Connection, room_id: str, account_id: 
     )
 
 
+def reset_room_sessions(conn: sqlite3.Connection, room_id: str) -> int:
+    return conn.execute("UPDATE room_members SET muse_session_id = '' WHERE room_id = ?", (room_id,)).rowcount
+
+
 def delete_room(conn: sqlite3.Connection, room_id: str) -> bool:
     return conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,)).rowcount > 0
 
@@ -450,6 +494,81 @@ def list_room_attachments(conn: sqlite3.Connection, room_id: str, limit: int = 4
 def get_attachment(conn: sqlite3.Connection, att_id: str) -> dict | None:
     row = conn.execute("SELECT * FROM attachments WHERE id = ?", (att_id,)).fetchone()
     return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Workspace Tasks (Deliverables) & Pinned Artifacts
+# ---------------------------------------------------------------------------
+
+
+def list_tasks(conn: sqlite3.Connection, room_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM workspace_tasks WHERE room_id = ? ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'todo' THEN 1 ELSE 2 END, id DESC",
+        (room_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_task(conn: sqlite3.Connection, task_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM workspace_tasks WHERE id = ?", (task_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def create_task(conn: sqlite3.Connection, room_id: str, title: str, assignee_id: str = "") -> dict:
+    now = now_iso()
+    cur = conn.execute(
+        "INSERT INTO workspace_tasks (room_id, title, assignee_id, status, created_at, updated_at) VALUES (?, ?, ?, 'todo', ?, ?)",
+        (room_id, title.strip()[:240], assignee_id.strip()[:64], now, now),
+    )
+    return get_task(conn, int(cur.lastrowid or 0)) or {}
+
+
+def update_task(
+    conn: sqlite3.Connection,
+    task_id: int,
+    *,
+    title: str | None = None,
+    assignee_id: str | None = None,
+    status: str | None = None,
+    result_snippet: str | None = None,
+) -> dict | None:
+    row = get_task(conn, task_id)
+    if not row:
+        return None
+    new_title = row["title"] if title is None else title.strip()[:240]
+    new_assignee = row["assignee_id"] if assignee_id is None else assignee_id.strip()[:64]
+    new_status = status if status in TASK_STATUSES else row["status"]
+    new_snippet = row["result_snippet"] if result_snippet is None else result_snippet[:500]
+    conn.execute(
+        "UPDATE workspace_tasks SET title = ?, assignee_id = ?, status = ?, result_snippet = ?, updated_at = ? WHERE id = ?",
+        (new_title, new_assignee, new_status, new_snippet, now_iso(), task_id),
+    )
+    return get_task(conn, task_id)
+
+
+def delete_task(conn: sqlite3.Connection, task_id: int) -> bool:
+    return conn.execute("DELETE FROM workspace_tasks WHERE id = ?", (task_id,)).rowcount > 0
+
+
+def list_artifacts(conn: sqlite3.Connection, room_id: str, limit: int = 50) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM room_artifacts WHERE room_id = ? ORDER BY id DESC LIMIT ?", (room_id, limit)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def create_artifact(conn: sqlite3.Connection, room_id: str, title: str, content: str, source_sender: str = "") -> dict:
+    now = now_iso()
+    cur = conn.execute(
+        "INSERT INTO room_artifacts (room_id, title, content, source_sender, created_at) VALUES (?, ?, ?, ?, ?)",
+        (room_id, title.strip()[:120], content.strip()[:12_000], source_sender.strip()[:64], now),
+    )
+    row = conn.execute("SELECT * FROM room_artifacts WHERE id = ?", (int(cur.lastrowid or 0),)).fetchone()
+    return dict(row) if row else {}
+
+
+def delete_artifact(conn: sqlite3.Connection, artifact_id: int) -> bool:
+    return conn.execute("DELETE FROM room_artifacts WHERE id = ?", (artifact_id,)).rowcount > 0
 
 
 # ---------------------------------------------------------------------------

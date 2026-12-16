@@ -1,4 +1,4 @@
-"""Majelis Muse Studio — Pure muse.ai Agent Workspace (FastAPI application)."""
+"""Majelis Muse Studio v5.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
 
 from __future__ import annotations
 
@@ -18,18 +18,22 @@ from app import db
 from app.attachments import AttachmentError, AttachmentStore
 from app.events import bus
 from app.hub import MuseHub
+from app.keepalive import SessionKeepalive
 from app.muse_cookies import CookieParseError, mask_cookies, parse_cookies
 from app.muse_login import BrowserLoginError, BrowserLoginManager
+from app.routes_workspace import bind_hub_getter
 from app.scheduler import DiscussionScheduler, ScheduleError, compute_next_run
+from app.security import StudioSecurityMiddleware
 
 STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
 DATA_DIR: Final[Path] = Path(__file__).parent.parent / "data"
 KEY_PATH: Final[Path] = DATA_DIR / "secret.key"
 
-HUB = MuseHub(KEY_PATH)
 UPLOAD_STORE = AttachmentStore(DATA_DIR / "uploads")
+HUB = MuseHub(KEY_PATH, attachment_store=UPLOAD_STORE)
 LOGIN_MANAGER = BrowserLoginManager()
 SCHEDULER = DiscussionScheduler(HUB)
+KEEPALIVE = SessionKeepalive(HUB)
 
 
 @asynccontextmanager
@@ -37,16 +41,20 @@ async def lifespan(_app: FastAPI):
     db.init_db()
     LOGIN_MANAGER.start_sweeper()
     SCHEDULER.start()
+    KEEPALIVE.start()
     try:
         yield
     finally:
+        await KEEPALIVE.aclose()
         await SCHEDULER.aclose()
         await LOGIN_MANAGER.aclose()
         await HUB.aclose()
 
 
-app = FastAPI(title="Majelis Muse Studio", version="4.0.0", lifespan=lifespan)
+app = FastAPI(title="Majelis Muse Studio", version="5.0.0", lifespan=lifespan)
+app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.include_router(bind_hub_getter(lambda: HUB))
 
 
 # ---------------------------------------------------------------------------
@@ -121,13 +129,13 @@ def index() -> FileResponse:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "mode": "pure-muse"}
+    return {"status": "ok", "mode": "pure-muse", "version": "5.0.0"}
 
 
 @app.get("/api/events")
 async def sse_events(request: Request) -> StreamingResponse:
     async def _gen():
-        yield "event: connected\ndata: {\"ok\":true}\n\n"
+        yield 'event: connected\ndata: {"ok":true}\n\n'
         gen = bus.subscribe()
         try:
             while True:
@@ -217,7 +225,7 @@ async def wake_account(account_id: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Headless Muse Email / OTP Auto-Login
+# Headless Muse Email / OTP / 2FA Auto-Login
 # ---------------------------------------------------------------------------
 
 
@@ -232,9 +240,24 @@ async def muse_login_start(payload: LoginStartIn) -> dict:
 @app.post("/api/muse/login/complete")
 async def muse_login_complete(payload: LoginCompleteIn) -> dict:
     try:
-        cookies = parse_cookies(await LOGIN_MANAGER.complete(payload.session_id, payload.code))
-    except (BrowserLoginError, CookieParseError) as exc:
+        res = await LOGIN_MANAGER.complete(payload.session_id, payload.code)
+    except BrowserLoginError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if not res.get("done"):
+        return {
+            "ok": True,
+            "needs_more": True,
+            "stage": res.get("stage", "totp"),
+            "session_id": res.get("session_id", payload.session_id),
+            "prompt": res.get("prompt", "Masukkan kode verifikasi tambahan dari muse.ai."),
+        }
+
+    try:
+        cookies = parse_cookies(str(res.get("cookies") or ""))
+    except CookieParseError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     aid = f"muse-{abs(hash(payload.name)) % 10**8:08d}"
     ciphertext = HUB.secrets.encrypt(cookies, f"acct:{aid}".encode("utf-8"))
     with db.get_db() as conn:
@@ -255,7 +278,7 @@ async def muse_login_complete(payload: LoginCompleteIn) -> dict:
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai.") from exc
     bus.publish("accounts.changed", {"account_id": aid})
-    return {"ok": True, "id": aid}
+    return {"ok": True, "needs_more": False, "id": aid}
 
 
 @app.post("/api/muse/login/cancel")

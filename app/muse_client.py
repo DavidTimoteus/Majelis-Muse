@@ -1,13 +1,14 @@
-"""Live muse.ai Noise gateway + optional OpenAI-compatible & Gemini clients.
+"""Live muse.ai Noise gateway client (100% pure muse.ai).
 
-Implements verified muse.ai protocol details from nikships/muse-cli/docs/PROTOCOL.md,
+Implements verified muse.ai protocol details from nikships/muse-cli,
 chungvpn/musehub, and czg86389-hub/muse2api:
 - Chrome TLS impersonation via curl_cffi + optional per-account proxy
-- Retry HTTP 502/503/504 with automatic /api/hatch/vm/wake
+- Retry HTTP 502/503/504 and broken tunnels with automatic /api/hatch/vm/wake
 - Noise_XX_25519_AESGCM_SHA256 + multi-chunk NoiseTransportFrame reassembly
 - Baseline history seq read before /chat/stream to avoid stale-reply echoes
 - Proactive-push filtering (skip self-referential reply_to_message_id)
-- /fs/write file upload & /media/raw/... download
+- Inline image items (<= 3.5 MB) + /fs/write document upload to Muse VM
+- /media/raw/... download for Muse-generated images, videos, and files
 """
 
 from __future__ import annotations
@@ -15,13 +16,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import mimetypes
 import os
+import re
 import struct
 import threading
 import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from app.muse_cookies import parse_cookies
@@ -35,6 +39,11 @@ UA = (
 GATEWAY_HOST = "hatch.metaaivm.com"
 HATCH_APP_ID = "hatch-web"
 IDLE_CLOSE_SECONDS = 200.0
+INLINE_IMAGE_MAX_BYTES = 3_500_000
+RETRYABLE_HTTP = (502, 503, 504)
+_SANDBOX_RE = re.compile(r"sandbox://([^\s\"'<>)\]]+)")
+_MEDIA_RAW_RE = re.compile(r"/media/raw/([^\s\"'<>)\]]+)")
+
 ROUTES: dict[str, dict[str, str]] = {
     "chat.history": {"http": "GET", "path": "/chat/history"},
     "chat.stream": {"http": "POST", "path": "/chat/stream"},
@@ -55,6 +64,7 @@ class ReplyResult:
     text: str = ""
     error: str = ""
     session_id: str = ""
+    baseline_seq: int = 0
     media_refs: tuple[str, ...] = field(default_factory=tuple)
 
 
@@ -88,14 +98,21 @@ def _rq():
     return rq
 
 
+def _request_with_retry(method: str, url: str, **kwargs: Any):
+    rq = _rq()
+    fn = rq.get if method == "GET" else rq.post
+    last_resp = None
+    for attempt in range(2):
+        resp = fn(url, impersonate="chrome", **kwargs)
+        if resp.status_code not in RETRYABLE_HTTP or attempt == 1:
+            return resp
+        last_resp = resp
+        time.sleep(1.5)
+    return last_resp
+
+
 def fetch_session_info(cookies: str, *, proxy_url: str = "") -> dict[str, Any]:
-    r = _rq().get(
-        "https://muse.ai/api/session",
-        headers=_headers(cookies),
-        proxies=_proxies(proxy_url),
-        impersonate="chrome",
-        timeout=25,
-    )
+    r = _request_with_retry("GET", "https://muse.ai/api/session", headers=_headers(cookies), proxies=_proxies(proxy_url), timeout=25)
     if r.status_code in (401, 403):
         raise MuseError(f"Cookie Muse kedaluwarsa/ditolak (HTTP {r.status_code}). Login ulang atau perbarui Cookie.")
     if r.status_code != 200:
@@ -108,13 +125,8 @@ def fetch_session_info(cookies: str, *, proxy_url: str = "") -> dict[str, Any]:
 
 
 def fetch_access_token(cookies: str, *, proxy_url: str = "") -> str:
-    r = _rq().post(
-        "https://muse.ai/api/auth/check",
-        headers=_headers(cookies),
-        proxies=_proxies(proxy_url),
-        data=b"",
-        impersonate="chrome",
-        timeout=25,
+    r = _request_with_retry(
+        "POST", "https://muse.ai/api/auth/check", headers=_headers(cookies), proxies=_proxies(proxy_url), data=b"", timeout=25
     )
     if r.status_code in (401, 403):
         raise MuseError(f"Sesi Muse kedaluwarsa (/api/auth/check HTTP {r.status_code}).")
@@ -127,12 +139,12 @@ def fetch_access_token(cookies: str, *, proxy_url: str = "") -> str:
 
 
 def fetch_hatch_token(cookies: str, access_token: str, vm_id: str, *, proxy_url: str = "") -> str:
-    r = _rq().post(
+    r = _request_with_retry(
+        "POST",
         "https://muse.ai/api/hatch/token",
         headers=_headers(cookies, access_token),
         proxies=_proxies(proxy_url),
         json={"vmAddress": f"wss://{vm_id}.metaaivm.com/", "vmName": vm_id},
-        impersonate="chrome",
         timeout=25,
     )
     if r.status_code != 200:
@@ -185,7 +197,6 @@ def is_assistant_reply(ev: dict[str, Any]) -> bool:
         return False
     if not name and role not in ("assistant", "model"):
         return False
-    # Filter proactive pushes (self-referential reply_to_message_id per PROTOCOL.md)
     msg_id = ev.get("message_id") or ev.get("id")
     reply_to = ev.get("reply_to_message_id")
     if msg_id is not None and reply_to is not None and str(msg_id) == str(reply_to):
@@ -195,10 +206,110 @@ def is_assistant_reply(ev: dict[str, Any]) -> bool:
 
 def event_text(ev: dict[str, Any]) -> str:
     payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-    for candidate in (payload.get("display_text"), ev.get("display_text"), ev.get("content"), ev.get("text")):
+    for candidate in (
+        payload.get("display_text"),
+        payload.get("fallback_text"),
+        ev.get("display_text"),
+        ev.get("content"),
+        ev.get("text"),
+    ):
         if isinstance(candidate, str) and candidate.strip():
             return candidate.strip()
     return ""
+
+
+def normalize_media_rel(ref: str) -> str:
+    """Convert sandbox://... or /media/raw/... into a safe relative VM path."""
+    raw = (ref or "").strip()
+    if raw.startswith("sandbox://"):
+        raw = raw[len("sandbox://") :]
+    elif "/media/raw/" in raw:
+        raw = raw.split("/media/raw/", 1)[1]
+    raw = urllib.parse.unquote(raw).lstrip("/")
+    if not raw or ".." in Path(raw).parts:
+        raise MuseError(f"Path media VM tidak valid: {ref!r}")
+    return raw
+
+
+def _collect_ref_from_obj(obj: Any, out: list[str]) -> None:
+    if isinstance(obj, str):
+        for m in _SANDBOX_RE.findall(obj):
+            out.append(f"sandbox://{m}")
+        for m in _MEDIA_RAW_RE.findall(obj):
+            out.append(f"/media/raw/{m}")
+        if obj.startswith(("workspace/", "outputs/", "media/")):
+            out.append(obj)
+    elif isinstance(obj, dict):
+        for k in ("url", "uri", "path", "src", "file_path", "media_url", "sandbox_path"):
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip():
+                _collect_ref_from_obj(v.strip(), out)
+
+
+def event_resources(ev: dict[str, Any]) -> list[str]:
+    """Extract unique generated media references from a Muse chat event."""
+    found: list[str] = []
+    payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    for container in (data, payload, ev):
+        for key in ("images", "videos", "files", "resources", "attachments", "media"):
+            val = container.get(key)
+            if isinstance(val, list):
+                for item in val:
+                    _collect_ref_from_obj(item, found)
+    for text_field in (payload.get("display_text"), payload.get("fallback_text"), ev.get("content")):
+        if isinstance(text_field, str):
+            _collect_ref_from_obj(text_field, found)
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for ref in found:
+        try:
+            rel = normalize_media_rel(ref)
+        except MuseError:
+            continue
+        if rel not in seen:
+            seen.add(rel)
+            unique.append(rel)
+    return unique
+
+
+def prepare_stream_items(
+    prompt: str,
+    attachments: list[dict[str, Any]] | None,
+    upload_fn: Callable[[str, bytes], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Build chat.stream items: inline images <= 3.5 MB, upload larger/doc files via /fs/write."""
+    items: list[dict[str, Any]] = []
+    uploaded_notes: list[str] = []
+
+    for att in attachments or []:
+        local_path = att.get("local_path")
+        if not local_path:
+            continue
+        p = Path(local_path)
+        if not p.is_file():
+            continue
+        data = p.read_bytes()
+        mime = str(att.get("mime_type") or mimetypes.guess_type(p.name)[0] or "application/octet-stream")
+        filename = str(att.get("filename") or p.name)
+        if mime.startswith("image/") and len(data) <= INLINE_IMAGE_MAX_BYTES:
+            items.append({
+                "type": "image",
+                "mime_type": mime,
+                "data_base64": base64.b64encode(data).decode("ascii"),
+                "filename": filename,
+            })
+        elif upload_fn is not None:
+            safe_id = str(att.get("id") or uuid.uuid4().hex[:8])
+            vm_rel = f"workspace/uploads/{safe_id}-{filename}"
+            upload_fn(vm_rel, data)
+            uploaded_notes.append(f"[file:{mime} {vm_rel}]")
+
+    full_prompt = prompt if not uploaded_notes else f"{prompt}\n\n" + "\n".join(uploaded_notes)
+    items.insert(0, {"type": "text", "text": full_prompt})
+    return items
 
 
 class MuseGateway:
@@ -339,7 +450,7 @@ class MuseGateway:
         return parsed
 
     def fire_json(self, method: str, *, body: dict | None = None) -> None:
-        """Send a request frame without blocking for a full streaming response (used by chat.stream)."""
+        """Send a request frame without blocking for a full streaming response."""
         route = ROUTES[method]
         raw = json.dumps(body).encode("utf-8") if body is not None else b""
         with self._lock:
@@ -354,9 +465,20 @@ class MuseGateway:
                 "path": rel_path,
                 "data_base64": base64.b64encode(data).decode("ascii"),
                 "overwrite": True,
+                "append": False,
                 "create_parent": True,
             },
         )
+
+    def download_media(self, ref: str, *, timeout: float = 45.0) -> tuple[bytes, str]:
+        """Download a Muse-generated file from the VM via GET /media/raw/<rel>."""
+        rel = normalize_media_rel(ref)
+        encoded = urllib.parse.quote(rel, safe="/")
+        status, data = self.call_raw("GET", f"/media/raw/{encoded}", timeout=timeout)
+        if status >= 400 or not data:
+            raise MuseError(f"Gagal unduh media VM ({rel}: HTTP {status}).")
+        filename = Path(rel).name or "muse-output.bin"
+        return data, filename
 
     def close(self) -> None:
         try:
@@ -366,7 +488,7 @@ class MuseGateway:
 
 
 class MuseAccountClient:
-    """Async per-account client for one muse.ai account with tunnel reuse & baseline seq."""
+    """Async per-account client for one muse.ai account with reconnect retry & media fetch."""
 
     def __init__(self, cookies: str, *, vm_id: str = "", proxy_url: str = "") -> None:
         self.cookies = parse_cookies(cookies)
@@ -385,6 +507,11 @@ class MuseAccountClient:
             self.vm_id = self._gw.vm_id
         self._last_used = time.monotonic()
         return self._gw
+
+    def _drop_gw(self) -> None:
+        if self._gw is not None:
+            self._gw.close()
+            self._gw = None
 
     async def test(self) -> tuple[bool, str, str]:
         try:
@@ -407,49 +534,86 @@ class MuseAccountClient:
         except Exception as exc:
             return False, str(exc)
 
+    async def _reply_once(
+        self,
+        prompt: str,
+        *,
+        session_id: str,
+        attachments: list[dict[str, Any]] | None,
+        on_delta: Callable[[str], None] | None,
+        cancel_event: asyncio.Event | None,
+        timeout: float,
+    ) -> ReplyResult:
+        gw = await self._gw_live()
+        sid = session_id
+        if not sid:
+            try:
+                res = await asyncio.to_thread(
+                    gw.call_json,
+                    "session.start",
+                    body={"method": "/api/session/start", "params": {"origin": "fresh", "lifecycle": "persistent"}},
+                )
+                sid = str((res or {}).get("session_id") or (res or {}).get("id") or "")
+            except Exception:
+                sid = ""
+
+        hist_before = await asyncio.to_thread(
+            gw.call_json, "chat.history", query={"session_id": sid, "limit": 20} if sid else {"limit": 20}
+        )
+        baseline = max((event_seq(e) for e in extract_history_events(hist_before)), default=0)
+        items = await asyncio.to_thread(prepare_stream_items, prompt, attachments, gw.upload_file)
+        body: dict[str, Any] = {"items": items, "node_id": "", "capabilities": {}}
+        if sid:
+            body["session_id"] = sid
+        await asyncio.to_thread(gw.fire_json, "chat.stream", body=body)
+        text, refs = await self._poll_history(gw, sid, baseline, on_delta, cancel_event, timeout)
+        return ReplyResult(
+            ok=bool(text or refs),
+            text=text or ("(Media dikirim oleh Muse)" if refs else ""),
+            error="" if (text or refs) else "Muse tidak membalas.",
+            session_id=sid,
+            baseline_seq=baseline,
+            media_refs=tuple(refs),
+        )
+
     async def reply(
         self,
         prompt: str,
         *,
         session_id: str = "",
         room_title: str = "Majelis Muse",
+        attachments: list[dict[str, Any]] | None = None,
         on_delta: Callable[[str], None] | None = None,
         cancel_event: asyncio.Event | None = None,
         timeout: float = 210.0,
     ) -> ReplyResult:
-        try:
-            async with self._lock:
-                gw = await self._gw_live()
-                sid = session_id
-                if not sid:
-                    try:
-                        res = await asyncio.to_thread(
-                            gw.call_json,
-                            "session.start",
-                            body={"method": "/api/session/start", "params": {"origin": "fresh", "lifecycle": "persistent"}},
-                        )
-                        sid = str((res or {}).get("session_id") or (res or {}).get("id") or "")
-                    except Exception:
-                        sid = ""
-                hist_before = await asyncio.to_thread(
-                    gw.call_json, "chat.history", query={"session_id": sid, "limit": 20} if sid else {"limit": 20}
-                )
-                baseline = max((event_seq(e) for e in extract_history_events(hist_before)), default=0)
-                body: dict[str, Any] = {
-                    "items": [{"type": "text", "text": prompt}],
-                    "node_id": "",
-                    "capabilities": {},
-                }
-                if sid:
-                    body["session_id"] = sid
-                await asyncio.to_thread(gw.fire_json, "chat.stream", body=body)
-                text = await self._poll_history(gw, sid, baseline, on_delta, cancel_event, timeout)
-                return ReplyResult(ok=bool(text), text=text, error="" if text else "Muse tidak membalas.", session_id=sid)
-        except Exception as exc:
-            if self._gw is not None:
-                self._gw.close()
-                self._gw = None
-            return ReplyResult(ok=False, error=str(exc)[:300])
+        async with self._lock:
+            for attempt in range(2):
+                try:
+                    return await self._reply_once(
+                        prompt,
+                        session_id=session_id,
+                        attachments=attachments,
+                        on_delta=on_delta,
+                        cancel_event=cancel_event,
+                        timeout=timeout,
+                    )
+                except Exception as exc:
+                    self._drop_gw()
+                    if attempt == 0 and not (cancel_event and cancel_event.is_set()):
+                        await self.wake()
+                        await asyncio.sleep(1.5)
+                        continue
+                    return ReplyResult(ok=False, error=str(exc)[:300])
+        return ReplyResult(ok=False, error="Gagal menghubungi VM Muse.")
+
+    def _collect_refs(self, events: list[dict[str, Any]]) -> list[str]:
+        refs: list[str] = []
+        for ev in events:
+            for ref in event_resources(ev):
+                if ref not in refs:
+                    refs.append(ref)
+        return refs
 
     async def _poll_history(
         self,
@@ -459,29 +623,66 @@ class MuseAccountClient:
         on_delta: Callable[[str], None] | None,
         cancel_event: asyncio.Event | None,
         timeout: float,
-    ) -> str:
+    ) -> tuple[str, list[str]]:
         deadline = time.monotonic() + timeout
         last_text = ""
+        last_refs: list[str] = []
         last_change = time.monotonic()
+        query = {"session_id": sid, "limit": 30} if sid else {"limit": 30}
         while time.monotonic() < deadline:
             if cancel_event and cancel_event.is_set():
-                return last_text or "(Dihentikan)"
+                return last_text or "(Dihentikan)", last_refs
             await asyncio.sleep(1.5)
-            hist = await asyncio.to_thread(
-                gw.call_json, "chat.history", query={"session_id": sid, "limit": 30} if sid else {"limit": 30}
-            )
+            hist = await asyncio.to_thread(gw.call_json, "chat.history", query=query)
             newer = [e for e in extract_history_events(hist) if event_seq(e) > baseline and is_assistant_reply(e)]
             current = "\n\n".join(t for t in (event_text(e) for e in newer) if t).strip()
-            if current != last_text:
+            refs = self._collect_refs(newer)
+            if current != last_text or refs != last_refs:
                 if on_delta and current:
                     on_delta(current)
-                last_text = current
-                last_change = time.monotonic()
-            elif last_text and (time.monotonic() - last_change) >= 6.0:
+                last_text, last_refs, last_change = current, refs, time.monotonic()
+            elif (last_text or last_refs) and (time.monotonic() - last_change) >= 6.0:
                 break
-        return last_text
+        return last_text, last_refs
+
+    async def download_media(self, ref: str) -> tuple[bytes, str]:
+        async with self._lock:
+            gw = await self._gw_live()
+            return await asyncio.to_thread(gw.download_media, ref)
+
+    async def poll_late_media(
+        self,
+        sid: str,
+        baseline: int,
+        already_seen: set[str],
+        *,
+        window_seconds: float = 35.0,
+    ) -> list[tuple[bytes, str]]:
+        """Check for media artifacts generated by Muse ~10-35s after text settles."""
+        downloaded: list[tuple[bytes, str]] = []
+        deadline = time.monotonic() + window_seconds
+        seen = set(already_seen)
+        while time.monotonic() < deadline:
+            await asyncio.sleep(5.0)
+            try:
+                async with self._lock:
+                    gw = await self._gw_live()
+                    hist = await asyncio.to_thread(
+                        gw.call_json, "chat.history", query={"session_id": sid, "limit": 25} if sid else {"limit": 25}
+                    )
+                    newer = [e for e in extract_history_events(hist) if event_seq(e) > baseline and is_assistant_reply(e)]
+                    new_refs = [r for ev in newer for r in event_resources(ev) if r not in seen]
+                    for ref in new_refs:
+                        seen.add(ref)
+                        try:
+                            downloaded.append(await asyncio.to_thread(gw.download_media, ref))
+                        except Exception:
+                            continue
+                if downloaded:
+                    return downloaded
+            except Exception:
+                return downloaded
+        return downloaded
 
     async def close(self) -> None:
-        if self._gw is not None:
-            self._gw.close()
-            self._gw = None
+        self._drop_gw()

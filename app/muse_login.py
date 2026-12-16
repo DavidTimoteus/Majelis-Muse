@@ -1,7 +1,10 @@
 """Battle-tested headless Chromium/Edge auto-login for muse.ai (zero visible windows).
 
-Adapted from chungvpn/musehub (MIT) with enhanced React OTP keystroke handling,
-full cookie-jar domain scanning, and diagnostic page-hint reporting.
+Supports:
+- Email / mobile identifier detection across React hydration
+- Multi-box & single-box 6-digit OTP via real keyboard events
+- Multi-step 2FA Authenticator App / secondary password screens without dropping the browser session
+- Full muse.ai cookie-jar scanning + diagnostic hints
 """
 
 from __future__ import annotations
@@ -57,6 +60,7 @@ CODE_SELECTORS: tuple[str, ...] = (
     'input[placeholder*="kode" i]',
     'input[maxlength="6"]',
     'input[aria-label*="digit" i]',
+    'input[placeholder*="Confirmation" i]',
 )
 
 PASSWORD_SELECTORS: tuple[str, ...] = ('input[type="password"]',)
@@ -73,6 +77,15 @@ SUBMIT_SELECTORS: tuple[str, ...] = (
     'button:has-text("Verifikasi")',
     'button:has-text("Masuk")',
     'button[type="submit"]',
+)
+
+TOTP_KEYWORDS: tuple[str, ...] = (
+    "authenticator app",
+    "two-factor",
+    "2-factor",
+    "confirmation code",
+    "aplikasi autentikator",
+    "autentikasi dua faktor",
 )
 
 
@@ -107,10 +120,23 @@ def _extract_muse_cookies(cookies: Iterable[dict]) -> str:
     return "; ".join(f"{k}={v}" for k, v in pairs)
 
 
+def detect_secondary_stage(hint: str, current_stage: str, *, has_password_input: bool = False) -> tuple[str, str] | None:
+    """Detect whether muse.ai transitioned to a secondary 2FA Authenticator App or password step."""
+    low = (hint or "").lower()
+    if current_stage != "totp" and any(k in low for k in TOTP_KEYWORDS):
+        return (
+            "totp",
+            "muse.ai meminta kode 6 digit dari Authenticator App (2FA). Masukkan kode 2FA di bawah lalu klik Selesaikan.",
+        )
+    if current_stage == "code" and has_password_input:
+        return ("password", "muse.ai meminta password akun. Masukkan password lalu klik Selesaikan.")
+    return None
+
+
 async def _page_hint(page: Any) -> str:
     try:
         text = await page.locator("body").inner_text(timeout=2500)
-        return " ".join(str(text).split())[:180]
+        return " ".join(str(text).split())[:220]
     except Exception:
         return ""
 
@@ -169,7 +195,7 @@ async def _fill_stable(page: Any, selector: str, value: str) -> bool:
 
 
 async def _fill_code(page: Any, code: str) -> bool:
-    """Fill 6-digit OTP via real keyboard events so React controlled inputs always fire onChange."""
+    """Fill 6-digit OTP/TOTP via real keyboard events so React controlled inputs fire onChange."""
     clean = "".join(code.split())
     try:
         boxes = page.locator(BOX_SELECTOR)
@@ -198,11 +224,16 @@ async def _detect_step(page: Any, timeout_ms: int) -> str | None:
     sel = await _wait_visible(page, CODE_SELECTORS + PASSWORD_SELECTORS, timeout_ms)
     if not sel:
         return None
-    return "password" if sel in PASSWORD_SELECTORS else "code"
+    if sel in PASSWORD_SELECTORS:
+        return "password"
+    hint = await _page_hint(page)
+    if any(k in hint.lower() for k in TOTP_KEYWORDS):
+        return "totp"
+    return "code"
 
 
 class BrowserLoginManager:
-    def __init__(self, *, ttl_seconds: float = 300.0) -> None:
+    def __init__(self, *, ttl_seconds: float = 360.0) -> None:
         self.ttl_seconds = ttl_seconds
         self._sessions: dict[str, _LoginSession] = {}
         self._sweeper: asyncio.Task | None = None
@@ -284,7 +315,42 @@ class BrowserLoginManager:
             await self._close_session(sess)
             raise BrowserLoginError(f"Gagal memulai login Muse: {exc}") from exc
 
-    async def complete(self, session_id: str, code_or_password: str) -> str:
+    async def _fill_stage_secret(self, sess: _LoginSession, secret: str) -> bool:
+        if sess.stage in ("code", "totp"):
+            return await _fill_code(sess.page, secret)
+        return bool(
+            await _wait_visible(sess.page, PASSWORD_SELECTORS, 5_000)
+            and await _fill_stable(sess.page, PASSWORD_SELECTORS[0], secret)
+        )
+
+    async def _wait_for_session_or_next_step(self, sess: _LoginSession, session_id: str) -> dict[str, Any] | None:
+        nudged = False
+        start_wait = time.monotonic()
+        deadline = start_wait + 45.0
+        while time.monotonic() < deadline:
+            raw = _extract_muse_cookies(await sess.context.cookies())
+            if "hatch_sess=" in raw:
+                await self.cancel(session_id)
+                return {"done": True, "cookies": raw}
+            elapsed = time.monotonic() - start_wait
+            if elapsed >= 2.5:
+                hint = await _page_hint(sess.page)
+                has_pw = bool(await _wait_visible(sess.page, PASSWORD_SELECTORS, 100))
+                next_step = detect_secondary_stage(hint, sess.stage, has_password_input=has_pw)
+                if next_step is not None:
+                    next_stage, prompt = next_step
+                    sess.stage = next_stage
+                    sess.created_at = time.monotonic()
+                    log.info("muse login transitioned to secondary stage=%s sid=%s", next_stage, session_id)
+                    return {"done": False, "stage": next_stage, "session_id": session_id, "prompt": prompt}
+            if not nudged and elapsed > 8.0:
+                nudged = True
+                await _click_any(sess.page, SUBMIT_SELECTORS, 1_500)
+            await asyncio.sleep(0.5)
+        return None
+
+    async def complete(self, session_id: str, code_or_password: str) -> dict[str, Any]:
+        """Submit OTP, password, or 2FA TOTP code."""
         sess = self._sessions.get(session_id)
         if not sess:
             raise BrowserLoginError("Sesi login kedaluwarsa. Klik Kirim Kode lagi.")
@@ -292,30 +358,12 @@ class BrowserLoginManager:
         if not secret:
             raise BrowserLoginError("Masukkan kode verifikasi atau password.")
         try:
-            ok = (
-                await _fill_code(sess.page, secret)
-                if sess.stage == "code"
-                else bool(await _wait_visible(sess.page, PASSWORD_SELECTORS, 5_000) and await _fill_stable(sess.page, PASSWORD_SELECTORS[0], secret))
-            )
-            if not ok:
+            if not await self._fill_stage_secret(sess, secret):
                 raise BrowserLoginError("Kolom kode/password tidak ditemukan. Klik Kirim Kode ulang.")
             await _click_any(sess.page, SUBMIT_SELECTORS, 3_000)
-
-            nudged = False
-            deadline = time.monotonic() + 60.0
-            start_wait = time.monotonic()
-            while time.monotonic() < deadline:
-                all_cookies = await sess.context.cookies()
-                raw = _extract_muse_cookies(all_cookies)
-                if "hatch_sess=" in raw:
-                    await self.cancel(session_id)
-                    return raw
-                # After 8s, check if muse.ai moved to a secondary Continue/Skip/Password screen
-                if not nudged and (time.monotonic() - start_wait) > 8.0:
-                    nudged = True
-                    await _click_any(sess.page, SUBMIT_SELECTORS, 2_000)
-                await asyncio.sleep(0.5)
-
+            result = await self._wait_for_session_or_next_step(sess, session_id)
+            if result is not None:
+                return result
             hint = await _page_hint(sess.page)
             names = [c.get("name") for c in await sess.context.cookies() if "muse.ai" in str(c.get("domain", ""))]
             log.warning("muse login timeout url=%s cookies=%s hint=%s", sess.page.url, names, hint)

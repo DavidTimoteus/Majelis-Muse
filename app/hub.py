@@ -1,17 +1,20 @@
 """Pure muse.ai Agent Workspace Orchestrator.
 
 Connects N muse.ai accounts inside collaborative workspace rooms with live
-studio-floor agent state events (thinking / typing / relaying / idle / error).
+studio-floor state events, attachment forwarding, Muse-generated media fetch,
+round progress tracking, task execution, and Markdown room export.
 """
 
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 import re
 from pathlib import Path
 from typing import Any, Callable
 
 from app import db
+from app.attachments import AttachmentStore
 from app.crypto import SecretStore
 from app.events import bus
 from app.muse_client import MuseAccountClient, ReplyResult
@@ -79,6 +82,7 @@ def build_prompt(
     mode: str,
     round_idx: int,
     prev_relay_output: str = "",
+    active_tasks: list[dict] | None = None,
 ) -> str:
     parts: list[str] = []
     desk_role = (member.get("desk_role") or "Agen Muse").strip()
@@ -88,6 +92,11 @@ def build_prompt(
     brief = (room.get("brief") or "").strip()
     if brief:
         parts.append(f"[Brief / Tujuan Workspace]\n{brief}")
+
+    open_tasks = [t for t in (active_tasks or []) if t.get("status") != "done"]
+    if open_tasks:
+        task_lines = [f"- ({t['status']}) {t['title']}" for t in open_tasks[:8]]
+        parts.append("[Daftar Tugas Aktif di Ruang]\n" + "\n".join(task_lines))
 
     if room.get("kind") == "group":
         names = ", ".join(f"{m['name']} ({m.get('desk_role') or 'Agen'})" for m in room.get("members", []))
@@ -113,21 +122,46 @@ def build_prompt(
     return "\n\n".join(parts)[-24_000:]
 
 
+def format_room_markdown(room: dict, messages: list[dict], tasks: list[dict], artifacts: list[dict]) -> str:
+    lines = [f"# {room['name']}", ""]
+    if room.get("brief"):
+        lines += ["## Brief Ruang Kerja", room["brief"], ""]
+    members = ", ".join(f"{m['name']} ({m.get('desk_role') or 'Agen'})" for m in room.get("members", []))
+    lines += [f"**Tim Agen muse.ai:** {members or '-'}", f"**Alur:** `{room.get('auto_mode', 'discuss')}`", ""]
+    if tasks:
+        lines.append("## Papan Tugas")
+        for t in tasks:
+            mark = "x" if t["status"] == "done" else " "
+            lines.append(f"- [{mark}] {t['title']}")
+        lines.append("")
+    if artifacts:
+        lines.append("## Artefak Terpin")
+        for a in artifacts:
+            lines += [f"### {a['title']}", a["content"], ""]
+    lines.append("## Riwayat Kolaborasi")
+    for m in messages:
+        lines += [f"### {m['sender_name']} ({m['created_at']})", m["content"], ""]
+    return "\n".join(lines).strip() + "\n"
+
+
 class MuseHub:
-    """Manages pure muse.ai agent clients, studio-floor state events, and room turns."""
+    """Manages pure muse.ai agent clients, studio-floor state events, media sync, and room turns."""
 
     def __init__(
         self,
         key_path: Path,
         *,
+        attachment_store: AttachmentStore | None = None,
         client_factory: Callable[[dict, str], Any] | None = None,
     ) -> None:
         self.secrets = SecretStore(key_path)
+        self.attachment_store = attachment_store
         self._client_factory = client_factory
         self._clients: dict[str, Any] = {}
         self._room_locks: dict[str, asyncio.Lock] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._tasks: dict[str, asyncio.Task] = {}
+        self._bg_tasks: set[asyncio.Task] = set()
 
     def _get_client(self, account_row: dict) -> Any:
         aid = account_row["id"]
@@ -179,19 +213,131 @@ class MuseHub:
             return True
         return False
 
-    def submit_user_message(self, room_id: str, text: str, attachments: list[dict] | None = None) -> dict:
+    def _resolve_attachments(self, attachments: list[dict] | None) -> list[dict]:
+        if not attachments or not self.attachment_store:
+            return []
+        resolved: list[dict] = []
+        with db.get_db() as conn:
+            for att in attachments:
+                att_id = att.get("id")
+                if not att_id:
+                    continue
+                row = db.get_attachment(conn, str(att_id))
+                if not row:
+                    continue
+                try:
+                    local_path = self.attachment_store.resolve_path(row["storage_rel"])
+                except FileNotFoundError:
+                    continue
+                resolved.append({**row, "local_path": str(local_path)})
+        return resolved
+
+    def _save_generated_files(self, room_id: str, msg_id: int, files: list[tuple[bytes, str]]) -> list[dict]:
+        if not files or not self.attachment_store:
+            return []
+        saved: list[dict] = []
+        for data, filename in files:
+            mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            try:
+                meta = self.attachment_store.save(filename, data, mime)
+            except Exception:
+                continue
+            with db.get_db() as conn:
+                saved.append(db.add_attachment(conn, room_id, meta))
+        if saved:
+            with db.get_db() as conn:
+                cur = db.get_message(conn, msg_id)
+                merged = (cur.get("attachments", []) if cur else []) + saved
+                updated = db.update_message(conn, msg_id, attachments=merged)
+            bus.publish("message.updated", {"room_id": room_id, "message": updated})
+            bus.publish("attachments.changed", {"room_id": room_id})
+        return saved
+
+    def _spawn_late_media_watch(self, room_id: str, msg_id: int, client: Any, res: ReplyResult) -> None:
+        if not self.attachment_store or not hasattr(client, "poll_late_media"):
+            return
+
+        async def _watch() -> None:
+            try:
+                late = await client.poll_late_media(res.session_id, res.baseline_seq, set(res.media_refs))
+                if late:
+                    self._save_generated_files(room_id, msg_id, late)
+            except Exception:
+                pass
+
+        task = asyncio.create_task(_watch())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def submit_user_message(
+        self,
+        room_id: str,
+        text: str,
+        attachments: list[dict] | None = None,
+        *,
+        on_complete: Callable[[str], None] | None = None,
+    ) -> dict:
         with db.get_db() as conn:
             room = db.get_room(conn, room_id)
             if not room:
                 raise ValueError("Ruang workspace tidak ditemukan.")
             msg = db.add_message(conn, room_id, "user", "Kamu", "user", text, attachments=attachments)
         bus.publish("message.created", {"room_id": room_id, "message": msg})
-        task = asyncio.create_task(self._run_turn(room_id, text))
+        resolved_atts = self._resolve_attachments(attachments)
+        task = asyncio.create_task(self._run_turn(room_id, text, resolved_atts, on_complete=on_complete))
         self._tasks[room_id] = task
         return msg
 
-    async def _run_turn(self, room_id: str, user_text: str) -> None:
+    def retry_message(self, room_id: str, msg_id: int) -> dict:
+        with db.get_db() as conn:
+            target = db.get_message(conn, msg_id)
+            if not target or target["room_id"] != room_id:
+                raise ValueError("Pesan tidak ditemukan.")
+            msgs = db.list_messages(conn, room_id, limit=80)
+        prompt = ""
+        for m in reversed(msgs):
+            if m["id"] < msg_id and m["sender_kind"] == "user":
+                prompt = m["content"]
+                break
+        if not prompt:
+            raise ValueError("Tidak ada arahan pengguna sebelumnya untuk diulangi.")
+        if target["sender_kind"] == "muse":
+            prompt = f"@{target['sender_name']} {prompt}"
+        return self.submit_user_message(room_id, prompt)
+
+    def run_workspace_task(self, room_id: str, task_id: int) -> dict:
+        with db.get_db() as conn:
+            task_row = db.get_task(conn, task_id)
+            if not task_row or task_row["room_id"] != room_id:
+                raise ValueError("Tugas tidak ditemukan.")
+            assignee = db.get_account(conn, task_row["assignee_id"]) if task_row["assignee_id"] else None
+            db.update_task(conn, task_id, status="running")
+        bus.publish("tasks.changed", {"room_id": room_id})
+        prefix = f"@{assignee['name']} " if assignee else ""
+        prompt = f"{prefix}Kerjakan tugas workspace ini sampai tuntas: {task_row['title']}"
+
+        def _finish(last_output: str) -> None:
+            with db.get_db() as conn:
+                db.update_task(
+                    conn,
+                    task_id,
+                    status="done" if last_output else "todo",
+                    result_snippet=(last_output or "")[:240],
+                )
+            bus.publish("tasks.changed", {"room_id": room_id})
+
+        return self.submit_user_message(room_id, prompt, on_complete=_finish)
+
+    async def _run_turn(
+        self,
+        room_id: str,
+        user_text: str,
+        attachments: list[dict] | None = None,
+        *,
+        on_complete: Callable[[str], None] | None = None,
+    ) -> None:
         lock = self._room_locks.setdefault(room_id, asyncio.Lock())
+        last_output = ""
         async with lock:
             cancel_ev = asyncio.Event()
             self._cancel_events[room_id] = cancel_ev
@@ -203,6 +349,7 @@ class MuseHub:
                 plan, mode = plan_responders(room, room.get("members", []), user_text)
                 if not plan:
                     return
+                total_rounds = max(r for _, r in plan)
                 prev_output = ""
                 prev_account_id = ""
                 for idx, (member, round_idx) in enumerate(plan):
@@ -211,14 +358,53 @@ class MuseHub:
                     if prev_account_id and prev_account_id != member["id"]:
                         bus.publish("agent.relay", {"room_id": room_id, "from_id": prev_account_id, "to_id": member["id"]})
                     prev_output = await self._run_single_reply(
-                        room, member, user_text, mode=mode, round_idx=round_idx,
-                        prev_relay_output=prev_output, cancel_ev=cancel_ev,
+                        room,
+                        member,
+                        user_text,
+                        mode=mode,
+                        round_idx=round_idx,
+                        total_rounds=total_rounds,
+                        prev_relay_output=prev_output,
+                        attachments=attachments if round_idx == 1 else None,
+                        cancel_ev=cancel_ev,
                     )
+                    if prev_output:
+                        last_output = prev_output
                     prev_account_id = member["id"]
             finally:
                 self._cancel_events.pop(room_id, None)
                 bus.publish("typing", {"room_id": room_id, "active": False})
                 bus.publish("agent.state", {"room_id": room_id, "account_id": "", "state": "idle", "snippet": ""})
+                if on_complete is not None:
+                    try:
+                        on_complete(last_output)
+                    except Exception:
+                        pass
+
+    async def _download_reply_media(self, room_id: str, msg_id: int, client: Any, res: ReplyResult) -> list[dict]:
+        if not res.ok or not res.media_refs or not hasattr(client, "download_media"):
+            return []
+        downloaded: list[tuple[bytes, str]] = []
+        for ref in res.media_refs:
+            try:
+                downloaded.append(await client.download_media(ref))
+            except Exception:
+                continue
+        return self._save_generated_files(room_id, msg_id, downloaded)
+
+    def _finalize_reply_message(self, room_id: str, member: dict, msg_id: int, res: ReplyResult, saved_media: list[dict]) -> dict | None:
+        with db.get_db() as conn:
+            if res.ok and res.session_id and res.session_id != member.get("muse_session_id"):
+                db.set_member_muse_session(conn, room_id, member["id"], res.session_id)
+                member["muse_session_id"] = res.session_id
+            return db.update_message(
+                conn,
+                msg_id,
+                content=res.text if res.ok else f"[Kendala VM Muse: {res.error}]",
+                status="done" if res.ok else "error",
+                error_text="" if res.ok else res.error,
+                attachments=saved_media if saved_media else None,
+            )
 
     async def _run_single_reply(
         self,
@@ -228,42 +414,34 @@ class MuseHub:
         *,
         mode: str,
         round_idx: int,
+        total_rounds: int,
         prev_relay_output: str,
+        attachments: list[dict] | None,
         cancel_ev: asyncio.Event,
     ) -> str:
         room_id = room["id"]
-        bus.publish("typing", {"room_id": room_id, "active": True, "speaker": member["name"]})
-        bus.publish("agent.state", {
-            "room_id": room_id, "account_id": member["id"], "name": member["name"],
-            "state": "thinking", "snippet": "Sedang membaca konteks...",
-        })
+        snippet = f"Putaran {round_idx}/{total_rounds} · membaca konteks…" if total_rounds > 1 else "Sedang membaca konteks…"
+        bus.publish("typing", {"room_id": room_id, "active": True, "speaker": member["name"], "round": round_idx, "total_rounds": total_rounds})
+        bus.publish("agent.state", {"room_id": room_id, "account_id": member["id"], "name": member["name"], "state": "thinking", "round": round_idx, "total_rounds": total_rounds, "snippet": snippet})
         with db.get_db() as conn:
             acct = db.get_account(conn, member["id"])
             history = db.list_messages(conn, room_id, limit=30)
+            active_tasks = db.list_tasks(conn, room_id)
             placeholder = db.add_message(conn, room_id, member["id"], member["name"], "muse", "", status="streaming")
         bus.publish("message.created", {"room_id": room_id, "message": placeholder})
 
         if not acct:
             return prev_relay_output
-        prompt = build_prompt(room, member, history, user_text, mode=mode, round_idx=round_idx, prev_relay_output=prev_relay_output)
+        prompt = build_prompt(room, member, history, user_text, mode=mode, round_idx=round_idx, prev_relay_output=prev_relay_output, active_tasks=active_tasks)
 
         def on_delta(full_text: str) -> None:
             bus.publish("message.delta", {"room_id": room_id, "id": placeholder["id"], "content": full_text})
-            bus.publish("agent.state", {
-                "room_id": room_id, "account_id": member["id"], "name": member["name"],
-                "state": "typing", "snippet": full_text[-90:],
-            })
+            bus.publish("agent.state", {"room_id": room_id, "account_id": member["id"], "name": member["name"], "state": "typing", "round": round_idx, "total_rounds": total_rounds, "snippet": full_text[-90:]})
 
+        client = self._get_client(acct)
         try:
-            client = self._get_client(acct)
             res: ReplyResult = await asyncio.wait_for(
-                client.reply(
-                    prompt,
-                    session_id=member.get("muse_session_id") or "",
-                    room_title=room["name"],
-                    on_delta=on_delta,
-                    cancel_event=cancel_ev,
-                ),
+                client.reply(prompt, session_id=member.get("muse_session_id") or "", room_title=room["name"], attachments=attachments, on_delta=on_delta, cancel_event=cancel_ev),
                 timeout=WATCHDOG_SECONDS,
             )
         except asyncio.TimeoutError:
@@ -271,27 +449,18 @@ class MuseHub:
         except Exception as exc:
             res = ReplyResult(ok=False, error=str(exc)[:300])
 
-        with db.get_db() as conn:
-            if res.ok and res.session_id and res.session_id != member.get("muse_session_id"):
-                db.set_member_muse_session(conn, room_id, member["id"], res.session_id)
-                member["muse_session_id"] = res.session_id
-            updated = db.update_message(
-                conn,
-                placeholder["id"],
-                content=res.text if res.ok else f"[Kendala VM Muse: {res.error}]",
-                status="done" if res.ok else "error",
-                error_text="" if res.ok else res.error,
-            )
+        saved_media = await self._download_reply_media(room_id, placeholder["id"], client, res)
+        updated = self._finalize_reply_message(room_id, member, placeholder["id"], res, saved_media)
         bus.publish("message.updated", {"room_id": room_id, "message": updated})
-        bus.publish("agent.state", {
-            "room_id": room_id, "account_id": member["id"], "name": member["name"],
-            "state": "done" if res.ok else "error",
-            "snippet": (res.text[:80] if res.ok else res.error[:60]),
-        })
+        bus.publish("agent.state", {"room_id": room_id, "account_id": member["id"], "name": member["name"], "state": "done" if res.ok else "error", "snippet": (res.text[:80] if res.ok else res.error[:60])})
+        if res.ok and not saved_media:
+            self._spawn_late_media_watch(room_id, placeholder["id"], client, res)
         return res.text if res.ok else prev_relay_output
 
     async def aclose(self) -> None:
         for ev in list(self._cancel_events.values()):
             ev.set()
+        for t in list(self._bg_tasks):
+            t.cancel()
         for aid in list(self._clients.keys()):
             await self.drop_client(aid)

@@ -1,0 +1,203 @@
+"""Workspace productivity routes: tasks, pinned artifacts, room export/reset, retry, and optional Studio lock."""
+
+from __future__ import annotations
+
+from typing import Callable
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, Field
+
+from app import db
+from app.events import bus
+from app.hub import format_room_markdown
+from app.security import (
+    AUTH_KV_KEY,
+    COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    hash_password,
+    is_lock_enabled,
+    make_session_cookie,
+    verify_password,
+    verify_session_cookie,
+)
+
+router = APIRouter()
+_hub_getter: Callable | None = None
+
+
+def bind_hub_getter(getter: Callable) -> APIRouter:
+    global _hub_getter
+    _hub_getter = getter
+    return router
+
+
+class TaskIn(BaseModel):
+    title: str = Field(min_length=1, max_length=240)
+    assignee_id: str = Field(default="", max_length=64)
+
+
+class TaskUpdateIn(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=240)
+    assignee_id: str | None = Field(default=None, max_length=64)
+    status: str | None = Field(default=None, max_length=16)
+
+
+class ArtifactIn(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    content: str = Field(min_length=1, max_length=12_000)
+    source_sender: str = Field(default="", max_length=64)
+
+
+class AuthPasswordIn(BaseModel):
+    password: str = Field(default="", max_length=128)
+
+
+@router.get("/api/auth/status")
+def auth_status(request: Request) -> dict:
+    enabled = is_lock_enabled()
+    unlocked = (not enabled) or verify_session_cookie(request.cookies.get(COOKIE_NAME))
+    return {"enabled": enabled, "unlocked": unlocked}
+
+
+@router.post("/api/auth/setup")
+def auth_setup(payload: AuthPasswordIn, response: Response) -> dict:
+    pw = payload.password.strip()
+    with db.get_db() as conn:
+        if not pw:
+            db.kv_set(conn, AUTH_KV_KEY, "")
+            response.delete_cookie(COOKIE_NAME)
+            return {"ok": True, "enabled": False}
+        if len(pw) < 4:
+            raise HTTPException(status_code=422, detail="Password minimal 4 karakter.")
+        db.kv_set(conn, AUTH_KV_KEY, hash_password(pw))
+    response.set_cookie(COOKIE_NAME, make_session_cookie(), httponly=True, samesite="strict", max_age=SESSION_TTL_SECONDS)
+    return {"ok": True, "enabled": True}
+
+
+@router.post("/api/auth/login")
+def auth_login(payload: AuthPasswordIn, response: Response) -> dict:
+    with db.get_db() as conn:
+        stored = db.kv_get(conn, AUTH_KV_KEY)
+    if not stored:
+        return {"ok": True, "unlocked": True}
+    if not verify_password(payload.password.strip(), stored):
+        raise HTTPException(status_code=401, detail="Password studio salah.")
+    response.set_cookie(COOKIE_NAME, make_session_cookie(), httponly=True, samesite="strict", max_age=SESSION_TTL_SECONDS)
+    return {"ok": True, "unlocked": True}
+
+
+@router.post("/api/auth/logout")
+def auth_logout(response: Response) -> dict:
+    response.delete_cookie(COOKIE_NAME)
+    return {"ok": True}
+
+
+@router.post("/api/rooms/{room_id}/reset-sessions")
+def reset_sessions(room_id: str) -> dict:
+    with db.get_db() as conn:
+        if not db.get_room(conn, room_id):
+            raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
+        cleared = db.reset_room_sessions(conn, room_id)
+    bus.publish("rooms.changed", {"room_id": room_id})
+    return {"ok": True, "cleared": cleared}
+
+
+@router.get("/api/rooms/{room_id}/export")
+def export_room(room_id: str) -> PlainTextResponse:
+    with db.get_db() as conn:
+        room = db.get_room(conn, room_id)
+        if not room:
+            raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
+        msgs = db.list_messages(conn, room_id, limit=300)
+        tasks = db.list_tasks(conn, room_id)
+        artifacts = db.list_artifacts(conn, room_id)
+    md = format_room_markdown(room, msgs, tasks, artifacts)
+    safe_slug = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in room["name"]).strip("-") or "workspace"
+    return PlainTextResponse(
+        md,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_slug}.md"'},
+    )
+
+
+@router.post("/api/rooms/{room_id}/messages/{msg_id}/retry")
+async def retry_room_message(room_id: str, msg_id: int) -> dict:
+    assert _hub_getter is not None
+    try:
+        msg = _hub_getter().retry_message(room_id, msg_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "message": msg}
+
+
+@router.get("/api/rooms/{room_id}/tasks")
+def list_room_tasks(room_id: str) -> dict:
+    with db.get_db() as conn:
+        return {"tasks": db.list_tasks(conn, room_id)}
+
+
+@router.post("/api/rooms/{room_id}/tasks")
+def add_room_task(room_id: str, payload: TaskIn) -> dict:
+    with db.get_db() as conn:
+        if not db.get_room(conn, room_id):
+            raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
+        task = db.create_task(conn, room_id, payload.title, payload.assignee_id)
+    bus.publish("tasks.changed", {"room_id": room_id})
+    return {"ok": True, "task": task}
+
+
+@router.put("/api/rooms/{room_id}/tasks/{task_id}")
+def edit_room_task(room_id: str, task_id: int, payload: TaskUpdateIn) -> dict:
+    with db.get_db() as conn:
+        existing = db.get_task(conn, task_id)
+        if not existing or existing["room_id"] != room_id:
+            raise HTTPException(status_code=404, detail="Tugas tidak ditemukan.")
+        task = db.update_task(conn, task_id, title=payload.title, assignee_id=payload.assignee_id, status=payload.status)
+    bus.publish("tasks.changed", {"room_id": room_id})
+    return {"ok": True, "task": task}
+
+
+@router.delete("/api/rooms/{room_id}/tasks/{task_id}")
+def remove_room_task(room_id: str, task_id: int) -> dict:
+    with db.get_db() as conn:
+        existing = db.get_task(conn, task_id)
+        if not existing or existing["room_id"] != room_id or not db.delete_task(conn, task_id):
+            raise HTTPException(status_code=404, detail="Tugas tidak ditemukan.")
+    bus.publish("tasks.changed", {"room_id": room_id})
+    return {"ok": True}
+
+
+@router.post("/api/rooms/{room_id}/tasks/{task_id}/run")
+async def run_room_task(room_id: str, task_id: int) -> dict:
+    assert _hub_getter is not None
+    try:
+        msg = _hub_getter().run_workspace_task(room_id, task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "message": msg}
+
+
+@router.get("/api/rooms/{room_id}/artifacts")
+def list_room_artifacts(room_id: str) -> dict:
+    with db.get_db() as conn:
+        return {"artifacts": db.list_artifacts(conn, room_id)}
+
+
+@router.post("/api/rooms/{room_id}/artifacts")
+def add_room_artifact(room_id: str, payload: ArtifactIn) -> dict:
+    with db.get_db() as conn:
+        if not db.get_room(conn, room_id):
+            raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
+        art = db.create_artifact(conn, room_id, payload.title, payload.content, payload.source_sender)
+    bus.publish("artifacts.changed", {"room_id": room_id})
+    return {"ok": True, "artifact": art}
+
+
+@router.delete("/api/rooms/{room_id}/artifacts/{artifact_id}")
+def remove_room_artifact(room_id: str, artifact_id: int) -> dict:
+    with db.get_db() as conn:
+        if not db.delete_artifact(conn, artifact_id):
+            raise HTTPException(status_code=404, detail="Artefak tidak ditemukan.")
+    bus.publish("artifacts.changed", {"room_id": room_id})
+    return {"ok": True}

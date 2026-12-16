@@ -1,0 +1,65 @@
+"""Background session keepalive & vm_id backfill for connected muse.ai accounts."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from app import db
+from app.events import bus
+from app.muse_client import fetch_session_info
+
+log = logging.getLogger("majelis.keepalive")
+
+
+class SessionKeepalive:
+    """Periodically pings muse.ai /api/session to keep sessions fresh and backfill vm_id."""
+
+    def __init__(self, hub, *, interval_seconds: float = 10_800.0, startup_delay: float = 4.0) -> None:
+        self.hub = hub
+        self.interval_seconds = interval_seconds
+        self.startup_delay = startup_delay
+        self._task: asyncio.Task | None = None
+
+    def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._loop())
+
+    async def aclose(self) -> None:
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+    async def _loop(self) -> None:
+        try:
+            await asyncio.sleep(self.startup_delay)
+            while True:
+                await self.ping_all_once()
+                await asyncio.sleep(self.interval_seconds)
+        except asyncio.CancelledError:
+            return
+
+    async def ping_all_once(self) -> int:
+        checked = 0
+        with db.get_db() as conn:
+            accounts = db.list_accounts(conn, include_secret=True)
+        for acct in accounts:
+            if not acct.get("enabled", 1):
+                continue
+            aid = acct["id"]
+            try:
+                cookies = self.hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
+                info = await asyncio.to_thread(fetch_session_info, cookies, proxy_url=acct.get("proxy_url") or "")
+                vm_id = str(info.get("vm_id") or acct.get("vm_id") or "")
+                with db.get_db() as conn:
+                    db.set_account_status(conn, aid, "online", error="", vm_id=vm_id or None)
+                checked += 1
+            except Exception as exc:
+                log.debug("keepalive failed for %s: %s", aid, exc)
+                with db.get_db() as conn:
+                    db.set_account_status(conn, aid, "error", error=str(exc)[:240])
+            bus.publish("accounts.changed", {"account_id": aid})
+        return checked
