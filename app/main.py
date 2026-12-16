@@ -138,6 +138,8 @@ async def sse_events(request: Request) -> StreamingResponse:
                     yield f"id: {msg['id']}\nevent: {msg['event']}\ndata: {json.dumps(msg['data'], ensure_ascii=False)}\n\n"
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
+                except StopAsyncIteration:
+                    break
         finally:
             await gen.aclose()
 

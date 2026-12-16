@@ -347,8 +347,13 @@ class MuseStudioApp {
         }
     }
 
+    setDrawerStatus(text, isError = false) {
+        const el = document.getElementById("drawerStatus");
+        el.textContent = text;
+        el.className = isError ? "error-line" : "status-mini";
+    }
+
     async saveCookieAccount() {
-        const status = document.getElementById("drawerStatus");
         try {
             await this.api("/api/accounts", {
                 method: "POST",
@@ -365,16 +370,15 @@ class MuseStudioApp {
             document.getElementById("cDeskRole").value = "";
             document.getElementById("cRolePrompt").value = "";
             document.getElementById("cCookie").value = "";
-            status.textContent = "Agen muse.ai berhasil ditambahkan! Klik Uji VM untuk cek koneksi.";
+            this.setDrawerStatus("Agen muse.ai berhasil ditambahkan! Klik Uji VM untuk cek koneksi.");
             await this.loadAccounts();
         } catch (err) {
-            status.textContent = `Gagal: ${err.message}`;
+            this.setDrawerStatus(`Gagal: ${err.message}`, true);
         }
     }
 
     async startMuseLogin() {
-        const status = document.getElementById("drawerStatus");
-        status.textContent = "Menghubungi halaman login muse.ai…";
+        this.setDrawerStatus("Menghubungi halaman login muse.ai…");
         try {
             const r = await this.api("/api/muse/login/start", {
                 method: "POST",
@@ -382,14 +386,14 @@ class MuseStudioApp {
             });
             this.loginSessionId = r.session_id;
             document.getElementById("otpBox").hidden = false;
-            status.textContent = r.stage === "password" ? "Masukkan password muse.ai kamu." : "Kode verifikasi terkirim! Cek email lalu masukkan di bawah.";
+            this.setDrawerStatus(r.stage === "password" ? "Masukkan password muse.ai kamu." : "Kode verifikasi terkirim! Cek email lalu masukkan di bawah.");
         } catch (err) {
-            status.textContent = `Gagal: ${err.message}`;
+            this.setDrawerStatus(`Gagal: ${err.message}`, true);
         }
     }
 
     async completeMuseLogin() {
-        const status = document.getElementById("drawerStatus");
+        this.setDrawerStatus("Memverifikasi kode dengan muse.ai…");
         try {
             await this.api("/api/muse/login/complete", {
                 method: "POST",
@@ -403,10 +407,10 @@ class MuseStudioApp {
             });
             document.getElementById("otpBox").hidden = true;
             document.getElementById("eCode").value = "";
-            status.textContent = "Login muse.ai berhasil! Agen siap dipakai di studio.";
+            this.setDrawerStatus("Login muse.ai berhasil! Agen siap dipakai di studio.");
             await this.loadAccounts();
         } catch (err) {
-            status.textContent = `Gagal: ${err.message}`;
+            this.setDrawerStatus(`Gagal: ${err.message}`, true);
         }
     }
 
