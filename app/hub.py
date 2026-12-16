@@ -1,11 +1,7 @@
-"""Multi-Account Muse Hub orchestrator.
+"""Pure muse.ai Agent Workspace Orchestrator.
 
-Connects N muse.ai accounts (and optional external AI bots) into 1-on-1 rooms
-and multi-account group rooms with 4 clear modes:
-- none    : only @mentioned accounts reply
-- all     : every account replies once in sequence (1 round)
-- discuss : every account replies twice (A -> B -> A -> B), building on each other
-- relay   : structured handoff where Account N receives Account N-1's output directly
+Connects N muse.ai accounts inside collaborative workspace rooms with live
+studio-floor agent state events (thinking / typing / relaying / idle / error).
 """
 
 from __future__ import annotations
@@ -18,7 +14,7 @@ from typing import Any, Callable
 from app import db
 from app.crypto import SecretStore
 from app.events import bus
-from app.muse_client import ExternalAIClient, MuseAccountClient, ReplyResult
+from app.muse_client import MuseAccountClient, ReplyResult
 
 ALL_TOKENS = ("@all", "@semua", "@everyone", "@diskusi")
 WATCHDOG_SECONDS = 240.0
@@ -50,7 +46,6 @@ def extract_mentions(text: str, members: list[dict]) -> tuple[list[dict], bool]:
 
 
 def plan_responders(room: dict, members: list[dict], text: str) -> tuple[list[tuple[dict, int]], str]:
-    """Return ([(member, round_idx), ...], effective_mode)."""
     enabled = [m for m in members if m.get("enabled", 1)]
     if not enabled:
         return [], "none"
@@ -85,17 +80,20 @@ def build_prompt(
     round_idx: int,
     prev_relay_output: str = "",
 ) -> str:
-    """Assemble clear, speaker-attributed context so Muse accounts see each other."""
     parts: list[str] = []
-    role = (member.get("role_prompt") or "").strip()
-    if role:
-        parts.append(f"[Peran kamu ({member['name']})]\n{role}")
+    desk_role = (member.get("desk_role") or "Agen Muse").strip()
+    role_prompt = (member.get("role_prompt") or "").strip()
+    parts.append(f"[Identitas di Workspace: {member['name']} — {desk_role}]" + (f"\n{role_prompt}" if role_prompt else ""))
+
+    brief = (room.get("brief") or "").strip()
+    if brief:
+        parts.append(f"[Brief / Tujuan Workspace]\n{brief}")
 
     if room.get("kind") == "group":
-        names = ", ".join(m["name"] for m in room.get("members", []))
+        names = ", ".join(f"{m['name']} ({m.get('desk_role') or 'Agen'})" for m in room.get("members", []))
         parts.append(
-            f"[Grup: {room['name']} | Anggota: {names}]\n"
-            f"Kamu adalah {member['name']}. Balas langsung sebagai {member['name']} tanpa mengulang label nama."
+            f"[Ruang Kerja: {room['name']} | Tim: {names}]\n"
+            f"Jawab langsung sebagai {member['name']} tanpa mengulang label nama di depan."
         )
 
     lines: list[str] = []
@@ -104,19 +102,19 @@ def build_prompt(
             continue
         lines.append(f"[{msg['sender_name']}]: {msg['content']}")
     if lines:
-        parts.append("[Riwayat percakapan terbaru]\n" + "\n".join(lines))
+        parts.append("[Riwayat ruang kerja]\n" + "\n".join(lines))
 
     if mode == "relay" and prev_relay_output:
-        parts.append(f"[Estafet dari akun Muse sebelumnya — lanjutkan/olah hasil ini]\n{prev_relay_output}")
+        parts.append(f"[Estafet dari agen Muse sebelumnya — lanjutkan & tingkatkan hasil ini]\n{prev_relay_output}")
     elif mode == "discuss" and round_idx > 1:
-        parts.append(f"[Putaran {round_idx} — tanggapi, kritisi, atau bangun di atas jawaban akun Muse lain di atas]")
+        parts.append(f"[Putaran {round_idx} — tanggapi, kritisi, atau lengkapi pendapat agen lain di atas]")
 
-    parts.append(f"[Pesan pemicu]\n{user_text}")
+    parts.append(f"[Arahan terbaru]\n{user_text}")
     return "\n\n".join(parts)[-24_000:]
 
 
 class MuseHub:
-    """Manages per-account Muse clients, per-room locks, cancellation, and SSE push."""
+    """Manages pure muse.ai agent clients, studio-floor state events, and room turns."""
 
     def __init__(
         self,
@@ -138,13 +136,9 @@ class MuseHub:
         secret = self.secrets.decrypt(bytes(account_row["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
         if self._client_factory is not None:
             client = self._client_factory(account_row, secret)
-        elif account_row["kind"] == "muse":
+        else:
             client = MuseAccountClient(
                 secret, vm_id=account_row.get("vm_id") or "", proxy_url=account_row.get("proxy_url") or ""
-            )
-        else:
-            client = ExternalAIClient(
-                account_row["kind"], account_row.get("endpoint") or "", account_row.get("model_id") or "", secret
             )
         self._clients[aid] = client
         return client
@@ -159,7 +153,7 @@ class MuseHub:
         with db.get_db() as conn:
             acct = db.get_account(conn, account_id)
         if not acct:
-            return {"ok": False, "detail": "Akun tidak ditemukan."}
+            return {"ok": False, "detail": "Akun Muse tidak ditemukan."}
         client = self._get_client(acct)
         ok, detail, vm_id = await client.test()
         with db.get_db() as conn:
@@ -170,8 +164,8 @@ class MuseHub:
     async def wake_account(self, account_id: str) -> dict:
         with db.get_db() as conn:
             acct = db.get_account(conn, account_id)
-        if not acct or acct["kind"] != "muse":
-            return {"ok": False, "detail": "Hanya untuk akun muse.ai."}
+        if not acct:
+            return {"ok": False, "detail": "Akun Muse tidak ditemukan."}
         client = self._get_client(acct)
         ok, detail = await client.wake()
         return {"ok": ok, "detail": detail}
@@ -181,6 +175,7 @@ class MuseHub:
         if ev:
             ev.set()
             bus.publish("typing", {"room_id": room_id, "active": False})
+            bus.publish("agent.state", {"room_id": room_id, "account_id": "", "state": "idle", "snippet": ""})
             return True
         return False
 
@@ -188,7 +183,7 @@ class MuseHub:
         with db.get_db() as conn:
             room = db.get_room(conn, room_id)
             if not room:
-                raise ValueError("Room tidak ditemukan.")
+                raise ValueError("Ruang workspace tidak ditemukan.")
             msg = db.add_message(conn, room_id, "user", "Kamu", "user", text, attachments=attachments)
         bus.publish("message.created", {"room_id": room_id, "message": msg})
         task = asyncio.create_task(self._run_turn(room_id, text))
@@ -209,16 +204,21 @@ class MuseHub:
                 if not plan:
                     return
                 prev_output = ""
-                for member, round_idx in plan:
+                prev_account_id = ""
+                for idx, (member, round_idx) in enumerate(plan):
                     if cancel_ev.is_set():
                         break
+                    if prev_account_id and prev_account_id != member["id"]:
+                        bus.publish("agent.relay", {"room_id": room_id, "from_id": prev_account_id, "to_id": member["id"]})
                     prev_output = await self._run_single_reply(
                         room, member, user_text, mode=mode, round_idx=round_idx,
                         prev_relay_output=prev_output, cancel_ev=cancel_ev,
                     )
+                    prev_account_id = member["id"]
             finally:
                 self._cancel_events.pop(room_id, None)
                 bus.publish("typing", {"room_id": room_id, "active": False})
+                bus.publish("agent.state", {"room_id": room_id, "account_id": "", "state": "idle", "snippet": ""})
 
     async def _run_single_reply(
         self,
@@ -233,10 +233,14 @@ class MuseHub:
     ) -> str:
         room_id = room["id"]
         bus.publish("typing", {"room_id": room_id, "active": True, "speaker": member["name"]})
+        bus.publish("agent.state", {
+            "room_id": room_id, "account_id": member["id"], "name": member["name"],
+            "state": "thinking", "snippet": "Sedang membaca konteks...",
+        })
         with db.get_db() as conn:
             acct = db.get_account(conn, member["id"])
             history = db.list_messages(conn, room_id, limit=30)
-            placeholder = db.add_message(conn, room_id, member["id"], member["name"], member["kind"], "", status="streaming")
+            placeholder = db.add_message(conn, room_id, member["id"], member["name"], "muse", "", status="streaming")
         bus.publish("message.created", {"room_id": room_id, "message": placeholder})
 
         if not acct:
@@ -245,6 +249,10 @@ class MuseHub:
 
         def on_delta(full_text: str) -> None:
             bus.publish("message.delta", {"room_id": room_id, "id": placeholder["id"], "content": full_text})
+            bus.publish("agent.state", {
+                "room_id": room_id, "account_id": member["id"], "name": member["name"],
+                "state": "typing", "snippet": full_text[-90:],
+            })
 
         try:
             client = self._get_client(acct)
@@ -259,7 +267,7 @@ class MuseHub:
                 timeout=WATCHDOG_SECONDS,
             )
         except asyncio.TimeoutError:
-            res = ReplyResult(ok=False, error="Timeout menunggu balasan (watchdog 240 detik).")
+            res = ReplyResult(ok=False, error="Timeout menunggu balasan VM Muse (240 detik).")
         except Exception as exc:
             res = ReplyResult(ok=False, error=str(exc)[:300])
 
@@ -270,11 +278,16 @@ class MuseHub:
             updated = db.update_message(
                 conn,
                 placeholder["id"],
-                content=res.text if res.ok else f"[Gagal: {res.error}]",
+                content=res.text if res.ok else f"[Kendala VM Muse: {res.error}]",
                 status="done" if res.ok else "error",
                 error_text="" if res.ok else res.error,
             )
         bus.publish("message.updated", {"room_id": room_id, "message": updated})
+        bus.publish("agent.state", {
+            "room_id": room_id, "account_id": member["id"], "name": member["name"],
+            "state": "done" if res.ok else "error",
+            "snippet": (res.text[:80] if res.ok else res.error[:60]),
+        })
         return res.text if res.ok else prev_relay_output
 
     async def aclose(self) -> None:

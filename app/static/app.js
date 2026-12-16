@@ -1,5 +1,7 @@
-// Majelis Muse — Clean 2-Column Multi-Account muse.ai Hub client
-// All content is rendered safely with textContent & createElement.
+// Majelis Muse Studio v4.0 — Pure muse.ai Living Workspace Client
+// Uses strictly textContent, createElement, and SVG DOM (createElementNS).
+
+import { MASCOT_CATALOG, createMascotSVG } from "/static/mascots.js";
 
 const MODE_LABELS = {
     discuss: "Diskusi 2x",
@@ -8,13 +10,15 @@ const MODE_LABELS = {
     none: "Manual @tag",
 };
 
-class MuseHubUI {
+class MuseStudioApp {
     constructor() {
         this.accounts = [];
         this.rooms = [];
         this.currentRoomId = null;
         this.messages = [];
         this.pendingAttachments = [];
+        this.liveStates = {};      // account_id -> { state, snippet }
+        this.selectedMascot = "cat";
         this.loginSessionId = null;
     }
 
@@ -35,10 +39,58 @@ class MuseHubUI {
     }
 
     async init() {
+        this.restoreTheme();
+        this.renderWelcomeMascots();
+        this.renderMascotPicker();
         this.bindEvents();
         await Promise.all([this.loadAccounts(), this.loadRooms()]);
         if (this.rooms.length) await this.selectRoom(this.rooms[0].id);
         this.connectSSE();
+    }
+
+    restoreTheme() {
+        const saved = localStorage.getItem("muse_studio_theme") || "daylight";
+        document.documentElement.setAttribute("data-theme", saved);
+    }
+
+    toggleTheme() {
+        const cur = document.documentElement.getAttribute("data-theme") || "daylight";
+        const next = cur === "daylight" ? "twilight" : "daylight";
+        document.documentElement.setAttribute("data-theme", next);
+        localStorage.setItem("muse_studio_theme", next);
+    }
+
+    renderWelcomeMascots() {
+        const holder = document.getElementById("welcomeMascots");
+        if (!holder) return;
+        holder.replaceChildren();
+        const showcase = [
+            ["cat", "#e06d53", "idle"],
+            ["fox", "#3b9b7a", "typing"],
+            ["owl", "#4f6ef7", "thinking"],
+            ["bot", "#d98a2b", "idle"],
+        ];
+        for (const [style, color, state] of showcase) {
+            holder.append(createMascotSVG(style, color, state, 62));
+        }
+    }
+
+    renderMascotPicker() {
+        const holder = document.getElementById("mascotPicker");
+        if (!holder) return;
+        holder.replaceChildren();
+        const palette = ["#e06d53", "#3b9b7a", "#4f6ef7", "#d98a2b", "#a855c7", "#2b9eb3"];
+        MASCOT_CATALOG.forEach((m, idx) => {
+            const btn = this.el("button", `mascot-opt${m.id === this.selectedMascot ? " selected" : ""}`);
+            btn.type = "button";
+            btn.append(createMascotSVG(m.id, palette[idx % palette.length], "idle", 38));
+            btn.append(this.el("span", "", m.label));
+            btn.addEventListener("click", () => {
+                this.selectedMascot = m.id;
+                this.renderMascotPicker();
+            });
+            holder.append(btn);
+        });
     }
 
     connectSSE() {
@@ -46,7 +98,16 @@ class MuseHubUI {
         es.addEventListener("accounts.changed", () => this.loadAccounts());
         es.addEventListener("rooms.changed", async () => {
             await this.loadRooms();
-            if (this.currentRoomId) this.renderChatHeader();
+            if (this.currentRoomId) {
+                this.renderRoomHeader();
+                this.renderStudioFloor();
+            }
+        });
+        es.addEventListener("attachments.changed", () => {
+            if (this.currentRoomId) this.loadSharedFiles();
+        });
+        es.addEventListener("schedules.changed", () => {
+            if (this.currentRoomId) this.loadSchedules();
         });
         es.addEventListener("message.created", (ev) => {
             const { room_id, message } = JSON.parse(ev.data);
@@ -78,14 +139,34 @@ class MuseHubUI {
                 this.renderMessages(true);
             }
         });
+        es.addEventListener("agent.state", (ev) => {
+            const { room_id, account_id, state, snippet } = JSON.parse(ev.data);
+            if (room_id !== this.currentRoomId) return;
+            if (!account_id) {
+                this.liveStates = {};
+            } else {
+                this.liveStates[account_id] = { state, snippet };
+            }
+            this.renderStudioFloor();
+        });
+        es.addEventListener("agent.relay", (ev) => {
+            const { room_id, from_id, to_id } = JSON.parse(ev.data);
+            if (room_id !== this.currentRoomId) return;
+            const fromName = this.accounts.find((a) => a.id === from_id)?.name || "Muse";
+            const toName = this.accounts.find((a) => a.id === to_id)?.name || "Muse";
+            const banner = document.getElementById("relayBanner");
+            banner.textContent = `Estafet: ${fromName} → ${toName}`;
+            banner.hidden = false;
+            setTimeout(() => { banner.hidden = true; }, 4500);
+        });
         es.addEventListener("typing", (ev) => {
             const { room_id, active, speaker } = JSON.parse(ev.data);
             if (room_id !== this.currentRoomId) return;
-            const badge = document.getElementById("typingBadge");
+            const pill = document.getElementById("liveActivityPill");
             const stopBtn = document.getElementById("stopBtn");
-            badge.hidden = !active;
+            pill.hidden = !active;
             stopBtn.hidden = !active;
-            if (active) badge.textContent = `${speaker || "Muse"} sedang menjawab…`;
+            if (active) pill.textContent = `${speaker || "Muse"} sedang mengetik…`;
         });
         es.onerror = () => {
             es.close();
@@ -94,13 +175,21 @@ class MuseHubUI {
     }
 
     bindEvents() {
-        document.getElementById("accountsBtn").addEventListener("click", () => this.openAccounts());
-        document.getElementById("statusBtn").addEventListener("click", () => this.openAccounts());
-        document.getElementById("heroAddAccountBtn").addEventListener("click", () => this.openAccounts());
+        document.getElementById("themeToggleBtn").addEventListener("click", () => this.toggleTheme());
+        document.getElementById("openAgentsBtn").addEventListener("click", () => this.openDrawer());
+        document.getElementById("statusBtn").addEventListener("click", () => this.openDrawer());
+        document.getElementById("heroAddAgentBtn").addEventListener("click", () => this.openDrawer());
+        document.getElementById("closeAgentsBtn").addEventListener("click", () => this.closeDrawer());
+        document.getElementById("agentsBackdrop").addEventListener("click", () => this.closeDrawer());
+
         document.getElementById("newRoomBtn").addEventListener("click", () => this.openNewRoom());
         document.getElementById("heroNewRoomBtn").addEventListener("click", () => this.openNewRoom());
         document.getElementById("roomSettingsBtn").addEventListener("click", () => this.openRoomSettings());
-        document.getElementById("scheduleBtn").addEventListener("click", () => this.openSchedules());
+        document.getElementById("toggleDeskBtn").addEventListener("click", () => {
+            const desk = document.getElementById("workspaceDesk");
+            if (window.innerWidth <= 1080) desk.classList.toggle("force-open");
+            else desk.hidden = !desk.hidden;
+        });
         document.getElementById("roomSearch").addEventListener("input", () => this.renderRooms());
 
         document.querySelectorAll("[data-close]").forEach((btn) => {
@@ -109,30 +198,27 @@ class MuseHubUI {
         document.querySelectorAll(".modal").forEach((m) => {
             m.addEventListener("mousedown", (e) => { if (e.target === m) this.closeModal(m.id); });
         });
-        document.querySelectorAll(".tab-btn").forEach((btn) => {
+        document.querySelectorAll(".tab-pill").forEach((btn) => {
             btn.addEventListener("click", () => {
-                document.querySelectorAll(".tab-btn, .tab-pane").forEach((el) => el.classList.remove("active"));
+                document.querySelectorAll(".tab-pill, .tab-pane").forEach((el) => el.classList.remove("active"));
                 btn.classList.add("active");
                 document.getElementById(btn.dataset.tab).classList.add("active");
             });
         });
 
-        // Account forms
         document.getElementById("saveCookieBtn").addEventListener("click", () => this.saveCookieAccount());
         document.getElementById("startLoginBtn").addEventListener("click", () => this.startMuseLogin());
         document.getElementById("completeLoginBtn").addEventListener("click", () => this.completeMuseLogin());
-        document.getElementById("saveExtBtn").addEventListener("click", () => this.saveExternalAccount());
 
-        // Room modals
         document.getElementById("rKind").addEventListener("change", () => {
             document.getElementById("rModeWrap").hidden = document.getElementById("rKind").value === "direct";
         });
         document.getElementById("createRoomBtn").addEventListener("click", () => this.createRoom());
         document.getElementById("saveRoomBtn").addEventListener("click", () => this.saveRoomSettings());
         document.getElementById("deleteRoomBtn").addEventListener("click", () => this.deleteRoom());
+        document.getElementById("saveBriefBtn").addEventListener("click", () => this.saveBrief());
         document.getElementById("saveSchedBtn").addEventListener("click", () => this.saveSchedule());
 
-        // Composer
         const input = document.getElementById("composerInput");
         document.getElementById("composer").addEventListener("submit", (e) => { e.preventDefault(); this.sendMessage(); });
         input.addEventListener("keydown", (e) => {
@@ -140,7 +226,7 @@ class MuseHubUI {
         });
         input.addEventListener("input", () => {
             input.style.height = "auto";
-            input.style.height = Math.min(input.scrollHeight, 150) + "px";
+            input.style.height = Math.min(input.scrollHeight, 140) + "px";
             this.updateMentionMenu();
         });
         input.addEventListener("paste", async (e) => {
@@ -154,121 +240,141 @@ class MuseHubUI {
             e.target.value = "";
         });
         document.getElementById("stopBtn").addEventListener("click", () => this.stopRoom());
-        document.querySelectorAll(".mode-pill").forEach((pill) => {
-            pill.addEventListener("click", () => this.setQuickMode(pill.dataset.mode));
+        document.querySelectorAll(".mode-chip").forEach((chip) => {
+            chip.addEventListener("click", () => this.setQuickMode(chip.dataset.mode));
         });
+    }
+
+    openDrawer() {
+        document.getElementById("drawerStatus").textContent = "";
+        this.renderAgentCards();
+        document.getElementById("agentsBackdrop").hidden = false;
+        document.getElementById("agentsDrawer").hidden = false;
+    }
+
+    closeDrawer() {
+        document.getElementById("agentsBackdrop").hidden = true;
+        document.getElementById("agentsDrawer").hidden = true;
     }
 
     openModal(id) { document.getElementById(id).classList.add("open"); }
     closeModal(id) { document.getElementById(id).classList.remove("open"); }
 
-    // ---------- Accounts ----------
+    // ---------- Pure muse.ai Accounts ----------
 
     async loadAccounts() {
         this.accounts = (await this.api("/api/accounts")).accounts || [];
+        this.renderSidebarAgents();
         this.renderStatusFooter();
-        if (document.getElementById("accountsModal").classList.contains("open")) this.renderAccountList();
+        if (!document.getElementById("agentsDrawer").hidden) this.renderAgentCards();
+        if (this.currentRoomId) this.renderStudioFloor();
     }
 
     renderStatusFooter() {
-        const muse = this.accounts.filter((a) => a.kind === "muse");
-        const online = muse.filter((a) => a.status === "online").length;
-        const dot = document.getElementById("statusDot");
-        const txt = document.getElementById("statusText");
-        dot.classList.toggle("online", online > 0 || this.accounts.length > 0);
-        txt.textContent = muse.length
-            ? `${muse.length} Akun Muse (${online} online) · Kelola`
-            : "Belum ada akun Muse · Klik untuk tambah";
+        const total = this.accounts.length;
+        const online = this.accounts.filter((a) => a.status === "online").length;
+        document.getElementById("statusDot").classList.toggle("online", online > 0 || total > 0);
+        document.getElementById("statusText").textContent = total
+            ? `${total} Agen muse.ai (${online} VM online)`
+            : "Belum ada agen muse.ai · Tambah";
     }
 
-    openAccounts() {
-        document.getElementById("accountsMsg").textContent = "";
-        this.renderAccountList();
-        this.openModal("accountsModal");
-    }
-
-    renderAccountList() {
-        const box = document.getElementById("accountList");
-        box.replaceChildren();
+    renderSidebarAgents() {
+        const holder = document.getElementById("sidebarAgents");
+        holder.replaceChildren();
         if (!this.accounts.length) {
-            box.append(this.el("p", "muted", "Belum ada akun muse.ai terhubung. Tambahkan di bawah menggunakan Cookie atau Email/OTP."));
+            holder.append(this.el("p", "muted", "Klik + Kelola untuk menambah akun muse.ai."));
             return;
         }
         for (const a of this.accounts) {
-            const card = this.el("div", "acct-card");
-            const info = this.el("div", "acct-info");
-            const av = this.el("div", "avatar", a.name.slice(0, 2).toUpperCase());
-            av.style.background = a.color || "#6366f1";
-            const meta = this.el("div", "acct-meta");
-            meta.append(this.el("strong", "", `${a.name} (${a.kind === "muse" ? "muse.ai" : a.kind})`));
-            const statusText = a.status === "online"
-                ? `Online${a.vm_id ? ` · VM ${a.vm_id.slice(0, 8)}` : ""}`
-                : (a.last_error ? `Error: ${a.last_error.slice(0, 60)}` : `Siap · ${a.hint || ""}`);
-            meta.append(this.el("small", "", statusText));
-            info.append(av, meta);
+            const btn = this.el("button", "mini-agent");
+            btn.type = "button";
+            btn.append(createMascotSVG(a.avatar_style || "cat", a.color || "#e06d53", a.status === "error" ? "error" : "idle", 28));
+            const meta = this.el("div", "mini-agent-meta");
+            meta.append(this.el("strong", "", a.name), this.el("small", "", a.desk_role || "Agen Muse"));
+            const dot = this.el("span", `status-dot${a.status === "online" ? " online" : ""}`);
+            btn.append(meta, dot);
+            btn.addEventListener("click", () => this.openDirectChat(a));
+            holder.append(btn);
+        }
+    }
 
-            const actions = this.el("div", "acct-actions");
-            const chatBtn = this.el("button", "btn secondary sm", "Chat");
-            chatBtn.type = "button";
-            chatBtn.addEventListener("click", () => this.openDirectChat(a));
-            const testBtn = this.el("button", "btn secondary sm", "Uji");
+    renderAgentCards() {
+        const box = document.getElementById("agentCards");
+        box.replaceChildren();
+        if (!this.accounts.length) {
+            box.append(this.el("p", "muted", "Belum ada akun muse.ai. Tambahkan di bawah lewat Cookie atau Email/OTP."));
+            return;
+        }
+        for (const a of this.accounts) {
+            const card = this.el("div", "agent-card");
+            const left = this.el("div", "agent-card-left");
+            left.append(createMascotSVG(a.avatar_style || "cat", a.color || "#e06d53", a.status === "error" ? "error" : "idle", 42));
+            const info = this.el("div");
+            info.append(this.el("strong", "", a.name));
+            const statusLine = a.status === "online"
+                ? `${a.desk_role || "Agen"} · VM ${(a.vm_id || "").slice(0, 8)}`
+                : (a.last_error ? `Kendala: ${a.last_error.slice(0, 48)}` : `${a.desk_role || "Agen"} · ${a.hint || "siap"}`);
+            info.append(this.el("small", "", statusLine));
+            left.append(info);
+
+            const acts = this.el("div", "agent-card-acts");
+            const testBtn = this.el("button", "btn soft sm", "Uji VM");
             testBtn.type = "button";
             testBtn.addEventListener("click", async () => {
                 testBtn.textContent = "…";
                 const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/test`, { method: "POST" });
-                document.getElementById("accountsMsg").textContent = r.ok ? `${a.name}: ${r.detail}` : `${a.name} gagal: ${r.detail}`;
+                document.getElementById("drawerStatus").textContent = r.ok ? `${a.name}: ${r.detail}` : `${a.name}: ${r.detail}`;
                 testBtn.textContent = r.ok ? "OK" : "Gagal";
                 await this.loadAccounts();
             });
-            actions.append(chatBtn, testBtn);
-            if (a.kind === "muse") {
-                const wakeBtn = this.el("button", "btn secondary sm", "Wake");
-                wakeBtn.type = "button";
-                wakeBtn.addEventListener("click", async () => {
-                    const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/wake`, { method: "POST" });
-                    document.getElementById("accountsMsg").textContent = r.detail;
-                });
-                actions.append(wakeBtn);
-            }
+            const wakeBtn = this.el("button", "btn soft sm", "Wake");
+            wakeBtn.type = "button";
+            wakeBtn.addEventListener("click", async () => {
+                const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/wake`, { method: "POST" });
+                document.getElementById("drawerStatus").textContent = r.detail;
+            });
             const delBtn = this.el("button", "btn danger sm", "Hapus");
             delBtn.type = "button";
             delBtn.addEventListener("click", async () => {
-                if (!window.confirm(`Hapus akun ${a.name}?`)) return;
+                if (!window.confirm(`Hapus agen ${a.name}?`)) return;
                 await this.api(`/api/accounts/${encodeURIComponent(a.id)}`, { method: "DELETE" });
                 await Promise.all([this.loadAccounts(), this.loadRooms()]);
             });
-            actions.append(delBtn);
-            card.append(info, actions);
+            acts.append(testBtn, wakeBtn, delBtn);
+            card.append(left, acts);
             box.append(card);
         }
     }
 
     async saveCookieAccount() {
-        const msg = document.getElementById("accountsMsg");
+        const status = document.getElementById("drawerStatus");
         try {
-            const res = await this.api("/api/accounts", {
+            await this.api("/api/accounts", {
                 method: "POST",
                 body: JSON.stringify({
                     name: document.getElementById("cName").value.trim(),
-                    kind: "muse",
-                    role_prompt: document.getElementById("cRole").value.trim(),
+                    desk_role: document.getElementById("cDeskRole").value.trim() || "Agen Muse",
+                    role_prompt: document.getElementById("cRolePrompt").value.trim(),
+                    avatar_style: this.selectedMascot,
                     secret: document.getElementById("cCookie").value.trim(),
                     proxy_url: document.getElementById("cProxy").value.trim(),
                 }),
             });
             document.getElementById("cName").value = "";
-            document.getElementById("cRole").value = "";
+            document.getElementById("cDeskRole").value = "";
+            document.getElementById("cRolePrompt").value = "";
             document.getElementById("cCookie").value = "";
-            msg.textContent = `Akun Muse tersimpan (${res.id}). Klik "Uji" untuk cek koneksi VM.`;
+            status.textContent = "Agen muse.ai berhasil ditambahkan! Klik Uji VM untuk cek koneksi.";
             await this.loadAccounts();
         } catch (err) {
-            msg.textContent = `Gagal: ${err.message}`;
+            status.textContent = `Gagal: ${err.message}`;
         }
     }
 
     async startMuseLogin() {
-        const msg = document.getElementById("accountsMsg");
-        msg.textContent = "Membuka sesi login headless muse.ai…";
+        const status = document.getElementById("drawerStatus");
+        status.textContent = "Menghubungi halaman login muse.ai…";
         try {
             const r = await this.api("/api/muse/login/start", {
                 method: "POST",
@@ -276,14 +382,14 @@ class MuseHubUI {
             });
             this.loginSessionId = r.session_id;
             document.getElementById("otpBox").hidden = false;
-            msg.textContent = "Kode verifikasi dikirim. Cek email lalu masukkan kodenya di bawah.";
+            status.textContent = r.stage === "password" ? "Masukkan password muse.ai kamu." : "Kode verifikasi terkirim! Cek email lalu masukkan di bawah.";
         } catch (err) {
-            msg.textContent = `Gagal: ${err.message}`;
+            status.textContent = `Gagal: ${err.message}`;
         }
     }
 
     async completeMuseLogin() {
-        const msg = document.getElementById("accountsMsg");
+        const status = document.getElementById("drawerStatus");
         try {
             await this.api("/api/muse/login/complete", {
                 method: "POST",
@@ -291,37 +397,16 @@ class MuseHubUI {
                     session_id: this.loginSessionId,
                     code: document.getElementById("eCode").value.trim(),
                     name: document.getElementById("eName").value.trim() || "Muse",
-                    role_prompt: document.getElementById("eRole").value.trim(),
+                    desk_role: document.getElementById("eDeskRole").value.trim() || "Agen Muse",
+                    avatar_style: this.selectedMascot,
                 }),
             });
             document.getElementById("otpBox").hidden = true;
             document.getElementById("eCode").value = "";
-            msg.textContent = "Login berhasil dan Cookie tersimpan terenkripsi!";
+            status.textContent = "Login muse.ai berhasil! Agen siap dipakai di studio.";
             await this.loadAccounts();
         } catch (err) {
-            msg.textContent = `Gagal: ${err.message}`;
-        }
-    }
-
-    async saveExternalAccount() {
-        const msg = document.getElementById("accountsMsg");
-        try {
-            await this.api("/api/accounts", {
-                method: "POST",
-                body: JSON.stringify({
-                    name: document.getElementById("xName").value.trim(),
-                    kind: document.getElementById("xKind").value,
-                    endpoint: document.getElementById("xEndpoint").value.trim(),
-                    model_id: document.getElementById("xModel").value.trim(),
-                    secret: document.getElementById("xKey").value.trim(),
-                }),
-            });
-            document.getElementById("xName").value = "";
-            document.getElementById("xKey").value = "";
-            msg.textContent = "AI eksternal tersimpan.";
-            await this.loadAccounts();
-        } catch (err) {
-            msg.textContent = `Gagal: ${err.message}`;
+            status.textContent = `Gagal: ${err.message}`;
         }
     }
 
@@ -330,12 +415,12 @@ class MuseHubUI {
             method: "POST",
             body: JSON.stringify({ name: account.name, kind: "direct", member_ids: [account.id], auto_mode: "none" }),
         });
-        this.closeModal("accountsModal");
+        this.closeDrawer();
         await this.loadRooms();
         await this.selectRoom(res.room.id);
     }
 
-    // ---------- Rooms ----------
+    // ---------- Workspace Rooms & Living Studio Floor ----------
 
     async loadRooms() {
         this.rooms = (await this.api("/api/rooms")).rooms || [];
@@ -348,24 +433,111 @@ class MuseHubUI {
         list.replaceChildren();
         const filtered = this.rooms.filter((r) => !q || r.name.toLowerCase().includes(q));
         if (!filtered.length) {
-            list.append(this.el("p", "muted", "Belum ada ruang. Klik ＋ untuk menghubungkan akun Muse."));
+            list.append(this.el("p", "muted", "Belum ada ruang kerja. Klik + di atas."));
             return;
         }
         for (const r of filtered) {
             const btn = this.el("button", `room-item${r.id === this.currentRoomId ? " active" : ""}`);
             btn.type = "button";
-            const av = this.el("div", "avatar", r.kind === "group" ? `${r.members.length}M` : r.name.slice(0, 2).toUpperCase());
-            av.style.background = r.members[0]?.color || "#6366f1";
-            const meta = this.el("div", "room-meta");
+            const badge = this.el("div", "room-badge-icon", r.kind === "group" ? `${r.members.length}M` : r.name.slice(0, 2).toUpperCase());
+            badge.style.background = r.members[0]?.color || "#e06d53";
+            const info = this.el("div", "room-info");
             const top = this.el("div", "room-top");
             top.append(this.el("span", "room-name", r.name));
-            top.append(this.el("span", "room-tag", r.kind === "direct" ? "1-on-1" : (MODE_LABELS[r.auto_mode] || "Grup")));
-            const preview = r.last_message ? `${r.last_message.sender_name}: ${r.last_message.content}` : `${r.members.map((m) => m.name).join(", ")}`;
-            meta.append(top, this.el("div", "room-preview", preview));
-            btn.append(av, meta);
+            top.append(this.el("span", "room-mode-tag", r.kind === "direct" ? "1-on-1" : (MODE_LABELS[r.auto_mode] || "Tim")));
+            const preview = r.last_message ? `${r.last_message.sender_name}: ${r.last_message.content}` : (r.members.map((m) => m.name).join(", ") || "Kosong");
+            info.append(top, this.el("div", "room-preview", preview));
+            btn.append(badge, info);
             btn.addEventListener("click", () => this.selectRoom(r.id));
             list.append(btn);
         }
+    }
+
+    currentRoom() { return this.rooms.find((r) => r.id === this.currentRoomId) || null; }
+
+    async selectRoom(roomId) {
+        this.currentRoomId = roomId;
+        this.liveStates = {};
+        this.pendingAttachments = [];
+        this.renderAttachTray();
+        document.getElementById("emptyState").hidden = true;
+        document.getElementById("workspaceView").hidden = false;
+        this.renderRooms();
+        this.renderRoomHeader();
+        this.renderStudioFloor();
+        const room = this.currentRoom();
+        document.getElementById("briefInput").value = room?.brief || "";
+        this.messages = (await this.api(`/api/rooms/${encodeURIComponent(roomId)}/messages`)).messages || [];
+        this.renderMessages(true);
+        await Promise.all([this.loadSharedFiles(), this.loadSchedules()]);
+    }
+
+    renderRoomHeader() {
+        const room = this.currentRoom();
+        if (!room) return;
+        document.getElementById("roomTitle").textContent = room.name;
+        document.getElementById("roomMeta").textContent = room.kind === "direct"
+            ? "MEJA 1-ON-1 MUSE.AI"
+            : `${room.members.length} AGEN MUSE · ${MODE_LABELS[room.auto_mode] || room.auto_mode}`;
+        const bar = document.getElementById("modeBar");
+        bar.hidden = room.kind !== "group";
+        bar.querySelectorAll(".mode-chip").forEach((c) => c.classList.toggle("active", c.dataset.mode === room.auto_mode));
+    }
+
+    renderStudioFloor() {
+        const room = this.currentRoom();
+        const stage = document.getElementById("deskStage");
+        stage.replaceChildren();
+        if (!room || !room.members.length) {
+            stage.append(this.el("p", "muted", "Belum ada agen muse.ai di ruang ini."));
+            return;
+        }
+        for (const m of room.members) {
+            const live = this.liveStates[m.id];
+            let mood = "idle";
+            let label = m.status === "online" ? "Siap di meja" : "Stanby";
+            if (live && (live.state === "thinking" || live.state === "typing")) {
+                mood = live.state;
+                label = live.state === "typing" ? "Mengetik…" : "Berpikir…";
+            } else if (live && live.state === "error") {
+                mood = "error";
+                label = "Kendala VM";
+            } else if (m.status === "error") {
+                mood = "sleeping";
+                label = "VM Tidur / Zzz";
+            }
+
+            const desk = this.el("button", `agent-desk${mood === "thinking" || mood === "typing" ? " is-active" : ""}${mood === "error" ? " is-error" : ""}${m.status === "online" ? " is-online" : ""}`);
+            desk.type = "button";
+            if (live && live.snippet && (live.state === "thinking" || live.state === "typing")) {
+                desk.append(this.el("div", "speech-bubble", live.snippet));
+            }
+            desk.append(this.el("span", "desk-lamp"));
+            desk.append(createMascotSVG(m.avatar_style || "cat", m.color || "#e06d53", mood, 64));
+            const surface = this.el("div", "desk-surface");
+            surface.append(
+                this.el("span", "desk-name", m.name),
+                this.el("span", "desk-role", m.desk_role || "Agen Muse"),
+                this.el("span", "desk-state-pill", label),
+            );
+            desk.append(surface);
+            desk.addEventListener("click", () => {
+                const input = document.getElementById("composerInput");
+                input.value = `@${m.name} ` + input.value;
+                input.focus();
+            });
+            stage.append(desk);
+        }
+    }
+
+    async setQuickMode(mode) {
+        if (!this.currentRoomId) return;
+        await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}`, {
+            method: "PUT",
+            body: JSON.stringify({ auto_mode: mode }),
+        });
+        await this.loadRooms();
+        this.renderRoomHeader();
     }
 
     openNewRoom() {
@@ -373,15 +545,13 @@ class MuseHubUI {
         const box = document.getElementById("rMemberChecks");
         box.replaceChildren();
         if (!this.accounts.length) {
-            box.append(this.el("p", "muted", "Tambahkan minimal 1 akun muse.ai terlebih dahulu di Kelola Akun."));
+            box.append(this.el("p", "muted", "Hubungkan minimal 1 akun muse.ai dulu di tombol + Kelola."));
         } else {
             for (const a of this.accounts) {
                 const lbl = this.el("label", "check-item");
                 const cb = document.createElement("input");
-                cb.type = "checkbox";
-                cb.value = a.id;
-                cb.checked = true;
-                lbl.append(cb, this.el("span", "", a.name));
+                cb.type = "checkbox"; cb.value = a.id; cb.checked = true;
+                lbl.append(cb, this.el("span", "", `${a.name} (${a.desk_role || "Agen"})`));
                 box.append(lbl);
             }
         }
@@ -392,56 +562,26 @@ class MuseHubUI {
         const err = document.getElementById("newRoomErr");
         const kind = document.getElementById("rKind").value;
         const memberIds = Array.from(document.querySelectorAll("#rMemberChecks input:checked")).map((n) => n.value);
+        if (!memberIds.length) { err.textContent = "Pilih minimal 1 agen muse.ai."; return; }
         let name = document.getElementById("rName").value.trim();
-        if (!memberIds.length) { err.textContent = "Pilih minimal satu akun Muse."; return; }
-        if (!name) name = kind === "direct" ? (this.accounts.find((a) => a.id === memberIds[0])?.name || "Muse") : "Grup Muse";
+        if (!name) name = kind === "direct" ? (this.accounts.find((a) => a.id === memberIds[0])?.name || "Muse") : "Studio Tim Muse";
         try {
             const res = await this.api("/api/rooms", {
                 method: "POST",
-                body: JSON.stringify({ name, kind, member_ids: memberIds, auto_mode: document.getElementById("rMode").value }),
+                body: JSON.stringify({
+                    name, kind, member_ids: memberIds,
+                    auto_mode: document.getElementById("rMode").value,
+                    brief: document.getElementById("rBrief").value.trim(),
+                }),
             });
             document.getElementById("rName").value = "";
+            document.getElementById("rBrief").value = "";
             this.closeModal("newRoomModal");
             await this.loadRooms();
             await this.selectRoom(res.room.id);
         } catch (e) {
             err.textContent = e.message;
         }
-    }
-
-    async selectRoom(roomId) {
-        this.currentRoomId = roomId;
-        this.pendingAttachments = [];
-        this.renderAttachTray();
-        document.getElementById("emptyState").hidden = true;
-        document.getElementById("chatView").hidden = false;
-        this.renderRooms();
-        this.renderChatHeader();
-        this.messages = (await this.api(`/api/rooms/${encodeURIComponent(roomId)}/messages`)).messages || [];
-        this.renderMessages(true);
-    }
-
-    currentRoom() { return this.rooms.find((r) => r.id === this.currentRoomId) || null; }
-
-    renderChatHeader() {
-        const room = this.currentRoom();
-        if (!room) return;
-        document.getElementById("chatTitle").textContent = room.name;
-        const membersText = room.members.map((m) => m.name).join(" · ") || "Belum ada anggota";
-        document.getElementById("chatSubtitle").textContent = room.kind === "direct" ? `Chat 1-on-1 · ${membersText}` : `Terhubung: ${membersText}`;
-        const bar = document.getElementById("modeBar");
-        bar.hidden = room.kind !== "group";
-        bar.querySelectorAll(".mode-pill").forEach((p) => p.classList.toggle("active", p.dataset.mode === room.auto_mode));
-    }
-
-    async setQuickMode(mode) {
-        if (!this.currentRoomId) return;
-        await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}`, {
-            method: "PUT",
-            body: JSON.stringify({ auto_mode: mode }),
-        });
-        await this.loadRooms();
-        this.renderChatHeader();
     }
 
     openRoomSettings() {
@@ -455,9 +595,7 @@ class MuseHubUI {
         for (const a of this.accounts) {
             const lbl = this.el("label", "check-item");
             const cb = document.createElement("input");
-            cb.type = "checkbox";
-            cb.value = a.id;
-            cb.checked = active.has(a.id);
+            cb.type = "checkbox"; cb.value = a.id; cb.checked = active.has(a.id);
             lbl.append(cb, this.el("span", "", a.name));
             box.append(lbl);
         }
@@ -465,9 +603,8 @@ class MuseHubUI {
     }
 
     async saveRoomSettings() {
-        const err = document.getElementById("editRoomErr");
         const memberIds = Array.from(document.querySelectorAll("#editMemberChecks input:checked")).map((n) => n.value);
-        if (!memberIds.length) { err.textContent = "Pilih minimal 1 akun."; return; }
+        if (!memberIds.length) { document.getElementById("editRoomErr").textContent = "Pilih minimal 1 agen."; return; }
         await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}`, {
             method: "PUT",
             body: JSON.stringify({
@@ -478,55 +615,138 @@ class MuseHubUI {
         });
         this.closeModal("roomSettingsModal");
         await this.loadRooms();
-        this.renderChatHeader();
+        this.renderRoomHeader();
+        this.renderStudioFloor();
     }
 
     async deleteRoom() {
-        if (!window.confirm("Hapus ruang dan riwayat percakapannya?")) return;
+        if (!window.confirm("Hapus ruang kerja beserta riwayatnya?")) return;
         await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}`, { method: "DELETE" });
         this.closeModal("roomSettingsModal");
         this.currentRoomId = null;
         await this.loadRooms();
         if (this.rooms.length) await this.selectRoom(this.rooms[0].id);
         else {
-            document.getElementById("chatView").hidden = true;
+            document.getElementById("workspaceView").hidden = true;
             document.getElementById("emptyState").hidden = false;
         }
     }
 
-    // ---------- Messages, Mentions, Upload & Stop ----------
+    // ---------- Brief, Shared Files & Schedules ----------
+
+    async saveBrief() {
+        if (!this.currentRoomId) return;
+        const st = document.getElementById("briefStatus");
+        await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}`, {
+            method: "PUT",
+            body: JSON.stringify({ brief: document.getElementById("briefInput").value }),
+        });
+        st.textContent = "Brief ruang tersimpan untuk semua agen.";
+        setTimeout(() => { st.textContent = ""; }, 2500);
+        await this.loadRooms();
+    }
+
+    async loadSharedFiles() {
+        const holder = document.getElementById("sharedFiles");
+        const data = await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/attachments`);
+        holder.replaceChildren();
+        if (!data.attachments.length) {
+            holder.append(this.el("p", "muted", "Belum ada lampiran di ruang ini."));
+            return;
+        }
+        for (const f of data.attachments) {
+            const link = this.el("a", "file-row", f.filename);
+            link.href = f.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            holder.append(link);
+        }
+    }
+
+    async loadSchedules() {
+        const list = document.getElementById("schedList");
+        const data = await this.api(`/api/schedules?room_id=${encodeURIComponent(this.currentRoomId)}`);
+        list.replaceChildren();
+        if (!data.schedules.length) {
+            list.append(this.el("p", "muted", "Belum ada jadwal rutin."));
+            return;
+        }
+        for (const s of data.schedules) {
+            const item = this.el("div", "sched-item");
+            item.append(this.el("strong", "", `${s.name || "Rutin"} (${s.schedule_type} ${s.time_hm})`));
+            item.append(this.el("span", "muted", s.prompt));
+            const acts = this.el("div", "row-gap");
+            const run = this.el("button", "btn soft sm", "Jalankan");
+            run.type = "button";
+            run.addEventListener("click", () => this.api(`/api/schedules/${s.id}/run`, { method: "POST" }));
+            const del = this.el("button", "btn danger sm", "Hapus");
+            del.type = "button";
+            del.addEventListener("click", async () => {
+                await this.api(`/api/schedules/${s.id}`, { method: "DELETE" });
+                await this.loadSchedules();
+            });
+            acts.append(run, del);
+            item.append(acts);
+            list.append(item);
+        }
+    }
+
+    async saveSchedule() {
+        const prompt = document.getElementById("sPrompt").value.trim();
+        if (!prompt || !this.currentRoomId) return;
+        await this.api("/api/schedules", {
+            method: "POST",
+            body: JSON.stringify({
+                room_id: this.currentRoomId,
+                name: document.getElementById("sName").value.trim(),
+                prompt,
+                schedule_type: document.getElementById("sType").value,
+                time_hm: document.getElementById("sTime").value.trim() || "09:00",
+            }),
+        });
+        document.getElementById("sPrompt").value = "";
+        await this.loadSchedules();
+    }
+
+    // ---------- Messages, Mentions & Upload ----------
 
     renderMessages(scroll = false) {
         const holder = document.getElementById("messageList");
         holder.replaceChildren();
         if (!this.messages.length) {
-            holder.append(this.el("p", "muted", "Mulai percakapan. Di grup, kirim pesan untuk langsung memicu diskusi/estafet antar akun Muse, atau ketik @nama untuk panggil akun tertentu."));
+            holder.append(this.el("p", "muted", "Ruang kerja siap. Tulis arahan untuk tim agen muse.ai di bawah, atau klik karakter di meja studio untuk @tag langsung."));
             return;
         }
-        const colors = Object.fromEntries(this.accounts.map((a) => [a.id, a.color]));
+        const byId = Object.fromEntries(this.accounts.map((a) => [a.id, a]));
         for (const m of this.messages) {
-            const row = this.el("div", `msg ${m.sender_kind === "user" ? "user" : "bot"}${m.status === "error" ? " error" : ""}`);
+            const isUser = m.sender_kind === "user";
+            const row = this.el("div", `msg ${isUser ? "user" : "bot"}${m.status === "error" ? " error" : ""}`);
             row.dataset.msgId = String(m.id);
-            const av = this.el("div", "avatar", (m.sender_name || "?").slice(0, 2).toUpperCase());
-            av.style.background = m.sender_kind === "user" ? "#334155" : (colors[m.sender_id] || "#6366f1");
+            const av = this.el("div", "msg-av");
+            if (isUser) {
+                av.textContent = "K";
+            } else {
+                const acct = byId[m.sender_id];
+                av.append(createMascotSVG(acct?.avatar_style || "cat", acct?.color || "#e06d53", "idle", 30));
+            }
             const bubble = this.el("div", "msg-bubble");
             const head = this.el("div", "msg-head");
-            head.append(this.el("span", "msg-author", m.sender_name));
-            head.append(this.el("span", "msg-time", new Date(m.created_at).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })));
-            const text = this.el("div", "msg-text", m.content || (m.status === "streaming" ? "Sedang berpikir…" : ""));
-            bubble.append(head, text);
+            head.append(
+                this.el("span", "msg-author", m.sender_name),
+                this.el("span", "msg-time mono", new Date(m.created_at).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })),
+            );
+            const body = this.el("div", "msg-text", m.content || (m.status === "streaming" ? "Sedang menyusun jawaban…" : ""));
+            bubble.append(head, body);
             if (m.attachments && m.attachments.length) {
                 const atts = this.el("div", "msg-atts");
                 for (const att of m.attachments) {
                     if ((att.mime_type || "").startsWith("image/")) {
                         const img = document.createElement("img");
-                        img.src = att.url;
-                        img.alt = att.filename;
+                        img.src = att.url; img.alt = att.filename;
                         atts.append(img);
                     } else {
                         const a = this.el("a", "msg-att-link", att.filename);
-                        a.href = att.url;
-                        a.target = "_blank";
+                        a.href = att.url; a.target = "_blank";
                         atts.append(a);
                     }
                 }
@@ -547,8 +767,8 @@ class MuseHubUI {
         if (!m || !room || room.kind !== "group") { menu.hidden = true; return; }
         const q = m[1].toLowerCase();
         const items = [
-            { tok: "all", label: "@all — Semua akun Muse diskusi 2 putaran" },
-            ...room.members.map((mb) => ({ tok: mb.name, label: `@${mb.name}` })),
+            { tok: "all", label: "@all — Seluruh tim agen muse.ai diskusi 2 putaran" },
+            ...room.members.map((mb) => ({ tok: mb.name, label: `@${mb.name} — ${mb.desk_role || "Agen"}` })),
         ].filter((i) => i.tok.toLowerCase().startsWith(q));
         menu.replaceChildren();
         for (const it of items) {
@@ -583,10 +803,7 @@ class MuseHubUI {
         const tray = document.getElementById("attachTray");
         tray.replaceChildren();
         tray.hidden = !this.pendingAttachments.length;
-        for (const att of this.pendingAttachments) {
-            const chip = this.el("span", "attach-chip", att.filename);
-            tray.append(chip);
-        }
+        for (const att of this.pendingAttachments) tray.append(this.el("span", "attach-chip", att.filename));
     }
 
     async sendMessage() {
@@ -613,70 +830,10 @@ class MuseHubUI {
         if (!this.currentRoomId) return;
         await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/stop`, { method: "POST" });
     }
-
-    // ---------- Schedules ----------
-
-    async openSchedules() {
-        if (!this.currentRoomId) return;
-        await this.loadSchedules();
-        this.openModal("scheduleModal");
-    }
-
-    async loadSchedules() {
-        const list = document.getElementById("schedList");
-        const data = await this.api(`/api/schedules?room_id=${encodeURIComponent(this.currentRoomId)}`);
-        list.replaceChildren();
-        if (!data.schedules.length) {
-            list.append(this.el("p", "muted", "Belum ada jadwal untuk ruang ini."));
-            return;
-        }
-        for (const s of data.schedules) {
-            const row = this.el("div", "sched-item");
-            row.append(this.el("span", "", `${s.name || "Jadwal"} (${s.schedule_type} ${s.time_hm}): ${s.prompt.slice(0, 40)}`));
-            const acts = this.el("div", "row-gap");
-            const run = this.el("button", "btn secondary sm", "Jalankan");
-            run.type = "button";
-            run.addEventListener("click", async () => {
-                await this.api(`/api/schedules/${s.id}/run`, { method: "POST" });
-                this.closeModal("scheduleModal");
-            });
-            const del = this.el("button", "btn danger sm", "Hapus");
-            del.type = "button";
-            del.addEventListener("click", async () => {
-                await this.api(`/api/schedules/${s.id}`, { method: "DELETE" });
-                await this.loadSchedules();
-            });
-            acts.append(run, del);
-            row.append(acts);
-            list.append(row);
-        }
-    }
-
-    async saveSchedule() {
-        const err = document.getElementById("schedErr");
-        err.textContent = "";
-        try {
-            await this.api("/api/schedules", {
-                method: "POST",
-                body: JSON.stringify({
-                    room_id: this.currentRoomId,
-                    name: document.getElementById("sName").value.trim(),
-                    prompt: document.getElementById("sPrompt").value.trim(),
-                    schedule_type: document.getElementById("sType").value,
-                    time_hm: document.getElementById("sTime").value.trim() || "09:00",
-                    interval_minutes: Number(document.getElementById("sInterval").value || 60),
-                }),
-            });
-            document.getElementById("sPrompt").value = "";
-            await this.loadSchedules();
-        } catch (e) {
-            err.textContent = e.message;
-        }
-    }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-    const app = new MuseHubUI();
-    window.museHub = app;
+    const app = new MuseStudioApp();
+    window.museStudio = app;
     app.init();
 });

@@ -21,8 +21,6 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-import httpx
-
 from app.muse_cookies import parse_cookies
 from app.muse_noise import NoiseXXSession
 from app.muse_proto import get_proto_classes
@@ -445,51 +443,3 @@ class MuseAccountClient:
         if self._gw is not None:
             self._gw.close()
             self._gw = None
-
-
-class ExternalAIClient:
-    """Optional secondary client for OpenAI-compatible or Gemini bots in Muse groups."""
-
-    def __init__(self, kind: str, endpoint: str, model_id: str, secret: str) -> None:
-        self.kind = kind
-        self.endpoint = endpoint.rstrip("/")
-        self.model_id = model_id
-        self.secret = secret
-
-    async def test(self) -> tuple[bool, str, str]:
-        try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                if self.kind == "gemini":
-                    r = await client.get(self.endpoint, headers={"x-goog-api-key": self.secret})
-                else:
-                    r = await client.get(f"{self.endpoint}/models", headers={"Authorization": f"Bearer {self.secret}"})
-            return (True, "Tersambung", "") if r.status_code < 400 else (False, f"HTTP {r.status_code}", "")
-        except Exception as exc:
-            return False, str(exc)[:200], ""
-
-    async def reply(self, prompt: str, **kwargs) -> ReplyResult:
-        try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                if self.kind == "gemini":
-                    url = f"{self.endpoint}/{self.model_id}:generateContent"
-                    r = await client.post(
-                        url,
-                        headers={"x-goog-api-key": self.secret},
-                        json={"contents": [{"role": "user", "parts": [{"text": prompt}]}]},
-                    )
-                    if r.status_code >= 400:
-                        return ReplyResult(ok=False, error=f"HTTP {r.status_code}: {r.text[:200]}")
-                    parts = (((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-                    text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
-                    return ReplyResult(ok=bool(text), text=text, error="" if text else "Respons Gemini kosong.")
-                r = await client.post(
-                    f"{self.endpoint}/chat/completions",
-                    headers={"Authorization": f"Bearer {self.secret}"},
-                    json={"model": self.model_id, "messages": [{"role": "user", "content": prompt}], "stream": False},
-                )
-                if r.status_code >= 400:
-                    return ReplyResult(ok=False, error=f"HTTP {r.status_code}: {r.text[:200]}")
-                msg = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-                return ReplyResult(ok=bool(msg), text=msg, error="" if msg else "Respons kosong.")
-        except Exception as exc:
-            return ReplyResult(ok=False, error=str(exc)[:200])

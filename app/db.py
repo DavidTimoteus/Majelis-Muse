@@ -1,7 +1,7 @@
-"""SQLite persistence for Majelis Muse — Multi-Account muse.ai Hub.
+"""SQLite persistence for Majelis Muse Studio — 100% Pure muse.ai Agent Workspace.
 
-Single-file WAL database (data/musehub.db). Secrets are stored strictly as
-AES-GCM ciphertext; plaintext credentials never touch this module.
+Single-file WAL database (data/musehub.db). Secrets (Muse cookies) are stored
+strictly as AES-GCM ciphertext.
 """
 
 from __future__ import annotations
@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Final, Iterator
 
 DB_FILE: Final[Path] = Path(__file__).parent.parent / "data" / "musehub.db"
-ACCOUNT_KINDS: Final[frozenset[str]] = frozenset({"muse", "openai", "gemini"})
 AUTO_MODES: Final[frozenset[str]] = frozenset({"none", "all", "discuss", "relay"})
+AVATAR_STYLES: Final[tuple[str, ...]] = ("cat", "fox", "owl", "bot", "bear", "bunny")
 AVATAR_COLORS: Final[tuple[str, ...]] = (
-    "#6366f1", "#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#8b5cf6", "#ef4444", "#14b8a6",
+    "#e06d53", "#3b9b7a", "#4f6ef7", "#d98a2b", "#a855c7", "#2b9eb3", "#d65d7a", "#5f8d4e",
 )
 
 
@@ -41,6 +41,12 @@ def get_db() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, col: str, decl: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if col not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+
 def init_db() -> None:
     with get_db() as conn:
         conn.executescript(
@@ -49,9 +55,9 @@ def init_db() -> None:
                 id TEXT PRIMARY KEY,
                 name TEXT UNIQUE NOT NULL,
                 kind TEXT NOT NULL DEFAULT 'muse',
+                desk_role TEXT NOT NULL DEFAULT 'Agen Muse',
                 role_prompt TEXT NOT NULL DEFAULT '',
-                endpoint TEXT NOT NULL DEFAULT '',
-                model_id TEXT NOT NULL DEFAULT '',
+                avatar_style TEXT NOT NULL DEFAULT 'cat',
                 vm_id TEXT NOT NULL DEFAULT '',
                 proxy_url TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
@@ -60,7 +66,7 @@ def init_db() -> None:
                 status TEXT NOT NULL DEFAULT 'idle',
                 last_error TEXT NOT NULL DEFAULT '',
                 last_checked_at TEXT,
-                color TEXT NOT NULL DEFAULT '#6366f1',
+                color TEXT NOT NULL DEFAULT '#e06d53',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -70,6 +76,7 @@ def init_db() -> None:
                 name TEXT NOT NULL,
                 kind TEXT NOT NULL DEFAULT 'group',
                 auto_mode TEXT NOT NULL DEFAULT 'discuss',
+                brief TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -142,10 +149,16 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_schedules_due ON scheduled_tasks(enabled, next_run_at);
             """
         )
+        # Idempotent additive columns for existing musehub.db files
+        _ensure_column(conn, "accounts", "desk_role", "TEXT NOT NULL DEFAULT 'Agen Muse'")
+        _ensure_column(conn, "accounts", "avatar_style", "TEXT NOT NULL DEFAULT 'cat'")
+        _ensure_column(conn, "rooms", "brief", "TEXT NOT NULL DEFAULT ''")
+        # Remove any legacy non-muse accounts so workspace stays 100% pure muse.ai
+        conn.execute("DELETE FROM accounts WHERE kind != 'muse'")
 
 
 # ---------------------------------------------------------------------------
-# Accounts (muse.ai accounts + optional external AI)
+# Muse Accounts (Agents)
 # ---------------------------------------------------------------------------
 
 
@@ -153,15 +166,15 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
     cols = (
         "*"
         if include_secret
-        else "id, name, kind, role_prompt, endpoint, model_id, vm_id, proxy_url, "
+        else "id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, "
              "enabled, hint, status, last_error, last_checked_at, color, created_at, updated_at"
     )
-    rows = conn.execute(f"SELECT {cols} FROM accounts ORDER BY kind='muse' DESC, created_at ASC").fetchall()
+    rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()
     return [dict(r) for r in rows]
 
 
 def get_account(conn: sqlite3.Connection, account_id: str) -> dict | None:
-    row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    row = conn.execute("SELECT * FROM accounts WHERE id = ? AND kind = 'muse'", (account_id,)).fetchone()
     return dict(row) if row else None
 
 
@@ -170,11 +183,10 @@ def upsert_account(
     *,
     account_id: str | None,
     name: str,
-    kind: str,
     ciphertext: bytes,
+    desk_role: str = "Agen Muse",
     role_prompt: str = "",
-    endpoint: str = "",
-    model_id: str = "",
+    avatar_style: str = "cat",
     vm_id: str = "",
     proxy_url: str = "",
     hint: str = "",
@@ -182,23 +194,22 @@ def upsert_account(
     status: str = "idle",
     color: str | None = None,
 ) -> str:
-    aid = (account_id or f"{kind}-{uuid.uuid4().hex[:8]}").strip()
+    aid = (account_id or f"muse-{uuid.uuid4().hex[:8]}").strip()
     now = now_iso()
-    if not color:
-        count = int(conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
-        color = AVATAR_COLORS[count % len(AVATAR_COLORS)]
+    count = int(conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
+    chosen_color = color or AVATAR_COLORS[count % len(AVATAR_COLORS)]
+    chosen_avatar = avatar_style if avatar_style in AVATAR_STYLES else AVATAR_STYLES[count % len(AVATAR_STYLES)]
     conn.execute(
         """
         INSERT INTO accounts
-            (id, name, kind, role_prompt, endpoint, model_id, vm_id, proxy_url,
+            (id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url,
              enabled, encrypted_secret, hint, status, color, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, 'muse', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
-            kind = excluded.kind,
+            desk_role = excluded.desk_role,
             role_prompt = excluded.role_prompt,
-            endpoint = excluded.endpoint,
-            model_id = excluded.model_id,
+            avatar_style = excluded.avatar_style,
             vm_id = CASE WHEN excluded.vm_id != '' THEN excluded.vm_id ELSE accounts.vm_id END,
             proxy_url = excluded.proxy_url,
             enabled = excluded.enabled,
@@ -208,9 +219,10 @@ def upsert_account(
             updated_at = excluded.updated_at
         """,
         (
-            aid, name.strip()[:48], kind, role_prompt.strip()[:3000], endpoint.strip()[:300],
-            model_id.strip()[:200], vm_id.strip()[:120], proxy_url.strip()[:300],
-            int(bool(enabled)), ciphertext, hint[:120], status[:40], color, now, now,
+            aid, name.strip()[:48], (desk_role or "Agen Muse").strip()[:48],
+            role_prompt.strip()[:3000], chosen_avatar, vm_id.strip()[:120],
+            proxy_url.strip()[:300], int(bool(enabled)), ciphertext, hint[:120],
+            status[:40], chosen_color, now, now,
         ),
     )
     return aid
@@ -232,20 +244,16 @@ def set_account_status(
 
 
 def delete_account(conn: sqlite3.Connection, account_id: str) -> bool:
-    cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
-    return cur.rowcount > 0
+    return conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,)).rowcount > 0
 
 
 # ---------------------------------------------------------------------------
-# Rooms & Members (1-on-1 and Multi-Account Groups)
+# Workspace Rooms & Members
 # ---------------------------------------------------------------------------
 
 
 def list_rooms(conn: sqlite3.Connection) -> list[dict]:
-    rooms = [
-        dict(r)
-        for r in conn.execute("SELECT * FROM rooms ORDER BY updated_at DESC, created_at DESC").fetchall()
-    ]
+    rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY updated_at DESC, created_at DESC").fetchall()]
     for room in rooms:
         room["members"] = get_room_members(conn, room["id"])
         last = conn.execute(
@@ -268,10 +276,10 @@ def get_room(conn: sqlite3.Connection, room_id: str) -> dict | None:
 def get_room_members(conn: sqlite3.Connection, room_id: str) -> list[dict]:
     rows = conn.execute(
         """
-        SELECT a.id, a.name, a.kind, a.role_prompt, a.endpoint, a.model_id, a.vm_id,
-               a.proxy_url, a.enabled, a.status, a.color, rm.sort_order, rm.muse_session_id
+        SELECT a.id, a.name, a.kind, a.desk_role, a.role_prompt, a.avatar_style,
+               a.vm_id, a.proxy_url, a.enabled, a.status, a.color, rm.sort_order, rm.muse_session_id
         FROM room_members rm JOIN accounts a ON a.id = rm.account_id
-        WHERE rm.room_id = ? ORDER BY rm.sort_order ASC, a.name ASC
+        WHERE rm.room_id = ? AND a.kind = 'muse' ORDER BY rm.sort_order ASC, a.name ASC
         """,
         (room_id,),
     ).fetchall()
@@ -280,32 +288,24 @@ def get_room_members(conn: sqlite3.Connection, room_id: str) -> list[dict]:
 
 def find_direct_room(conn: sqlite3.Connection, account_id: str) -> dict | None:
     row = conn.execute(
-        """
-        SELECT r.id FROM rooms r
-        JOIN room_members rm ON rm.room_id = r.id
-        WHERE r.kind = 'direct' AND rm.account_id = ?
-        LIMIT 1
-        """,
+        "SELECT r.id FROM rooms r JOIN room_members rm ON rm.room_id = r.id WHERE r.kind = 'direct' AND rm.account_id = ? LIMIT 1",
         (account_id,),
     ).fetchone()
     return get_room(conn, row["id"]) if row else None
 
 
 def create_room(
-    conn: sqlite3.Connection, name: str, kind: str, member_ids: list[str], auto_mode: str = "discuss"
+    conn: sqlite3.Connection, name: str, kind: str, member_ids: list[str], auto_mode: str = "discuss", brief: str = ""
 ) -> str:
     rid = f"room-{uuid.uuid4().hex[:10]}"
     now = now_iso()
     mode = auto_mode if auto_mode in AUTO_MODES else "discuss"
     conn.execute(
-        "INSERT INTO rooms (id, name, kind, auto_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (rid, name.strip()[:64], kind, mode, now, now),
+        "INSERT INTO rooms (id, name, kind, auto_mode, brief, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (rid, name.strip()[:64], kind, mode, brief.strip()[:4000], now, now),
     )
     for idx, aid in enumerate(member_ids):
-        conn.execute(
-            "INSERT OR IGNORE INTO room_members (room_id, account_id, sort_order) VALUES (?, ?, ?)",
-            (rid, aid, idx),
-        )
+        conn.execute("INSERT OR IGNORE INTO room_members (room_id, account_id, sort_order) VALUES (?, ?, ?)", (rid, aid, idx))
     return rid
 
 
@@ -315,16 +315,18 @@ def update_room(
     *,
     name: str | None = None,
     auto_mode: str | None = None,
+    brief: str | None = None,
     member_ids: list[str] | None = None,
 ) -> bool:
     room = get_room(conn, room_id)
     if not room:
         return False
-    new_name = (name.strip()[:64] if name else room["name"])
-    new_mode = (auto_mode if auto_mode in AUTO_MODES else room["auto_mode"])
+    new_name = name.strip()[:64] if name else room["name"]
+    new_mode = auto_mode if auto_mode in AUTO_MODES else room["auto_mode"]
+    new_brief = room["brief"] if brief is None else brief.strip()[:4000]
     conn.execute(
-        "UPDATE rooms SET name = ?, auto_mode = ?, updated_at = ? WHERE id = ?",
-        (new_name, new_mode, now_iso(), room_id),
+        "UPDATE rooms SET name = ?, auto_mode = ?, brief = ?, updated_at = ? WHERE id = ?",
+        (new_name, new_mode, new_brief, now_iso(), room_id),
     )
     if member_ids is not None:
         old_sessions = {m["id"]: m.get("muse_session_id", "") for m in room["members"]}
@@ -345,8 +347,7 @@ def set_member_muse_session(conn: sqlite3.Connection, room_id: str, account_id: 
 
 
 def delete_room(conn: sqlite3.Connection, room_id: str) -> bool:
-    cur = conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
-    return cur.rowcount > 0
+    return conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,)).rowcount > 0
 
 
 # ---------------------------------------------------------------------------
@@ -433,13 +434,17 @@ def list_messages(conn: sqlite3.Connection, room_id: str, limit: int = 80, after
 
 def add_attachment(conn: sqlite3.Connection, room_id: str, meta: dict) -> dict:
     conn.execute(
-        """
-        INSERT INTO attachments (id, room_id, filename, mime_type, size_bytes, storage_rel, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
+        "INSERT INTO attachments (id, room_id, filename, mime_type, size_bytes, storage_rel, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (meta["id"], room_id, meta["filename"], meta["mime_type"], meta["size_bytes"], meta["storage_rel"], now_iso()),
     )
     return {**meta, "url": f"/api/media/{meta['id']}"}
+
+
+def list_room_attachments(conn: sqlite3.Connection, room_id: str, limit: int = 40) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM attachments WHERE room_id = ? ORDER BY created_at DESC LIMIT ?", (room_id, limit)
+    ).fetchall()
+    return [{**dict(r), "url": f"/api/media/{r['id']}"} for r in rows]
 
 
 def get_attachment(conn: sqlite3.Connection, att_id: str) -> dict | None:
@@ -448,7 +453,7 @@ def get_attachment(conn: sqlite3.Connection, att_id: str) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
-# Schedules & KV
+# Schedules
 # ---------------------------------------------------------------------------
 
 

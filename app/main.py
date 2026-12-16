@@ -1,4 +1,4 @@
-"""Majelis Muse — Multi-Account muse.ai Hub (FastAPI application)."""
+"""Majelis Muse Studio — Pure muse.ai Agent Workspace (FastAPI application)."""
 
 from __future__ import annotations
 
@@ -45,22 +45,21 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-app = FastAPI(title="Majelis Muse", version="3.0.0", lifespan=lifespan)
+app = FastAPI(title="Majelis Muse Studio", version="4.0.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 # ---------------------------------------------------------------------------
-# Schemas
+# Schemas (100% pure muse.ai)
 # ---------------------------------------------------------------------------
 
 
-class AccountIn(BaseModel):
+class MuseAccountIn(BaseModel):
     id: str | None = None
     name: str = Field(min_length=1, max_length=48)
-    kind: str = Field(default="muse", max_length=16)
+    desk_role: str = Field(default="Agen Muse", max_length=48)
     role_prompt: str = Field(default="", max_length=3000)
-    endpoint: str = Field(default="", max_length=300)
-    model_id: str = Field(default="", max_length=200)
+    avatar_style: str = Field(default="cat", max_length=16)
     proxy_url: str = Field(default="", max_length=300)
     secret: str | None = Field(default=None, max_length=60_000)
     enabled: bool = True
@@ -71,11 +70,13 @@ class RoomIn(BaseModel):
     kind: str = Field(default="group", max_length=16)
     member_ids: list[str] = Field(min_length=1, max_length=20)
     auto_mode: str = Field(default="discuss", max_length=16)
+    brief: str = Field(default="", max_length=4000)
 
 
 class RoomUpdateIn(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=64)
     auto_mode: str | None = Field(default=None, max_length=16)
+    brief: str | None = Field(default=None, max_length=4000)
     member_ids: list[str] | None = Field(default=None, min_length=1, max_length=20)
 
 
@@ -92,7 +93,9 @@ class LoginCompleteIn(BaseModel):
     session_id: str = Field(min_length=4, max_length=64)
     code: str = Field(min_length=1, max_length=128)
     name: str = Field(min_length=1, max_length=48)
+    desk_role: str = Field(default="Agen Muse", max_length=48)
     role_prompt: str = Field(default="", max_length=3000)
+    avatar_style: str = Field(default="cat", max_length=16)
     proxy_url: str = Field(default="", max_length=300)
 
 
@@ -104,8 +107,6 @@ class ScheduleIn(BaseModel):
     time_hm: str = Field(default="09:00", max_length=8)
     interval_minutes: int = Field(default=60, ge=1, le=1440)
     weekdays: str = Field(default="1,2,3,4,5", max_length=32)
-    window_start: str = Field(default="", max_length=8)
-    window_end: str = Field(default="", max_length=8)
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +121,7 @@ def index() -> FileResponse:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok"}
+    return {"status": "ok", "mode": "pure-muse"}
 
 
 @app.get("/api/events")
@@ -144,56 +145,50 @@ async def sse_events(request: Request) -> StreamingResponse:
 
 
 # ---------------------------------------------------------------------------
-# Accounts (Multi-Account muse.ai + Optional External AI)
+# Pure muse.ai Accounts
 # ---------------------------------------------------------------------------
 
 
 @app.get("/api/accounts")
 def get_accounts() -> dict:
     with db.get_db() as conn:
-        return {"accounts": db.list_accounts(conn)}
+        return {"accounts": db.list_accounts(conn), "avatars": list(db.AVATAR_STYLES)}
 
 
 @app.post("/api/accounts")
-async def save_account(payload: AccountIn) -> dict:
-    if payload.kind not in db.ACCOUNT_KINDS:
-        raise HTTPException(status_code=422, detail="Jenis akun tidak didukung.")
+async def save_account(payload: MuseAccountIn) -> dict:
     with db.get_db() as conn:
         existing = db.get_account(conn, payload.id) if payload.id else None
         secret = (payload.secret or "").strip()
         hint = existing["hint"] if existing else ""
         if secret:
-            if payload.kind == "muse":
-                try:
-                    secret = parse_cookies(secret)
-                except CookieParseError as exc:
-                    raise HTTPException(status_code=422, detail=str(exc)) from exc
-                hint = mask_cookies(secret)
-            else:
-                hint = f"••••{secret[-4:]}" if len(secret) >= 4 else "••••"
-            aid_tmp = payload.id or f"{payload.kind}-{abs(hash(payload.name)) % 10**8:08d}"
+            try:
+                secret = parse_cookies(secret)
+            except CookieParseError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            hint = mask_cookies(secret)
+            aid_tmp = payload.id or f"muse-{abs(hash(payload.name)) % 10**8:08d}"
             ciphertext = HUB.secrets.encrypt(secret, f"acct:{aid_tmp}".encode("utf-8"))
         elif existing:
             aid_tmp = existing["id"]
             ciphertext = bytes(existing["encrypted_secret"])
         else:
-            raise HTTPException(status_code=422, detail="Cookie Muse / API Key wajib diisi.")
+            raise HTTPException(status_code=422, detail="Cookie muse.ai wajib diisi (harus ada hatch_sess).")
         try:
             aid = db.upsert_account(
                 conn,
                 account_id=aid_tmp,
                 name=payload.name,
-                kind=payload.kind,
                 ciphertext=ciphertext,
+                desk_role=payload.desk_role,
                 role_prompt=payload.role_prompt,
-                endpoint=payload.endpoint,
-                model_id=payload.model_id,
+                avatar_style=payload.avatar_style,
                 proxy_url=payload.proxy_url,
                 hint=hint,
                 enabled=payload.enabled,
             )
         except sqlite3.IntegrityError as exc:
-            raise HTTPException(status_code=409, detail="Nama akun sudah dipakai.") from exc
+            raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai.") from exc
     await HUB.drop_client(aid)
     bus.publish("accounts.changed", {"account_id": aid})
     return {"ok": True, "id": aid}
@@ -204,7 +199,7 @@ async def remove_account(account_id: str) -> dict:
     await HUB.drop_client(account_id)
     with db.get_db() as conn:
         if not db.delete_account(conn, account_id):
-            raise HTTPException(status_code=404, detail="Akun tidak ditemukan.")
+            raise HTTPException(status_code=404, detail="Agen Muse tidak ditemukan.")
     bus.publish("accounts.changed", {"account_id": account_id})
     return {"ok": True}
 
@@ -246,16 +241,17 @@ async def muse_login_complete(payload: LoginCompleteIn) -> dict:
                 conn,
                 account_id=aid,
                 name=payload.name,
-                kind="muse",
                 ciphertext=ciphertext,
+                desk_role=payload.desk_role,
                 role_prompt=payload.role_prompt,
+                avatar_style=payload.avatar_style,
                 proxy_url=payload.proxy_url,
                 hint=mask_cookies(cookies),
                 enabled=True,
                 status="online",
             )
         except sqlite3.IntegrityError as exc:
-            raise HTTPException(status_code=409, detail="Nama akun sudah dipakai.") from exc
+            raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai.") from exc
     bus.publish("accounts.changed", {"account_id": aid})
     return {"ok": True, "id": aid}
 
@@ -267,7 +263,7 @@ async def muse_login_cancel(session_id: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Rooms, Messages, Stop & Media
+# Workspace Rooms, Messages, Stop, Attachments & Schedules
 # ---------------------------------------------------------------------------
 
 
@@ -284,7 +280,7 @@ def create_room(payload: RoomIn) -> dict:
             existing = db.find_direct_room(conn, payload.member_ids[0])
             if existing:
                 return {"ok": True, "room": existing}
-        rid = db.create_room(conn, payload.name, payload.kind, payload.member_ids, payload.auto_mode)
+        rid = db.create_room(conn, payload.name, payload.kind, payload.member_ids, payload.auto_mode, payload.brief)
         room = db.get_room(conn, rid)
     bus.publish("rooms.changed", {"room_id": rid})
     return {"ok": True, "room": room}
@@ -293,8 +289,10 @@ def create_room(payload: RoomIn) -> dict:
 @app.put("/api/rooms/{room_id}")
 def edit_room(room_id: str, payload: RoomUpdateIn) -> dict:
     with db.get_db() as conn:
-        if not db.update_room(conn, room_id, name=payload.name, auto_mode=payload.auto_mode, member_ids=payload.member_ids):
-            raise HTTPException(status_code=404, detail="Room tidak ditemukan.")
+        if not db.update_room(
+            conn, room_id, name=payload.name, auto_mode=payload.auto_mode, brief=payload.brief, member_ids=payload.member_ids
+        ):
+            raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
         room = db.get_room(conn, room_id)
     bus.publish("rooms.changed", {"room_id": room_id})
     return {"ok": True, "room": room}
@@ -305,7 +303,7 @@ def remove_room(room_id: str) -> dict:
     HUB.stop_room(room_id)
     with db.get_db() as conn:
         if not db.delete_room(conn, room_id):
-            raise HTTPException(status_code=404, detail="Room tidak ditemukan.")
+            raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
     bus.publish("rooms.changed", {"room_id": room_id})
     return {"ok": True}
 
@@ -330,6 +328,12 @@ def stop_room(room_id: str) -> dict:
     return {"ok": True, "stopped": HUB.stop_room(room_id)}
 
 
+@app.get("/api/rooms/{room_id}/attachments")
+def get_room_attachments(room_id: str) -> dict:
+    with db.get_db() as conn:
+        return {"attachments": db.list_room_attachments(conn, room_id)}
+
+
 @app.post("/api/rooms/{room_id}/attachments")
 async def upload_attachment(room_id: str, file: UploadFile = File(...)) -> dict:
     data = await file.read()
@@ -339,8 +343,9 @@ async def upload_attachment(room_id: str, file: UploadFile = File(...)) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     with db.get_db() as conn:
         if not db.get_room(conn, room_id):
-            raise HTTPException(status_code=404, detail="Room tidak ditemukan.")
+            raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
         att = db.add_attachment(conn, room_id, meta)
+    bus.publish("attachments.changed", {"room_id": room_id})
     return {"ok": True, "attachment": att}
 
 
@@ -355,11 +360,6 @@ def serve_media(att_id: str) -> FileResponse:
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="File tidak ada di disk.") from exc
     return FileResponse(path, media_type=att["mime_type"], filename=att["filename"])
-
-
-# ---------------------------------------------------------------------------
-# Schedules
-# ---------------------------------------------------------------------------
 
 
 @app.get("/api/schedules")
@@ -377,7 +377,7 @@ def add_schedule(payload: ScheduleIn) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     with db.get_db() as conn:
         if not db.get_room(conn, payload.room_id):
-            raise HTTPException(status_code=404, detail="Room tidak ditemukan.")
+            raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
         sid = db.create_schedule(conn, fields)
     bus.publish("schedules.changed", {"room_id": payload.room_id})
     return {"ok": True, "id": sid, "next_run_at": fields["next_run_at"]}

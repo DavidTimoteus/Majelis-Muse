@@ -1,264 +1,302 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="id" data-theme="daylight">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Majelis Muse — Hub Penghubung Akun muse.ai</title>
+    <title>Majelis Muse Studio — Ruang Kerja Agen muse.ai</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-<div class="app">
-    <aside class="sidebar" aria-label="Daftar percakapan">
-        <header class="sidebar-head">
+<!-- Subtle ambient glass studio light + tactile grain -->
+<div class="ambient-bg" aria-hidden="true">
+    <span class="orb orb-1"></span>
+    <span class="orb orb-2"></span>
+    <span class="orb orb-3"></span>
+</div>
+
+<div class="studio-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="rail glass" aria-label="Ruang dan Agen Muse">
+        <header class="rail-head">
             <div class="brand">
-                <span class="brand-dot">M</span>
+                <div class="brand-badge" aria-hidden="true">M</div>
                 <div>
                     <strong>Majelis Muse</strong>
-                    <small>Hub Multi-Akun muse.ai</small>
+                    <small class="mono">STUDIO WORKSPACE</small>
                 </div>
             </div>
-            <div class="head-actions">
-                <button id="newRoomBtn" class="icon-btn" type="button" title="Chat baru / Grup Muse" aria-label="Chat baru atau Grup Muse">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+            <div class="rail-actions">
+                <button id="themeToggleBtn" class="icon-btn" type="button" title="Ganti suasana Daylight / Twilight" aria-label="Ganti tema studio">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
                 </button>
-                <button id="accountsBtn" class="icon-btn" type="button" title="Kelola Akun muse.ai" aria-label="Kelola Akun muse.ai">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.04 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09a1.7 1.7 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg>
+                <button id="newRoomBtn" class="icon-btn primary-tint" type="button" title="Buat Ruang Kerja Baru" aria-label="Buat Ruang Kerja Baru">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
                 </button>
             </div>
         </header>
-        <div class="search-box">
-            <input id="roomSearch" type="search" placeholder="Cari room atau akun Muse…">
+
+        <div class="rail-search">
+            <input id="roomSearch" type="search" placeholder="Cari ruang kerja…">
         </div>
+
+        <div class="rail-section-label">RUANG KERJA</div>
         <nav id="roomList" class="room-list"></nav>
-        <footer class="sidebar-foot">
-            <button id="statusBtn" class="status-btn" type="button">
-                <span id="statusDot" class="dot"></span>
-                <span id="statusText">Memuat akun Muse…</span>
+
+        <div class="rail-section-row">
+            <span class="rail-section-label">AGEN MUSE.AI</span>
+            <button id="openAgentsBtn" class="text-action" type="button">+ Kelola</button>
+        </div>
+        <div id="sidebarAgents" class="sidebar-agents"></div>
+
+        <footer class="rail-foot">
+            <button id="statusBtn" class="status-pill" type="button">
+                <span id="statusDot" class="status-dot"></span>
+                <span id="statusText">Memuat agen muse.ai…</span>
             </button>
         </footer>
     </aside>
 
-    <main class="chat-pane">
-        <section id="emptyState" class="empty-state">
-            <div class="empty-card">
-                <h1>Penghubung Antar Akun muse.ai</h1>
-                <p>Hubungkan beberapa akun <strong>muse.ai</strong> milikmu di sini. Chat 1-on-1 atau gabungkan beberapa akun Muse ke dalam satu grup agar mereka saling berdiskusi dan estafet kerja.</p>
-                <div class="empty-actions">
-                    <button id="heroAddAccountBtn" class="btn primary" type="button">1. Tambah Akun muse.ai</button>
-                    <button id="heroNewRoomBtn" class="btn secondary" type="button">2. Buat Grup Penghubung</button>
+    <!-- Main Studio Stage -->
+    <main class="stage">
+        <!-- Empty Welcome Studio -->
+        <section id="emptyState" class="empty-stage">
+            <div class="welcome-glass glass">
+                <div id="welcomeMascots" class="welcome-mascots"></div>
+                <span class="pill-eyebrow mono">100% NATIVE MUSE.AI WORKSPACE</span>
+                <h1>Ruang Kerja Hidup untuk Tim Agen muse.ai</h1>
+                <p>Hubungkan akun-akun <strong>muse.ai</strong> milikmu, beri masing-masing karakter &amp; peran kerja, lalu lihat mereka berdiskusi, bertukar ide, dan estafet tugas secara langsung di satu panggung studio.</p>
+                <div class="welcome-cta">
+                    <button id="heroAddAgentBtn" class="btn primary" type="button">Hubungkan Akun muse.ai</button>
+                    <button id="heroNewRoomBtn" class="btn soft" type="button">Buat Ruang Kerja</button>
                 </div>
             </div>
         </section>
 
-        <section id="chatView" class="chat-view" hidden>
-            <header class="chat-head">
-                <div class="chat-head-info">
-                    <h2 id="chatTitle">—</h2>
-                    <p id="chatSubtitle">—</p>
+        <!-- Active Workspace Room -->
+        <section id="workspaceView" class="workspace-view" hidden>
+            <header class="room-topbar glass">
+                <div class="room-topbar-left">
+                    <h1 id="roomTitle">—</h1>
+                    <span id="roomMeta" class="mono room-meta-tag">—</span>
                 </div>
-                <div class="chat-head-actions">
-                    <span id="typingBadge" class="typing-badge" hidden>Sedang menjawab…</span>
-                    <button id="scheduleBtn" class="icon-btn" type="button" title="Jadwal diskusi" aria-label="Jadwal diskusi">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-                    </button>
-                    <button id="roomSettingsBtn" class="icon-btn" type="button" title="Pengaturan room" aria-label="Pengaturan room">
+                <div class="room-topbar-right">
+                    <span id="liveActivityPill" class="live-pill" hidden>Agen bekerja…</span>
+                    <button id="toggleDeskBtn" class="btn soft sm" type="button">Meja Brief</button>
+                    <button id="roomSettingsBtn" class="icon-btn" type="button" title="Pengaturan Ruang" aria-label="Pengaturan Ruang">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
                     </button>
                 </div>
             </header>
 
-            <div id="messageList" class="messages" role="log" aria-live="polite"></div>
+            <!-- SIGNATURE ELEMENT: Living Muse Studio Floor -->
+            <section class="studio-floor glass" aria-label="Panggung Ruang Kerja Agen Muse">
+                <div class="floor-head">
+                    <div class="floor-title">
+                        <span class="floor-badge mono">STUDIO FLOOR</span>
+                        <span id="floorHint" class="floor-hint">Klik agen di meja untuk langsung @tag</span>
+                    </div>
+                    <div id="relayBanner" class="relay-banner" hidden></div>
+                </div>
+                <div id="deskStage" class="desk-stage"></div>
+            </section>
 
-            <form id="composer" class="composer">
-                <div id="modeBar" class="mode-bar" hidden>
-                    <span class="mode-label">Mode Grup:</span>
-                    <button type="button" class="mode-pill" data-mode="discuss">Diskusi 2x</button>
-                    <button type="button" class="mode-pill" data-mode="relay">Estafet Relay</button>
-                    <button type="button" class="mode-pill" data-mode="all">Giliran 1x</button>
-                    <button type="button" class="mode-pill" data-mode="none">Manual @tag</button>
-                </div>
-                <div id="mentionMenu" class="mention-menu" hidden></div>
-                <div id="attachTray" class="attach-tray" hidden></div>
-                <div class="composer-row">
-                    <input id="fileInput" type="file" multiple hidden>
-                    <button id="attachBtn" class="icon-btn" type="button" title="Lampirkan gambar / file" aria-label="Lampirkan file">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-                    </button>
-                    <textarea id="composerInput" rows="1" maxlength="12000" placeholder="Ketik pesan… (@nama untuk panggil akun Muse tertentu, Enter kirim)"></textarea>
-                    <button id="stopBtn" class="icon-btn danger" type="button" title="Hentikan balasan" aria-label="Hentikan balasan" hidden>
-                        <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
-                    </button>
-                    <button id="sendBtn" class="send-btn" type="submit" title="Kirim" aria-label="Kirim pesan">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
-                    </button>
-                </div>
-                <p id="composerError" class="error-line" role="alert"></p>
-            </form>
+            <!-- Lower Split: Collaboration Stream + Collapsible Workspace Desk -->
+            <div class="workspace-body">
+                <section class="collab-col glass">
+                    <div id="messageList" class="messages" role="log" aria-live="polite"></div>
+
+                    <form id="composer" class="composer">
+                        <div id="modeBar" class="mode-bar" hidden>
+                            <span class="mode-caption mono">ALUR:</span>
+                            <button type="button" class="mode-chip" data-mode="discuss">Rapat Diskusi 2x</button>
+                            <button type="button" class="mode-chip" data-mode="relay">Estafet Relay</button>
+                            <button type="button" class="mode-chip" data-mode="all">Giliran 1x</button>
+                            <button type="button" class="mode-chip" data-mode="none">Manual @tag</button>
+                        </div>
+                        <div id="mentionMenu" class="mention-menu glass" hidden></div>
+                        <div id="attachTray" class="attach-tray" hidden></div>
+                        <div class="composer-box">
+                            <input id="fileInput" type="file" multiple hidden>
+                            <button id="attachBtn" class="icon-btn" type="button" title="Lampirkan file / gambar" aria-label="Lampirkan file">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                            </button>
+                            <textarea id="composerInput" rows="1" maxlength="12000" placeholder="Beri arahan ke ruang kerja… (@nama untuk panggil agen tertentu, Enter kirim)"></textarea>
+                            <button id="stopBtn" class="icon-btn danger" type="button" title="Hentikan giliran" aria-label="Hentikan giliran" hidden>
+                                <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
+                            </button>
+                            <button id="sendBtn" class="send-btn" type="submit" title="Kirim arahan" aria-label="Kirim arahan">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+                            </button>
+                        </div>
+                        <p id="composerError" class="error-line" role="alert"></p>
+                    </form>
+                </section>
+
+                <!-- Collapsible Workspace Desk (Brief, Shared Files, Schedules) -->
+                <aside id="workspaceDesk" class="desk-panel glass" aria-label="Meja Workspace">
+                    <div class="desk-block">
+                        <div class="desk-block-head">
+                            <h3>Brief Ruang Kerja</h3>
+                            <button id="saveBriefBtn" class="btn soft sm" type="button">Simpan</button>
+                        </div>
+                        <textarea id="briefInput" rows="4" maxlength="4000" placeholder="Tulis tujuan proyek atau aturan main tim agen muse.ai di ruang ini…"></textarea>
+                        <p id="briefStatus" class="status-mini" role="status"></p>
+                    </div>
+
+                    <div class="desk-block">
+                        <h3>Lampiran Bersama</h3>
+                        <div id="sharedFiles" class="shared-files"></div>
+                    </div>
+
+                    <div class="desk-block">
+                        <h3>Jadwal Rutin</h3>
+                        <div id="schedList" class="sched-list"></div>
+                        <div class="sched-form">
+                            <input id="sName" type="text" placeholder="Nama rutin (mis. Standup Pagi)">
+                            <input id="sPrompt" type="text" placeholder="Arahan (mis. @all cek progres)">
+                            <div class="row-gap">
+                                <select id="sType">
+                                    <option value="daily">Harian</option>
+                                    <option value="weekdays">Sen–Jum</option>
+                                    <option value="interval">Tiap N mnt</option>
+                                </select>
+                                <input id="sTime" type="text" value="09:00" placeholder="HH:MM">
+                                <button id="saveSchedBtn" class="btn soft sm" type="button">Tambah</button>
+                            </div>
+                        </div>
+                    </div>
+                </aside>
+            </div>
         </section>
     </main>
 </div>
 
-<!-- Modal 1: Kelola Akun muse.ai -->
-<div id="accountsModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="accountsTitle">
-    <div class="modal-card wide">
-        <div class="modal-head">
-            <div><span class="eyebrow">KONEKSI</span><h2 id="accountsTitle">Kelola Akun muse.ai</h2></div>
-            <button class="icon-btn" data-close="accountsModal" type="button" aria-label="Tutup">✕</button>
+<!-- Slide-Over Drawer: Kelola Agen muse.ai (100% Pure Muse) -->
+<div id="agentsBackdrop" class="drawer-backdrop" hidden></div>
+<aside id="agentsDrawer" class="drawer glass" aria-label="Kelola Agen muse.ai" hidden>
+    <header class="drawer-head">
+        <div>
+            <span class="mono drawer-eyebrow">PURE MUSE.AI</span>
+            <h2>Kelola Agen muse.ai</h2>
         </div>
-        <div class="modal-body">
-            <div id="accountList" class="account-list"></div>
+        <button id="closeAgentsBtn" class="icon-btn" type="button" aria-label="Tutup">✕</button>
+    </header>
+    <div class="drawer-body">
+        <div id="agentCards" class="agent-cards"></div>
 
-            <div class="divider"></div>
-            <div class="tabs">
-                <button type="button" class="tab-btn active" data-tab="tabCookie">Tempel Cookie Muse</button>
-                <button type="button" class="tab-btn" data-tab="tabEmail">Auto-Login Email/OTP</button>
-                <button type="button" class="tab-btn" data-tab="tabExternal">AI Eksternal (Opsional)</button>
+        <div class="drawer-divider"></div>
+        <h3 class="sub-heading">Tambah Agen muse.ai Baru</h3>
+
+        <label>Pilih Maskot Meja Kerja</label>
+        <div id="mascotPicker" class="mascot-picker"></div>
+
+        <div class="tab-strip">
+            <button type="button" class="tab-pill active" data-tab="tabCookie">Tempel Cookie (Cepat)</button>
+            <button type="button" class="tab-pill" data-tab="tabEmail">Auto-Login Email / OTP</button>
+        </div>
+
+        <div id="tabCookie" class="tab-pane active">
+            <label for="cName">Nama Agen (dipakai untuk @tag)</label>
+            <input id="cName" type="text" placeholder="Mis. Muse-Riset / Muse-Kreatif" maxlength="48">
+            <label for="cDeskRole">Jabatan di Workspace</label>
+            <input id="cDeskRole" type="text" placeholder="Mis. Analis Riset · Penulis Skrip" maxlength="48">
+            <label for="cRolePrompt">Instruksi Khusus (opsional)</label>
+            <input id="cRolePrompt" type="text" placeholder="Mis. Fokus cek fakta dan beri opsi konkret">
+            <label for="cCookie">Cookie muse.ai (DevTools hatch_sess=…, JSON, atau cookies.txt)</label>
+            <textarea id="cCookie" rows="3" placeholder="hatch_sess=...; hatch_gw=...; datr=..."></textarea>
+            <label for="cProxy">Proxy Khusus Akun (opsional)</label>
+            <input id="cProxy" type="text" placeholder="http://user:pass@host:port">
+            <button id="saveCookieBtn" class="btn primary block" type="button">Simpan &amp; Tempatkan di Studio</button>
+        </div>
+
+        <div id="tabEmail" class="tab-pane">
+            <label for="eName">Nama Agen</label>
+            <input id="eName" type="text" placeholder="Mis. Muse-2" maxlength="48">
+            <label for="eDeskRole">Jabatan di Workspace</label>
+            <input id="eDeskRole" type="text" placeholder="Mis. Reviewer &amp; Strategis" maxlength="48">
+            <label for="eEmail">Email / Nomor HP muse.ai</label>
+            <div class="row-gap">
+                <input id="eEmail" type="email" placeholder="nama@email.com">
+                <button id="startLoginBtn" class="btn soft" type="button">Kirim Kode</button>
             </div>
-
-            <div id="tabCookie" class="tab-pane active">
-                <label for="cName">Nama Akun Muse (dipakai untuk @tag)</label>
-                <input id="cName" type="text" placeholder="Mis. Muse-1 / Muse-Riset" maxlength="48">
-                <label for="cRole">Peran / Instruksi Singkat (opsional)</label>
-                <input id="cRole" type="text" placeholder="Mis. Fokus riset data dan validasi fakta">
-                <label for="cCookie">Cookie muse.ai (DevTools hatch_sess=..., JSON Cookie-Editor, atau cookies.txt)</label>
-                <textarea id="cCookie" rows="3" placeholder="hatch_sess=...; hatch_gw=...; datr=..."></textarea>
-                <label for="cProxy">Proxy Khusus Akun Ini (opsional)</label>
-                <input id="cProxy" type="text" placeholder="http://user:pass@host:port atau kosongkan">
-                <button id="saveCookieBtn" class="btn primary" type="button">Simpan Akun Muse</button>
-            </div>
-
-            <div id="tabEmail" class="tab-pane">
-                <label for="eName">Nama Akun Muse</label>
-                <input id="eName" type="text" placeholder="Mis. Muse-2" maxlength="48">
-                <label for="eRole">Peran / Instruksi Singkat (opsional)</label>
-                <input id="eRole" type="text" placeholder="Mis. Reviewer & penulis tajam">
-                <label for="eEmail">Email Akun muse.ai</label>
+            <div id="otpBox" hidden>
+                <label for="eCode">Kode Verifikasi 6 Digit / Password</label>
                 <div class="row-gap">
-                    <input id="eEmail" type="email" placeholder="nama@email.com">
-                    <button id="startLoginBtn" class="btn secondary" type="button">Kirim Kode OTP</button>
-                </div>
-                <div id="otpBox" hidden>
-                    <label for="eCode">Kode Verifikasi 6 Digit / Password</label>
-                    <div class="row-gap">
-                        <input id="eCode" type="text" placeholder="Masukkan kode dari email">
-                        <button id="completeLoginBtn" class="btn primary" type="button">Selesaikan Login</button>
-                    </div>
+                    <input id="eCode" type="text" placeholder="Masukkan kode dari email">
+                    <button id="completeLoginBtn" class="btn primary" type="button">Selesaikan</button>
                 </div>
             </div>
-
-            <div id="tabExternal" class="tab-pane">
-                <label for="xKind">Jenis AI Eksternal</label>
-                <select id="xKind">
-                    <option value="openai">OpenAI-compatible (9Router / OpenRouter / NIM / Ollama)</option>
-                    <option value="gemini">Google Gemini</option>
-                </select>
-                <label for="xName">Nama Bot</label>
-                <input id="xName" type="text" placeholder="Mis. Gemini-2.5 / DeepSeek">
-                <label for="xEndpoint">Endpoint</label>
-                <input id="xEndpoint" type="text" placeholder="http://127.0.0.1:20128/v1 atau https://generativelanguage.googleapis.com/v1beta/models">
-                <label for="xModel">Model ID</label>
-                <input id="xModel" type="text" placeholder="mis. gemini-2.5-flash / gpt-4o">
-                <label for="xKey">API Key</label>
-                <input id="xKey" type="password" autocomplete="off">
-                <button id="saveExtBtn" class="btn primary" type="button">Simpan AI Eksternal</button>
-            </div>
-
-            <p id="accountsMsg" class="status-line" role="status"></p>
         </div>
-    </div>
-</div>
 
-<!-- Modal 2: Buat Chat 1-on-1 / Grup Penghubung -->
+        <p id="drawerStatus" class="status-mini" role="status"></p>
+    </div>
+</aside>
+
+<!-- Compact Modal: Buat Ruang Kerja Baru -->
 <div id="newRoomModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="newRoomTitle">
-    <div class="modal-card">
+    <div class="modal-card glass">
         <div class="modal-head">
-            <div><span class="eyebrow">RUANG BARU</span><h2 id="newRoomTitle">Hubungkan Akun Muse</h2></div>
+            <div><span class="mono drawer-eyebrow">RUANG BARU</span><h2 id="newRoomTitle">Buat Ruang Kerja Agen</h2></div>
             <button class="icon-btn" data-close="newRoomModal" type="button" aria-label="Tutup">✕</button>
         </div>
         <div class="modal-body">
             <label for="rKind">Tipe Ruang</label>
             <select id="rKind">
-                <option value="group">Grup Penghubung (2+ Akun Muse saling berdiskusi / estafet)</option>
-                <option value="direct">Chat 1-on-1 (langsung dengan 1 Akun Muse)</option>
+                <option value="group">Ruang Tim (2+ Agen muse.ai berkolaborasi)</option>
+                <option value="direct">Meja Pribadi 1-on-1 (1 Agen muse.ai)</option>
             </select>
-            <label for="rName">Nama Ruang</label>
-            <input id="rName" type="text" placeholder="Mis. Ruang Diskusi Muse 1 & 2" maxlength="64">
+            <label for="rName">Nama Ruang Kerja</label>
+            <input id="rName" type="text" placeholder="Mis. Studio Riset &amp; Konten" maxlength="64">
             <div id="rModeWrap">
-                <label for="rMode">Mode Penghubung Grup</label>
+                <label for="rMode">Alur Kolaborasi Default</label>
                 <select id="rMode">
-                    <option value="discuss">Diskusi 2 Putaran (A → B → A → B, saling menanggapi)</option>
-                    <option value="relay">Estafet Relay (Output A diteruskan ke B → C)</option>
-                    <option value="all">Giliran 1 Putaran (semua jawab sekali berurutan)</option>
-                    <option value="none">Manual (hanya yang di-@tag yang menjawab)</option>
+                    <option value="discuss">Rapat Diskusi 2 Putaran (A → B → A → B)</option>
+                    <option value="relay">Estafet Kerja / Relay (Hasil A diteruskan ke B → C)</option>
+                    <option value="all">Giliran 1 Putaran</option>
+                    <option value="none">Manual (hanya saat di-@tag)</option>
                 </select>
             </div>
-            <label>Pilih Akun Muse yang Terhubung</label>
+            <label for="rBrief">Brief Awal Ruang (opsional)</label>
+            <textarea id="rBrief" rows="2" placeholder="Tujuan atau konteks kerja untuk semua agen di ruang ini"></textarea>
+            <label>Undang Agen muse.ai ke Meja Studio</label>
             <div id="rMemberChecks" class="check-grid"></div>
             <p id="newRoomErr" class="error-line" role="alert"></p>
         </div>
         <div class="modal-foot">
-            <button class="btn secondary" data-close="newRoomModal" type="button">Batal</button>
-            <button id="createRoomBtn" class="btn primary" type="button">Buat Ruang</button>
+            <button class="btn soft" data-close="newRoomModal" type="button">Batal</button>
+            <button id="createRoomBtn" class="btn primary" type="button">Buka Ruang Kerja</button>
         </div>
     </div>
 </div>
 
-<!-- Modal 3: Pengaturan Room -->
+<!-- Compact Modal: Pengaturan Ruang -->
 <div id="roomSettingsModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="roomSettingsTitle">
-    <div class="modal-card">
+    <div class="modal-card glass">
         <div class="modal-head">
-            <div><span class="eyebrow">PENGATURAN</span><h2 id="roomSettingsTitle">Kelola Ruang</h2></div>
+            <div><span class="mono drawer-eyebrow">PENGATURAN</span><h2 id="roomSettingsTitle">Atur Ruang Kerja</h2></div>
             <button class="icon-btn" data-close="roomSettingsModal" type="button" aria-label="Tutup">✕</button>
         </div>
         <div class="modal-body">
             <label for="editRoomName">Nama Ruang</label>
             <input id="editRoomName" type="text" maxlength="64">
-            <label for="editRoomMode">Mode Penghubung</label>
+            <label for="editRoomMode">Alur Kolaborasi</label>
             <select id="editRoomMode">
-                <option value="discuss">Diskusi 2 Putaran</option>
+                <option value="discuss">Rapat Diskusi 2 Putaran</option>
                 <option value="relay">Estafet Relay</option>
                 <option value="all">Giliran 1 Putaran</option>
                 <option value="none">Manual @tag</option>
             </select>
-            <label>Anggota Akun di Ruang Ini</label>
+            <label>Agen muse.ai di Ruang Ini</label>
             <div id="editMemberChecks" class="check-grid"></div>
             <p id="editRoomErr" class="error-line" role="alert"></p>
         </div>
         <div class="modal-foot">
             <button id="deleteRoomBtn" class="btn danger" type="button">Hapus Ruang</button>
-            <button class="btn secondary" data-close="roomSettingsModal" type="button">Batal</button>
-            <button id="saveRoomBtn" class="btn primary" type="button">Simpan</button>
-        </div>
-    </div>
-</div>
-
-<!-- Modal 4: Jadwal Diskusi -->
-<div id="scheduleModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="schedTitle">
-    <div class="modal-card">
-        <div class="modal-head">
-            <div><span class="eyebrow">OTOMASI</span><h2 id="schedTitle">Jadwal Diskusi Room</h2></div>
-            <button class="icon-btn" data-close="scheduleModal" type="button" aria-label="Tutup">✕</button>
-        </div>
-        <div class="modal-body">
-            <div id="schedList" class="sched-list"></div>
-            <label for="sName">Nama Jadwal</label>
-            <input id="sName" type="text" placeholder="Mis. Sinkronisasi Pagi">
-            <label for="sPrompt">Pesan Pemicu (mis. @all bahas progres hari ini)</label>
-            <textarea id="sPrompt" rows="2"></textarea>
-            <div class="row-gap">
-                <select id="sType">
-                    <option value="daily">Harian</option>
-                    <option value="weekdays">Senin–Jumat</option>
-                    <option value="interval">Tiap N Menit</option>
-                </select>
-                <input id="sTime" type="text" value="09:00" placeholder="HH:MM">
-                <input id="sInterval" type="number" value="60" min="1" max="1440">
-            </div>
-            <p id="schedErr" class="error-line" role="alert"></p>
-        </div>
-        <div class="modal-foot">
-            <button class="btn secondary" data-close="scheduleModal" type="button">Tutup</button>
-            <button id="saveSchedBtn" class="btn primary" type="button">Tambah Jadwal</button>
+            <button class="btn soft" data-close="roomSettingsModal" type="button">Batal</button>
+            <button id="saveRoomBtn" class="btn primary" type="button">Simpan Perubahan</button>
         </div>
     </div>
 </div>

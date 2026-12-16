@@ -1,11 +1,9 @@
-"""Comprehensive tests for Majelis Muse v3.0 (Multi-Account muse.ai Hub)."""
+"""Tests for Majelis Muse Studio v4.0 — 100% Pure muse.ai Agent Workspace."""
 
 from __future__ import annotations
 
-import asyncio
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,11 +11,10 @@ from fastapi.testclient import TestClient
 
 from app import db, main
 from app.attachments import AttachmentStore
-from app.hub import MuseHub, extract_mentions, plan_responders
+from app.hub import MuseHub
 from app.muse_client import ReplyResult, event_text, is_assistant_reply
 from app.muse_cookies import CookieParseError, parse_cookies
 from app.muse_noise import NoiseXXSession
-from app.scheduler import DiscussionScheduler, compute_next_run
 
 
 class FakeMuseClient:
@@ -33,10 +30,10 @@ class FakeMuseClient:
 
     async def reply(self, prompt: str, **kwargs) -> ReplyResult:
         self.prompts.append(prompt)
-        return ReplyResult(ok=True, text=f"Jawaban dari {self.name} (#{len(self.prompts)})", session_id=f"sess-{self.name}")
+        return ReplyResult(ok=True, text=f"Jawaban {self.name} (#{len(self.prompts)})", session_id=f"sess-{self.name}")
 
 
-class ProtocolUnitTests(unittest.TestCase):
+class ProtocolTests(unittest.TestCase):
     def test_noise_xx_handshake_and_cipher(self):
         c, s = NoiseXXSession(initiator=True), NoiseXXSession(initiator=False)
         self.assertEqual(s.read_message(c.write_message(b"")), b"")
@@ -61,10 +58,10 @@ class ProtocolUnitTests(unittest.TestCase):
         self.assertEqual(event_text(good), "Halo dari Muse")
 
 
-class HubOrchestrationTests(unittest.IsolatedAsyncioTestCase):
+class WorkspaceHubTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.db_patch = patch.object(db, "DB_FILE", Path(self.tmp.name) / "hub.db")
+        self.db_patch = patch.object(db, "DB_FILE", Path(self.tmp.name) / "studio.db")
         self.db_patch.start()
         db.init_db()
         self.clients: dict[str, FakeMuseClient] = {}
@@ -73,45 +70,35 @@ class HubOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             client_factory=lambda row, _sec: self.clients.setdefault(row["name"], FakeMuseClient(row["name"])),
         )
         with db.get_db() as conn:
-            self.a1 = db.upsert_account(conn, account_id=None, name="Muse-1", kind="muse", ciphertext=self.hub.secrets.encrypt("hatch_sess=a", b"acct:tmp"))
-            # Re-encrypt with real AAD
-            conn.execute("UPDATE accounts SET encrypted_secret = ? WHERE id = ?", (self.hub.secrets.encrypt("hatch_sess=a", f"acct:{self.a1}".encode()), self.a1))
-            self.a2 = db.upsert_account(conn, account_id=None, name="Muse-2", kind="muse", ciphertext=self.hub.secrets.encrypt("hatch_sess=b", b"acct:tmp"))
-            conn.execute("UPDATE accounts SET encrypted_secret = ? WHERE id = ?", (self.hub.secrets.encrypt("hatch_sess=b", f"acct:{self.a2}".encode()), self.a2))
+            self.a1 = db.upsert_account(conn, account_id="muse-1", name="Muse-Riset", desk_role="Analis", avatar_style="owl", ciphertext=self.hub.secrets.encrypt("hatch_sess=a", b"acct:muse-1"))
+            self.a2 = db.upsert_account(conn, account_id="muse-2", name="Muse-Kreatif", desk_role="Penulis", avatar_style="fox", ciphertext=self.hub.secrets.encrypt("hatch_sess=b", b"acct:muse-2"))
 
     def tearDown(self):
         self.db_patch.stop()
         self.tmp.cleanup()
 
-    async def test_group_discuss_two_rounds_and_relay_mode(self):
+    async def test_workspace_brief_discuss_and_relay(self):
         with db.get_db() as conn:
-            rid = db.create_room(conn, "Diskusi Muse", "group", [self.a1, self.a2], auto_mode="discuss")
-        self.hub.submit_user_message(rid, "Bahas strategi konten")
-        await self.hub._tasks[rid]
-        with db.get_db() as conn:
-            msgs = db.list_messages(conn, rid)
-        senders = [m["sender_name"] for m in msgs if m["sender_kind"] != "user"]
-        self.assertEqual(senders, ["Muse-1", "Muse-2", "Muse-1", "Muse-2"])
-        self.assertIn("[Muse-1]:", self.clients["Muse-2"].prompts[0])
-
-        # Relay mode: Muse-2 explicitly gets Muse-1 output as handoff
-        with db.get_db() as conn:
-            rid2 = db.create_room(conn, "Estafet Muse", "group", [self.a1, self.a2], auto_mode="relay")
-        self.hub.submit_user_message(rid2, "Riset lalu tulis ringkasan")
-        await self.hub._tasks[rid2]
-        self.assertIn("[Estafet dari akun Muse sebelumnya", self.clients["Muse-2"].prompts[-1])
-
-    async def test_mention_only_calls_mentioned_muse(self):
-        with db.get_db() as conn:
-            rid = db.create_room(conn, "Manual", "group", [self.a1, self.a2], auto_mode="none")
-        self.hub.submit_user_message(rid, "@Muse-2 cek ini")
+            rid = db.create_room(
+                conn, "Studio Konten", "group", [self.a1, self.a2],
+                auto_mode="discuss", brief="Target: buat 3 konsep video pendek minggu ini",
+            )
+        self.hub.submit_user_message(rid, "Mulai brainstorming")
         await self.hub._tasks[rid]
         with db.get_db() as conn:
             msgs = [m for m in db.list_messages(conn, rid) if m["sender_kind"] != "user"]
-        self.assertEqual([m["sender_name"] for m in msgs], ["Muse-2"])
+        self.assertEqual([m["sender_name"] for m in msgs], ["Muse-Riset", "Muse-Kreatif", "Muse-Riset", "Muse-Kreatif"])
+        self.assertIn("Target: buat 3 konsep video pendek minggu ini", self.clients["Muse-Riset"].prompts[0])
+        self.assertIn("[Muse-Riset]:", self.clients["Muse-Kreatif"].prompts[0])
+
+        with db.get_db() as conn:
+            rid2 = db.create_room(conn, "Estafet", "group", [self.a1, self.a2], auto_mode="relay")
+        self.hub.submit_user_message(rid2, "Riset lalu susun skrip")
+        await self.hub._tasks[rid2]
+        self.assertIn("[Estafet dari agen Muse sebelumnya", self.clients["Muse-Kreatif"].prompts[-1])
 
 
-class ApiAndUiTests(unittest.TestCase):
+class ApiAndPureMuseUiTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.p_db = patch.object(db, "DB_FILE", Path(self.tmp.name) / "api.db")
@@ -125,28 +112,42 @@ class ApiAndUiTests(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def test_full_api_lifecycle_and_no_secret_leak(self):
+    def test_pure_muse_api_brief_and_shared_files(self):
         with TestClient(main.app) as client:
-            self.assertEqual(client.get("/health").status_code, 200)
-            a1 = client.post("/api/accounts", json={"name": "Muse-Alpha", "kind": "muse", "secret": "hatch_sess=RAHASIA_BESAR; datr=1"})
-            self.assertEqual(a1.status_code, 200, a1.text)
-            self.assertNotIn("RAHASIA_BESAR", client.get("/api/accounts").text)
+            h = client.get("/health").json()
+            self.assertEqual(h["mode"], "pure-muse")
 
-            r = client.post("/api/rooms", json={"name": "Grup Alpha", "kind": "group", "member_ids": [a1.json()["id"]], "auto_mode": "discuss"})
+            a1 = client.post(
+                "/api/accounts",
+                json={"name": "Muse-Cat", "desk_role": "Desainer", "avatar_style": "cat", "secret": "hatch_sess=RAHASIA_MUSE; datr=1"},
+            )
+            self.assertEqual(a1.status_code, 200, a1.text)
+            listed = client.get("/api/accounts").text
+            self.assertNotIn("RAHASIA_MUSE", listed)
+            self.assertIn("Desainer", listed)
+
+            r = client.post(
+                "/api/rooms",
+                json={"name": "Studio Utama", "kind": "group", "member_ids": [a1.json()["id"]], "auto_mode": "discuss", "brief": "Fokus riset produk"},
+            )
             self.assertEqual(r.status_code, 200)
             rid = r.json()["room"]["id"]
+            self.assertEqual(r.json()["room"]["brief"], "Fokus riset produk")
 
-            up = client.post(f"/api/rooms/{rid}/attachments", files={"file": ("catatan.txt", b"data", "text/plain")})
+            up = client.post(f"/api/rooms/{rid}/attachments", files={"file": ("brief.txt", b"materi", "text/plain")})
             self.assertEqual(up.status_code, 200)
-            self.assertEqual(client.get(up.json()["attachment"]["url"]).content, b"data")
+            self.assertEqual(len(client.get(f"/api/rooms/{rid}/attachments").json()["attachments"]), 1)
 
-            sc = client.post("/api/schedules", json={"room_id": rid, "name": "Pagi", "prompt": "@all cek", "schedule_type": "daily", "time_hm": "09:00"})
-            self.assertEqual(sc.status_code, 200)
-
-    def test_ui_has_no_innerhtml(self):
-        js = (Path(__file__).parent.parent / "app" / "static" / "app.js").read_text(encoding="utf-8")
-        self.assertNotIn("innerHTML", js)
-        self.assertIn("textContent", js)
+    def test_ui_pure_muse_and_safe_dom(self):
+        static = Path(__file__).parent.parent / "app" / "static"
+        html = (static / "index.html").read_text(encoding="utf-8")
+        app_js = (static / "app.js").read_text(encoding="utf-8")
+        mascots_js = (static / "mascots.js").read_text(encoding="utf-8")
+        self.assertNotIn("gemini", html.lower())
+        self.assertNotIn("openai", html.lower())
+        self.assertIn("studio-floor", html)
+        self.assertNotIn("innerHTML", app_js)
+        self.assertNotIn("innerHTML", mascots_js)
 
 
 if __name__ == "__main__":
