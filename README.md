@@ -29,8 +29,8 @@
 - **Local-First Security**
   - Strictly bound to loopback (`127.0.0.1`).
   - Muse cookies encrypted at rest with **AES-GCM** (`data/secret.key`, AAD per account).
-  - Security headers (`nosniff`, `X-Frame-Options: DENY`, `no-referrer`, `COOP: same-origin`) + loopback `Origin` CSRF guard.
-  - Optional **Studio Password Lock** (`scrypt` + `HttpOnly; SameSite=Strict` cookie, disabled by default for local testing).
+  - Security headers (CSP `default-src 'self'`, `nosniff`, `X-Frame-Options: DENY`, `no-referrer`, COOP/CORP) + loopback `Host` validation (DNS-rebinding guard) + same-port loopback `Origin` CSRF guard. No external fonts/CDN.
+  - Optional **Studio Password Lock** (parameterized `scrypt` n=2^17 with legacy rehash, min 8 chars, login rate-limit, session revocation on password change; `HttpOnly; SameSite=Strict` cookie, disabled by default for local testing).
 
 ---
 
@@ -80,7 +80,7 @@ python run.py
 
 Open **`http://127.0.0.1:8765`** in your browser.
 
-> Optional: If you want headless Email/OTP auto-login via Chromium (instead of system Edge/Chrome or pasting cookies), run `playwright install chromium`.
+> Optional: headless Email/OTP auto-login needs `pip install -r requirements-login.txt` then `playwright install chromium`. Cookie import works without it.
 
 ### 3. Database Backup
 
@@ -131,6 +131,6 @@ python -m unittest discover -s tests -v
 
 ## Credits & License
 
-Inspired by open-source community protocol documentation and workspace ideas from `chungvpn/musehub` (MIT) and `nikships/muse-cli` (MIT).
+Protocol details informed by `nikships/muse-cli` (MIT) and community documentation around `chungvpn/musehub` (no license detected on GitHub; no code copied).
 
 Licensed under the [MIT License](LICENSE).

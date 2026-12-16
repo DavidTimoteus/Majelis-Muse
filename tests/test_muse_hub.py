@@ -279,7 +279,7 @@ class ApiSecurityAndUiTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_full_v5_api_edit_tasks_artifacts_reset_export(self):
-        with TestClient(main.app) as client:
+        with TestClient(main.app, base_url='http://127.0.0.1:8765') as client:
             h = client.get("/health")
             self.assertEqual(h.json()["version"], "5.0.0")
             self.assertEqual(h.headers["x-content-type-options"], "nosniff")
@@ -327,7 +327,7 @@ class ApiSecurityAndUiTests(unittest.TestCase):
             self.assertIn("Ringkasan", exp.text)
 
     def test_multistep_2fa_login_endpoint(self):
-        with TestClient(main.app) as client:
+        with TestClient(main.app, base_url='http://127.0.0.1:8765') as client:
             with patch.object(
                 main.LOGIN_MANAGER,
                 "complete",
@@ -348,7 +348,7 @@ class ApiSecurityAndUiTests(unittest.TestCase):
                 self.assertFalse(step2.json()["needs_more"])
 
     def test_optional_studio_password_lock_lifecycle(self):
-        with TestClient(main.app) as client:
+        with TestClient(main.app, base_url='http://127.0.0.1:8765') as client:
             self.assertFalse(client.get("/api/auth/status").json()["enabled"])
             self.assertEqual(client.post("/api/auth/setup", json={"password": "boss2026"}).status_code, 200)
             # Clear cookie to simulate fresh browser -> blocked with 401

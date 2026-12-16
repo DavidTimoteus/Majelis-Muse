@@ -43,23 +43,30 @@ class SessionKeepalive:
             return
 
     async def ping_all_once(self) -> int:
-        checked = 0
         with db.get_db() as conn:
-            accounts = db.list_accounts(conn, include_secret=True)
-        for acct in accounts:
-            if not acct.get("enabled", 1):
-                continue
+            accounts = [a for a in db.list_accounts(conn, include_secret=True) if a.get("enabled", 1)]
+        sem = asyncio.Semaphore(4)
+
+        async def _one(acct: dict) -> bool:
             aid = acct["id"]
-            try:
-                cookies = self.hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
-                info = await asyncio.to_thread(fetch_session_info, cookies, proxy_url=acct.get("proxy_url") or "")
-                vm_id = str(info.get("vm_id") or acct.get("vm_id") or "")
-                with db.get_db() as conn:
-                    db.set_account_status(conn, aid, "online", error="", vm_id=vm_id or None)
-                checked += 1
-            except Exception as exc:
-                log.debug("keepalive failed for %s: %s", aid, exc)
-                with db.get_db() as conn:
-                    db.set_account_status(conn, aid, "error", error=str(exc)[:240])
-            bus.publish("accounts.changed", {"account_id": aid})
-        return checked
+            async with sem:
+                try:
+                    cookies = self.hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
+                    info = await asyncio.wait_for(
+                        asyncio.to_thread(fetch_session_info, cookies, proxy_url=acct.get("proxy_url") or ""),
+                        timeout=40,
+                    )
+                    vm_id = str(info.get("vm_id") or acct.get("vm_id") or "")
+                    with db.get_db() as conn:
+                        db.set_account_status(conn, aid, "online", error="", vm_id=vm_id or None)
+                    return True
+                except Exception as exc:
+                    log.debug("keepalive failed for %s: %s", aid, exc)
+                    with db.get_db() as conn:
+                        db.set_account_status(conn, aid, "error", error=str(exc)[:240])
+                    return False
+                finally:
+                    bus.publish("accounts.changed", {"account_id": aid})
+
+        results = await asyncio.gather(*(_one(a) for a in accounts))
+        return sum(1 for ok in results if ok)

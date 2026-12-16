@@ -20,6 +20,12 @@ from app.events import bus
 from app.muse_client import MuseAccountClient, ReplyResult
 
 ALL_TOKENS = ("@all", "@semua", "@everyone", "@diskusi")
+MAX_QUEUED_TURNS_PER_ROOM = 5
+PROMPT_BUDGET = 24_000
+
+
+class QueueFullError(ValueError):
+    """Room already has the maximum queued turns; caller should retry later."""
 WATCHDOG_SECONDS = 240.0
 
 
@@ -44,7 +50,7 @@ def extract_mentions(text: str, members: list[dict]) -> tuple[list[dict], bool]:
             seen.add(member["id"])
             ordered.append(member)
     lowered = text.lower()
-    all_used = any(tok in lowered for tok in ALL_TOKENS)
+    all_used = any(re.search(re.escape(tok) + r"(?=$|[\s,.:;!?)\]}])", lowered) for tok in ALL_TOKENS)
     return ordered, all_used
 
 
@@ -105,8 +111,12 @@ def build_prompt(
             f"Jawab langsung sebagai {member['name']} tanpa mengulang label nama di depan."
         )
 
+    hist = list(history[-30:])
+    # The newest user message is repeated as [Arahan terbaru]; drop its copy.
+    if hist and hist[-1].get("sender_kind") == "user" and (hist[-1].get("content") or "").strip() == user_text.strip():
+        hist.pop()
     lines: list[str] = []
-    for msg in history[-30:]:
+    for msg in hist:
         if msg.get("status") == "error" or not (msg.get("content") or "").strip():
             continue
         lines.append(f"[{msg['sender_name']}]: {msg['content']}")
@@ -119,7 +129,13 @@ def build_prompt(
         parts.append(f"[Putaran {round_idx} — tanggapi, kritisi, atau lengkapi pendapat agen lain di atas]")
 
     parts.append(f"[Arahan terbaru]\n{user_text}")
-    return "\n\n".join(parts)[-24_000:]
+    prompt = "\n\n".join(parts)
+    if len(prompt) <= PROMPT_BUDGET:
+        return prompt
+    # Keep identity/brief (head) and the latest instruction (tail); cut the
+    # middle of the history instead of amputating the head.
+    head, tail = prompt[:4_000], prompt[-(PROMPT_BUDGET - 4_100):]
+    return head + "\n\n[...riwayat dipotong...]\n\n" + tail
 
 
 def format_room_markdown(room: dict, messages: list[dict], tasks: list[dict], artifacts: list[dict]) -> str:
@@ -162,6 +178,9 @@ class MuseHub:
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._bg_tasks: set[asyncio.Task] = set()
+        self._queue_depth: dict[str, int] = {}
+        self._stop_gen: dict[str, int] = {}
+        self._account_locks: dict[str, asyncio.Lock] = {}
 
     def _get_client(self, account_row: dict) -> Any:
         aid = account_row["id"]
@@ -205,6 +224,8 @@ class MuseHub:
         return {"ok": ok, "detail": detail}
 
     def stop_room(self, room_id: str) -> bool:
+        # Bump the generation so queued (not yet running) turns also stop.
+        self._stop_gen[room_id] = self._stop_gen.get(room_id, 0) + 1
         ev = self._cancel_events.get(room_id)
         if ev:
             ev.set()
@@ -213,7 +234,7 @@ class MuseHub:
             return True
         return False
 
-    def _resolve_attachments(self, attachments: list[dict] | None) -> list[dict]:
+    def _resolve_attachments(self, attachments: list[dict] | None, room_id: str = "") -> list[dict]:
         if not attachments or not self.attachment_store:
             return []
         resolved: list[dict] = []
@@ -223,8 +244,8 @@ class MuseHub:
                 if not att_id:
                     continue
                 row = db.get_attachment(conn, str(att_id))
-                if not row:
-                    continue
+                if not row or (room_id and row.get("room_id") != room_id):
+                    continue  # never forward another room's files to a VM
                 try:
                     local_path = self.attachment_store.resolve_path(row["storage_rel"])
                 except FileNotFoundError:
@@ -277,14 +298,18 @@ class MuseHub:
         *,
         on_complete: Callable[[str], None] | None = None,
     ) -> dict:
+        if self._queue_depth.get(room_id, 0) >= MAX_QUEUED_TURNS_PER_ROOM:
+            raise QueueFullError("Antrean ruang penuh. Tunggu giliran berjalan selesai.")
         with db.get_db() as conn:
             room = db.get_room(conn, room_id)
             if not room:
                 raise ValueError("Ruang workspace tidak ditemukan.")
             msg = db.add_message(conn, room_id, "user", "Kamu", "user", text, attachments=attachments)
         bus.publish("message.created", {"room_id": room_id, "message": msg})
-        resolved_atts = self._resolve_attachments(attachments)
-        task = asyncio.create_task(self._run_turn(room_id, text, resolved_atts, on_complete=on_complete))
+        resolved_atts = self._resolve_attachments(attachments, room_id)
+        self._queue_depth[room_id] = self._queue_depth.get(room_id, 0) + 1
+        gen = self._stop_gen.get(room_id, 0)
+        task = asyncio.create_task(self._run_turn(room_id, text, resolved_atts, on_complete=on_complete, gen=gen))
         self._tasks[room_id] = task
         return msg
 
@@ -295,15 +320,17 @@ class MuseHub:
                 raise ValueError("Pesan tidak ditemukan.")
             msgs = db.list_messages(conn, room_id, limit=80)
         prompt = ""
+        retry_atts: list[dict] = []
         for m in reversed(msgs):
             if m["id"] < msg_id and m["sender_kind"] == "user":
                 prompt = m["content"]
+                retry_atts = m.get("attachments") or []
                 break
         if not prompt:
             raise ValueError("Tidak ada arahan pengguna sebelumnya untuk diulangi.")
         if target["sender_kind"] == "muse":
             prompt = f"@{target['sender_name']} {prompt}"
-        return self.submit_user_message(room_id, prompt)
+        return self.submit_user_message(room_id, prompt, retry_atts)
 
     def run_workspace_task(self, room_id: str, task_id: int) -> dict:
         with db.get_db() as conn:
@@ -326,7 +353,13 @@ class MuseHub:
                 )
             bus.publish("tasks.changed", {"room_id": room_id})
 
-        return self.submit_user_message(room_id, prompt, on_complete=_finish)
+        try:
+            return self.submit_user_message(room_id, prompt, on_complete=_finish)
+        except Exception:
+            with db.get_db() as conn:
+                db.update_task(conn, task_id, status="todo")
+            bus.publish("tasks.changed", {"room_id": room_id})
+            raise
 
     async def _run_turn(
         self,
@@ -335,10 +368,21 @@ class MuseHub:
         attachments: list[dict] | None = None,
         *,
         on_complete: Callable[[str], None] | None = None,
+        gen: int = 0,
     ) -> None:
         lock = self._room_locks.setdefault(room_id, asyncio.Lock())
+        try:
+            async with lock:
+                if gen != self._stop_gen.get(room_id, 0):
+                    return  # stopped while queued
+                await self._run_turn_locked(room_id, user_text, attachments, on_complete)
+                return
+        finally:
+            self._queue_depth[room_id] = max(0, self._queue_depth.get(room_id, 1) - 1)
+
+    async def _run_turn_locked(self, room_id, user_text, attachments, on_complete) -> None:
         last_output = ""
-        async with lock:
+        if True:
             cancel_ev = asyncio.Event()
             self._cancel_events[room_id] = cancel_ev
             try:
@@ -352,7 +396,7 @@ class MuseHub:
                 total_rounds = max(r for _, r in plan)
                 prev_output = ""
                 prev_account_id = ""
-                for idx, (member, round_idx) in enumerate(plan):
+                for member, round_idx in plan:
                     if cancel_ev.is_set():
                         break
                     if prev_account_id and prev_account_id != member["id"]:
@@ -431,6 +475,9 @@ class MuseHub:
         bus.publish("message.created", {"room_id": room_id, "message": placeholder})
 
         if not acct:
+            res = ReplyResult(ok=False, error="Akun Muse tidak ditemukan.")
+            updated = self._finalize_reply_message(room_id, member, placeholder["id"], res, [])
+            bus.publish("message.updated", {"room_id": room_id, "message": updated})
             return prev_relay_output
         prompt = build_prompt(room, member, history, user_text, mode=mode, round_idx=round_idx, prev_relay_output=prev_relay_output, active_tasks=active_tasks)
 
@@ -438,12 +485,20 @@ class MuseHub:
             bus.publish("message.delta", {"room_id": room_id, "id": placeholder["id"], "content": full_text})
             bus.publish("agent.state", {"room_id": room_id, "account_id": member["id"], "name": member["name"], "state": "typing", "round": round_idx, "total_rounds": total_rounds, "snippet": full_text[-90:]})
 
-        client = self._get_client(acct)
         try:
-            res: ReplyResult = await asyncio.wait_for(
-                client.reply(prompt, session_id=member.get("muse_session_id") or "", room_title=room["name"], attachments=attachments, on_delta=on_delta, cancel_event=cancel_ev),
-                timeout=WATCHDOG_SECONDS,
-            )
+            client = self._get_client(acct)
+        except Exception as exc:
+            res = ReplyResult(ok=False, error=f"Cookie akun tidak bisa dibuka: {str(exc)[:200]}")
+            updated = self._finalize_reply_message(room_id, member, placeholder["id"], res, [])
+            bus.publish("message.updated", {"room_id": room_id, "message": updated})
+            return prev_relay_output
+        acct_lock = self._account_locks.setdefault(member["id"], asyncio.Lock())
+        try:
+            async with acct_lock:  # one in-flight turn per Muse account, across rooms
+                res: ReplyResult = await asyncio.wait_for(
+                    client.reply(prompt, session_id=member.get("muse_session_id") or "", room_title=room["name"], attachments=attachments, on_delta=on_delta, cancel_event=cancel_ev),
+                    timeout=WATCHDOG_SECONDS,
+                )
         except asyncio.TimeoutError:
             res = ReplyResult(ok=False, error="Timeout menunggu balasan VM Muse (240 detik).")
         except Exception as exc:
@@ -460,7 +515,10 @@ class MuseHub:
     async def aclose(self) -> None:
         for ev in list(self._cancel_events.values()):
             ev.set()
-        for t in list(self._bg_tasks):
+        pending = [t for t in list(self._tasks.values()) + list(self._bg_tasks) if not t.done()]
+        for t in pending:
             t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         for aid in list(self._clients.keys()):
             await self.drop_client(aid)

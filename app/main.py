@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import urllib.parse
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -16,8 +18,9 @@ from pydantic import BaseModel, Field
 
 from app import db
 from app.attachments import AttachmentError, AttachmentStore
+from app.auditlog import log_event
 from app.events import bus
-from app.hub import MuseHub
+from app.hub import MuseHub, QueueFullError
 from app.keepalive import SessionKeepalive
 from app.muse_cookies import CookieParseError, mask_cookies, parse_cookies
 from app.muse_login import BrowserLoginError, BrowserLoginManager
@@ -51,7 +54,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-app = FastAPI(title="Majelis Muse Studio", version="5.0.0", lifespan=lifespan)
+app = FastAPI(title="Majelis Muse Studio", version="5.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.include_router(bind_hub_getter(lambda: HUB))
@@ -67,7 +70,7 @@ class MuseAccountIn(BaseModel):
     name: str = Field(min_length=1, max_length=48)
     desk_role: str = Field(default="Agen Muse", max_length=48)
     role_prompt: str = Field(default="", max_length=3000)
-    avatar_style: str = Field(default="cat", max_length=16)
+    avatar_style: Literal["cat", "fox", "owl", "bot", "bear", "bunny"] = "cat"
     proxy_url: str = Field(default="", max_length=300)
     secret: str | None = Field(default=None, max_length=60_000)
     enabled: bool = True
@@ -75,22 +78,22 @@ class MuseAccountIn(BaseModel):
 
 class RoomIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
-    kind: str = Field(default="group", max_length=16)
+    kind: Literal["group", "direct"] = "group"
     member_ids: list[str] = Field(min_length=1, max_length=20)
-    auto_mode: str = Field(default="discuss", max_length=16)
+    auto_mode: Literal["none", "all", "discuss", "relay"] = "discuss"
     brief: str = Field(default="", max_length=4000)
 
 
 class RoomUpdateIn(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=64)
-    auto_mode: str | None = Field(default=None, max_length=16)
+    auto_mode: Literal["none", "all", "discuss", "relay"] | None = None
     brief: str | None = Field(default=None, max_length=4000)
     member_ids: list[str] | None = Field(default=None, min_length=1, max_length=20)
 
 
 class MessageIn(BaseModel):
     text: str = Field(min_length=1, max_length=12_000)
-    attachments: list[dict] = Field(default_factory=list)
+    attachments: list[dict] = Field(default_factory=list, max_length=10)
 
 
 class LoginStartIn(BaseModel):
@@ -111,10 +114,28 @@ class ScheduleIn(BaseModel):
     room_id: str = Field(min_length=1, max_length=64)
     name: str = Field(default="", max_length=80)
     prompt: str = Field(min_length=1, max_length=4000)
-    schedule_type: str = Field(default="daily", max_length=24)
+    schedule_type: Literal["daily", "weekdays", "weekly", "interval"] = "daily"
     time_hm: str = Field(default="09:00", max_length=8)
     interval_minutes: int = Field(default=60, ge=1, le=1440)
     weekdays: str = Field(default="1,2,3,4,5", max_length=32)
+
+
+def _validate_proxy(proxy_url: str) -> None:
+    p = (proxy_url or "").strip()
+    if not p:
+        return
+    parsed = urllib.parse.urlparse(p)
+    if parsed.scheme not in ("http", "https", "socks5", "socks5h") or not parsed.hostname or any(c.isspace() for c in p):
+        raise HTTPException(status_code=422, detail="Proxy URL tidak valid (http/https/socks5://host:port).")
+
+
+def _validate_members(conn, member_ids: list[str]) -> None:
+    if len(set(member_ids)) != len(member_ids):
+        raise HTTPException(status_code=422, detail="Anggota ruang duplikat.")
+    known = {a["id"] for a in db.list_accounts(conn)}
+    missing = [m for m in member_ids if m not in known]
+    if missing:
+        raise HTTPException(status_code=422, detail="Anggota ruang tidak ditemukan: " + ", ".join(missing[:3]))
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +188,7 @@ def get_accounts() -> dict:
 
 @app.post("/api/accounts")
 async def save_account(payload: MuseAccountIn) -> dict:
+    _validate_proxy(payload.proxy_url)
     with db.get_db() as conn:
         existing = db.get_account(conn, payload.id) if payload.id else None
         secret = (payload.secret or "").strip()
@@ -177,7 +199,7 @@ async def save_account(payload: MuseAccountIn) -> dict:
             except CookieParseError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             hint = mask_cookies(secret)
-            aid_tmp = payload.id or f"muse-{abs(hash(payload.name)) % 10**8:08d}"
+            aid_tmp = payload.id or f"muse-{uuid.uuid4().hex[:12]}"
             ciphertext = HUB.secrets.encrypt(secret, f"acct:{aid_tmp}".encode("utf-8"))
         elif existing:
             aid_tmp = existing["id"]
@@ -210,6 +232,7 @@ async def remove_account(account_id: str) -> dict:
     with db.get_db() as conn:
         if not db.delete_account(conn, account_id):
             raise HTTPException(status_code=404, detail="Agen Muse tidak ditemukan.")
+    log_event("account.deleted", account_id=account_id)
     bus.publish("accounts.changed", {"account_id": account_id})
     return {"ok": True}
 
@@ -258,7 +281,8 @@ async def muse_login_complete(payload: LoginCompleteIn) -> dict:
     except CookieParseError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    aid = f"muse-{abs(hash(payload.name)) % 10**8:08d}"
+    _validate_proxy(payload.proxy_url)
+    aid = f"muse-{uuid.uuid4().hex[:12]}"
     ciphertext = HUB.secrets.encrypt(cookies, f"acct:{aid}".encode("utf-8"))
     with db.get_db() as conn:
         try:
@@ -301,6 +325,7 @@ def get_rooms() -> dict:
 @app.post("/api/rooms")
 def create_room(payload: RoomIn) -> dict:
     with db.get_db() as conn:
+        _validate_members(conn, payload.member_ids)
         if payload.kind == "direct":
             existing = db.find_direct_room(conn, payload.member_ids[0])
             if existing:
@@ -314,6 +339,8 @@ def create_room(payload: RoomIn) -> dict:
 @app.put("/api/rooms/{room_id}")
 def edit_room(room_id: str, payload: RoomUpdateIn) -> dict:
     with db.get_db() as conn:
+        if payload.member_ids is not None:
+            _validate_members(conn, payload.member_ids)
         if not db.update_room(
             conn, room_id, name=payload.name, auto_mode=payload.auto_mode, brief=payload.brief, member_ids=payload.member_ids
         ):
@@ -329,6 +356,7 @@ def remove_room(room_id: str) -> dict:
     with db.get_db() as conn:
         if not db.delete_room(conn, room_id):
             raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
+    log_event("room.deleted", room_id=room_id)
     bus.publish("rooms.changed", {"room_id": room_id})
     return {"ok": True}
 
@@ -343,6 +371,8 @@ def get_messages(room_id: str, limit: int = 80, after_id: int | None = None) -> 
 async def send_message(room_id: str, payload: MessageIn) -> dict:
     try:
         msg = HUB.submit_user_message(room_id, payload.text.strip(), payload.attachments)
+    except QueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"ok": True, "message": msg}
@@ -361,14 +391,22 @@ def get_room_attachments(room_id: str) -> dict:
 
 @app.post("/api/rooms/{room_id}/attachments")
 async def upload_attachment(room_id: str, file: UploadFile = File(...)) -> dict:
-    data = await file.read()
-    try:
-        meta = UPLOAD_STORE.save(file.filename or "file.bin", data, file.content_type)
-    except AttachmentError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
     with db.get_db() as conn:
         if not db.get_room(conn, room_id):
             raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
+    # Stream with a hard cap: never buffer an unbounded upload in RAM.
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := await file.read(1024 * 1024):
+        total += len(chunk)
+        if total > UPLOAD_STORE.max_bytes:
+            raise HTTPException(status_code=413, detail=f"Ukuran file melebihi batas {UPLOAD_STORE.max_bytes // (1024 * 1024)} MB.")
+        chunks.append(chunk)
+    try:
+        meta = UPLOAD_STORE.save(file.filename or "file.bin", b"".join(chunks), file.content_type)
+    except AttachmentError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    with db.get_db() as conn:
         att = db.add_attachment(conn, room_id, meta)
     bus.publish("attachments.changed", {"room_id": room_id})
     return {"ok": True, "attachment": att}
@@ -384,7 +422,9 @@ def serve_media(att_id: str) -> FileResponse:
         path = UPLOAD_STORE.resolve_path(att["storage_rel"])
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="File tidak ada di disk.") from exc
-    return FileResponse(path, media_type=att["mime_type"], filename=att["filename"])
+    resp = FileResponse(path, media_type=att["mime_type"], filename=att["filename"])
+    resp.headers["Content-Security-Policy"] = "sandbox"
+    return resp
 
 
 @app.get("/api/schedules")
