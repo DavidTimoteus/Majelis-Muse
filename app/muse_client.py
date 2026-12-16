@@ -15,9 +15,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+import struct
 import threading
 import time
 import urllib.parse
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -250,16 +253,16 @@ class MuseGateway:
         raise MuseError(f"Gagal membuka tunnel Muse VM ({type(last_exc).__name__}).")
 
     def _handshake(self, timeout: float) -> None:
-        self.ws.send_bytes(self.noise.write_message(b""), timeout=timeout)
-        msg2, _ = self.ws.recv(timeout=timeout)
+        self.ws.send_bytes(self.noise.write_message(b""))
+        msg2, _ = self.ws.recv()
         self.noise.read_message(bytes(msg2))
-        self.ws.send_bytes(self.noise.write_message(b""), timeout=timeout)
+        self.ws.send_bytes(self.noise.write_message(b""))
 
     def _read_reassembled(self, timeout: float) -> bytes:
         P = get_proto_classes()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            enc, _ = self.ws.recv(timeout=max(1.0, deadline - time.monotonic()))
+            enc, _ = self.ws.recv()
             plain = self.noise.decrypt(bytes(enc))
             tf = P["NoiseTransportFrame"]()
             tf.ParseFromString(plain)
@@ -276,12 +279,21 @@ class MuseGateway:
     def _send_req(self, sid: int, verb: str, path: str, body: bytes = b"") -> None:
         P = get_proto_classes()
         req = P["ApplicationRequest"](verb=verb, path=path, body=body, end_body=True)
-        h = req.headers.add()
-        h.key, h.value = "content-type", "application/json"
+        h_id = req.headers.add()
+        h_id.key, h_id.value = "x-request-id", str(uuid.uuid4())
+        if body:
+            h_ct = req.headers.add()
+            h_ct.key, h_ct.value = "content-type", "application/json"
         sf = P["ServiceFrame"](stream_id=sid, request=req)
         sr = P["ServiceRequest"](service=0, payload=sf.SerializeToString())
-        tf = P["NoiseTransportFrame"](chunk_id=sid, chunk_index=0, total_chunks=1, payload=sr.SerializeToString())
-        self.ws.send_bytes(self.noise.encrypt(tf.SerializeToString()), timeout=20.0)
+        raw = sr.SerializeToString()
+        chunk_size = 60_000
+        total = max(1, (len(raw) + chunk_size - 1) // chunk_size)
+        chunk_id = struct.unpack("<q", os.urandom(8))[0]
+        for idx in range(total):
+            part = raw[idx * chunk_size : (idx + 1) * chunk_size]
+            tf = P["NoiseTransportFrame"](chunk_id=chunk_id, chunk_index=idx, total_chunks=total, payload=part)
+            self.ws.send_bytes(self.noise.encrypt(tf.SerializeToString()))
 
     def call_raw(self, verb: str, path: str, body: bytes = b"", timeout: float = 40.0) -> tuple[int, bytes]:
         P = get_proto_classes()
@@ -321,7 +333,10 @@ class MuseGateway:
         status, data = self.call_raw(route["http"], path, raw, timeout=timeout)
         if status >= 400:
             raise MuseError(f"Muse VM HTTP {status}: {data.decode('utf-8', 'replace')[:200]}")
-        return json.loads(data.decode("utf-8") or "{}")
+        parsed = json.loads(data.decode("utf-8") or "{}")
+        if isinstance(parsed, dict) and parsed.get("ok") is True and "result" in parsed:
+            return parsed["result"]
+        return parsed
 
     def fire_json(self, method: str, *, body: dict | None = None) -> None:
         """Send a request frame without blocking for a full streaming response (used by chat.stream)."""

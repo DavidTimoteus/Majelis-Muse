@@ -80,10 +80,12 @@ def get_proto_classes() -> dict[str, Any]:
     _add(sframe, "body_chunk", 4, F.TYPE_MESSAGE, ".hatch.noise.BodyChunk", oneof=0)
     _add(sframe, "reset", 5, F.TYPE_MESSAGE, ".hatch.noise.Reset", oneof=0)
 
-    for mname in ("ServiceRequest", "ServiceResponse"):
-        m = env.message_type.add(name=mname)
-        _add(m, "service", 1, F.TYPE_ENUM, ".hatch.noise.ServiceType")
-        _add(m, "payload", 2, F.TYPE_BYTES)
+    sreq = env.message_type.add(name="ServiceRequest")
+    _add(sreq, "service", 1, F.TYPE_ENUM, ".hatch.noise.ServiceType")
+    _add(sreq, "payload", 2, F.TYPE_BYTES)
+
+    sresp = env.message_type.add(name="ServiceResponse")
+    _add(sresp, "payload", 1, F.TYPE_BYTES)
     pool.Add(env)
 
     _CACHE = {
