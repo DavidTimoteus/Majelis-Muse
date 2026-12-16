@@ -4,9 +4,15 @@ data/
 *.db-shm
 *.db-wal
 *.key
+*.pid
+*.log
 .env
 .env.*
 !.env.example
+
+# Local dev/audit caches
+.sentrux/
+.cocoindex_code/
 
 # Python
 __pycache__/
