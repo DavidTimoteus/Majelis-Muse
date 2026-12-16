@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import socket
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-
-import uvicorn
-
-from app.main import app
 
 HOST = "127.0.0.1"
 PORT = 8765
@@ -32,7 +29,7 @@ def backup() -> None:
     DATA.mkdir(parents=True, exist_ok=True)
     folder = DATA / "backup"
     folder.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     src = DATA / "musehub.db"
     if not src.exists():
         print("Belum ada musehub.db untuk dibackup.")
@@ -45,7 +42,16 @@ def backup() -> None:
         conn.close()
     key = DATA / "secret.key"
     if key.exists():
-        shutil.copy2(key, folder / f"secret-{stamp}.key")
+        key_copy = folder / f"secret-{stamp}.key"
+        shutil.copy2(key, key_copy)
+        try:
+            os.chmod(key_copy, 0o600)
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        print("PERINGATAN: backup berisi secret.key plaintext di sebelah database.")
+        print("Siapa pun yang memegang folder backup bisa membuka cookie Muse.")
+        print("Enkripsi arsip backup sebelum dipindah/disimpan di tempat lain.")
     print(f"Backup dibuat: {target}")
 
 
@@ -58,6 +64,10 @@ def main() -> None:
         backup()
         return
     ensure_port_free(HOST, args.port)
+    import uvicorn
+
+    from app.main import app
+
     uvicorn.run(app, host=HOST, port=args.port, log_level="info", access_log=False)
 
 

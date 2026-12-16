@@ -32,8 +32,7 @@ def log_event(event: str, **fields: object) -> None:
         "event": event,
     }
     for key, value in fields.items():
-        if value is None:
-            continue
-        text = str(value)
-        payload[key] = text[:200] if len(text) > 200 else value
+        if value is None or key not in {"room_id", "account_id", "status", "count"}:
+            continue  # allowlist only: bodies/secrets can never enter the log
+        payload[key] = str(value)[:200]
     _logger_for().info(json.dumps(payload, ensure_ascii=False))

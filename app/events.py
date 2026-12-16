@@ -10,6 +10,7 @@ class EventBus:
     """Lightweight non-blocking pub/sub hub for single-process FastAPI."""
 
     def __init__(self, max_queue_size: int = 500) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._subs: set[asyncio.Queue[dict[str, Any]]] = set()
         self._seq: int = 0
         self._max_queue_size = max_queue_size
@@ -17,6 +18,19 @@ class EventBus:
     def publish(self, event: str, data: dict[str, Any]) -> dict[str, Any]:
         self._seq += 1
         payload = {"id": self._seq, "event": event, "data": data}
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not loop:
+                loop.call_soon_threadsafe(self._deliver, payload)
+                return payload
+        self._deliver(payload)
+        return payload
+
+    def _deliver(self, payload: dict[str, Any]) -> None:
         for queue in list(self._subs):
             if queue.full():
                 try:
@@ -27,9 +41,9 @@ class EventBus:
                 queue.put_nowait(payload)
             except asyncio.QueueFull:
                 pass
-        return payload
 
     async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
+        self._loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._max_queue_size)
         self._subs.add(queue)
         try:

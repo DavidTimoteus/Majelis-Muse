@@ -11,6 +11,12 @@ import re
 from typing import Iterable
 
 _PAIR_RE = re.compile(r"^\s*([A-Za-z0-9_.\-]{1,64})\s*=\s*(\S*)\s*$")
+_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+_VALUE_BAD_RE = re.compile(r"[\s;\x00-\x1f\x7f]")
+
+
+def _valid_pair(name: str, value: str) -> bool:
+    return bool(_NAME_RE.match(name)) and not _VALUE_BAD_RE.search(value)
 
 
 class CookieParseError(ValueError):
@@ -21,7 +27,7 @@ def _join(pairs: Iterable[tuple[str, str]]) -> str:
     seen: dict[str, str] = {}
     for k, v in pairs:
         k = k.strip()
-        if k and k not in seen:
+        if k and _valid_pair(k, v) and k not in seen:
             seen[k] = v
     return "; ".join(f"{k}={v}" for k, v in seen.items())
 
@@ -81,7 +87,8 @@ def parse_cookies(raw: str) -> str:
                 continue
             m = _PAIR_RE.match(chunk)
             if not m:
-                raise CookieParseError(f"Format cookie tidak dikenali: {chunk[:40]!r}")
+                # Never echo the pasted secret back in an error message.
+                raise CookieParseError("Format cookie tidak dikenali. Tempel cookie muse.ai apa adanya.")
             pairs.append((m.group(1), m.group(2)))
         joined = _join(pairs)
 

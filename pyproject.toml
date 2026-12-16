@@ -1,0 +1,15 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 140
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "S"]
+ignore = [
+    "E501",  # existing long event-publish lines; readability tracked separately
+    "S101", "S603", "S607",
+    "S110", "S112",  # best-effort cleanup/media paths deliberately swallow
+    "B008",  # FastAPI File(...) parameter idiom
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]

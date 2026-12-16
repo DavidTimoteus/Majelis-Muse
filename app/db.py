@@ -7,6 +7,7 @@ strictly as AES-GCM ciphertext. All migrations are idempotent & additive.
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -30,7 +31,7 @@ def now_iso() -> str:
 @contextmanager
 def get_db() -> Iterator[sqlite3.Connection]:
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_FILE), timeout=10.0, isolation_level=None)
+    conn = sqlite3.connect(str(DB_FILE), timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -38,6 +39,10 @@ def get_db() -> Iterator[sqlite3.Connection]:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=10000")
         yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -177,7 +182,15 @@ def init_db() -> None:
         _ensure_column(conn, "accounts", "desk_role", "TEXT NOT NULL DEFAULT 'Agen Muse'")
         _ensure_column(conn, "accounts", "avatar_style", "TEXT NOT NULL DEFAULT 'cat'")
         _ensure_column(conn, "rooms", "brief", "TEXT NOT NULL DEFAULT ''")
-        conn.execute("DELETE FROM accounts WHERE kind != 'muse'")
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version < 2:
+            # One-time v5 migration: drop pre-pure-muse accounts exactly once,
+            # with a file backup first, never on every startup.
+            legacy = int(conn.execute("SELECT COUNT(*) FROM accounts WHERE kind != 'muse'").fetchone()[0])
+            if legacy and DB_FILE.exists():
+                shutil.copy2(DB_FILE, DB_FILE.with_suffix(".pre-v2.bak"))
+            conn.execute("DELETE FROM accounts WHERE kind != 'muse'")
+            conn.execute("PRAGMA user_version = 2")
 
 
 # ---------------------------------------------------------------------------
@@ -209,7 +222,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
         else "id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, "
              "enabled, hint, status, last_error, last_checked_at, color, created_at, updated_at"
     )
-    rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()
+    rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
     return [dict(r) for r in rows]
 
 
@@ -294,13 +307,31 @@ def delete_account(conn: sqlite3.Connection, account_id: str) -> bool:
 
 def list_rooms(conn: sqlite3.Connection) -> list[dict]:
     rooms = [dict(r) for r in conn.execute("SELECT * FROM rooms ORDER BY updated_at DESC, created_at DESC").fetchall()]
+    if not rooms:
+        return rooms
+    members: dict[str, list[dict]] = {r["id"]: [] for r in rooms}
+    for row in conn.execute(
+        """
+        SELECT rm.room_id, a.id, a.name, a.kind, a.desk_role, a.role_prompt, a.avatar_style,
+               a.vm_id, a.proxy_url, a.enabled, a.status, a.color, rm.sort_order, rm.muse_session_id
+        FROM room_members rm JOIN accounts a ON a.id = rm.account_id
+        WHERE a.kind = 'muse' ORDER BY rm.sort_order ASC, a.name ASC
+        """
+    ):
+        d = dict(row)
+        members.setdefault(d.pop("room_id"), []).append(d)
+    last_by_room: dict[str, dict] = {}
+    for row in conn.execute(
+        """
+        SELECT room_id, sender_name, content, created_at FROM messages
+        WHERE id IN (SELECT MAX(id) FROM messages GROUP BY room_id)
+        """
+    ):
+        d = dict(row)
+        last_by_room[d.pop("room_id")] = d
     for room in rooms:
-        room["members"] = get_room_members(conn, room["id"])
-        last = conn.execute(
-            "SELECT sender_name, content, created_at FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT 1",
-            (room["id"],),
-        ).fetchone()
-        room["last_message"] = dict(last) if last else None
+        room["members"] = members.get(room["id"], [])
+        room["last_message"] = last_by_room.get(room["id"])
     return rooms
 
 
@@ -399,6 +430,14 @@ def delete_room(conn: sqlite3.Connection, room_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _loads_attachments(raw: str | None) -> list:
+    try:
+        val = json.loads(raw or "[]")
+    except (ValueError, TypeError):
+        return []
+    return val if isinstance(val, list) else []
+
+
 def add_message(
     conn: sqlite3.Connection,
     room_id: str,
@@ -453,7 +492,7 @@ def get_message(conn: sqlite3.Connection, msg_id: int) -> dict | None:
     if not row:
         return None
     d = dict(row)
-    d["attachments"] = json.loads(d.get("attachments_json") or "[]")
+    d["attachments"] = _loads_attachments(d.get("attachments_json"))
     return d
 
 
@@ -471,7 +510,7 @@ def list_messages(conn: sqlite3.Connection, room_id: str, limit: int = 80, after
     out = []
     for r in rows:
         d = dict(r)
-        d["attachments"] = json.loads(d.get("attachments_json") or "[]")
+        d["attachments"] = _loads_attachments(d.get("attachments_json"))
         out.append(d)
     return out
 
@@ -486,7 +525,7 @@ def add_attachment(conn: sqlite3.Connection, room_id: str, meta: dict) -> dict:
 
 def list_room_attachments(conn: sqlite3.Connection, room_id: str, limit: int = 40) -> list[dict]:
     rows = conn.execute(
-        "SELECT * FROM attachments WHERE room_id = ? ORDER BY created_at DESC LIMIT ?", (room_id, limit)
+        "SELECT * FROM attachments WHERE room_id = ? ORDER BY created_at DESC LIMIT ?", (room_id, min(max(limit, 1), 200))
     ).fetchall()
     return [{**dict(r), "url": f"/api/media/{r['id']}"} for r in rows]
 
@@ -552,7 +591,7 @@ def delete_task(conn: sqlite3.Connection, task_id: int) -> bool:
 
 def list_artifacts(conn: sqlite3.Connection, room_id: str, limit: int = 50) -> list[dict]:
     rows = conn.execute(
-        "SELECT * FROM room_artifacts WHERE room_id = ? ORDER BY id DESC LIMIT ?", (room_id, limit)
+        "SELECT * FROM room_artifacts WHERE room_id = ? ORDER BY id DESC LIMIT ?", (room_id, min(max(limit, 1), 200))
     ).fetchall()
     return [dict(r) for r in rows]
 

@@ -1,1 +1,4 @@
 -r requirements.txt
+-r requirements-login.txt
+httpx>=0.28.0,<1
+ruff>=0.8,<1

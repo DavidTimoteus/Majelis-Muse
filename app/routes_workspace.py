@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Callable
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -9,6 +10,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from app import db
+from app.auditlog import log_event
 from app.events import bus
 from app.hub import format_room_markdown
 from app.security import (
@@ -16,13 +18,19 @@ from app.security import (
     COOKIE_NAME,
     SESSION_TTL_SECONDS,
     hash_password,
+    invalidate_lock_cache,
     is_lock_enabled,
     make_session_cookie,
+    password_needs_rehash,
+    rotate_signing_secret,
     verify_password,
     verify_session_cookie,
 )
 
 router = APIRouter()
+_login_failures: list[float] = []
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW_SECONDS = 300.0
 _hub_getter: Callable | None = None
 
 
@@ -62,15 +70,20 @@ def auth_status(request: Request) -> dict:
 
 @router.post("/api/auth/setup")
 def auth_setup(payload: AuthPasswordIn, response: Response) -> dict:
-    pw = payload.password.strip()
+    pw = payload.password  # spaces are part of the password; never strip
+    _login_failures.clear()
     with db.get_db() as conn:
         if not pw:
             db.kv_set(conn, AUTH_KV_KEY, "")
+            invalidate_lock_cache()
+            rotate_signing_secret()
             response.delete_cookie(COOKIE_NAME)
             return {"ok": True, "enabled": False}
-        if len(pw) < 4:
-            raise HTTPException(status_code=422, detail="Password minimal 4 karakter.")
+        if len(pw) < 8:
+            raise HTTPException(status_code=422, detail="Password minimal 8 karakter.")
         db.kv_set(conn, AUTH_KV_KEY, hash_password(pw))
+    invalidate_lock_cache()
+    rotate_signing_secret()  # old sessions die when the password changes
     response.set_cookie(COOKIE_NAME, make_session_cookie(), httponly=True, samesite="strict", max_age=SESSION_TTL_SECONDS)
     return {"ok": True, "enabled": True}
 
@@ -81,8 +94,19 @@ def auth_login(payload: AuthPasswordIn, response: Response) -> dict:
         stored = db.kv_get(conn, AUTH_KV_KEY)
     if not stored:
         return {"ok": True, "unlocked": True}
-    if not verify_password(payload.password.strip(), stored):
+    now = time.monotonic()
+    _login_failures[:] = [t for t in _login_failures if now - t < LOGIN_WINDOW_SECONDS]
+    if len(_login_failures) >= LOGIN_MAX_FAILURES:
+        raise HTTPException(status_code=429, detail="Terlalu banyak percobaan. Tunggu 5 menit.")
+    if not verify_password(payload.password, stored):
+        _login_failures.append(now)
+        log_event("auth.login_failed", status="401")
         raise HTTPException(status_code=401, detail="Password studio salah.")
+    _login_failures.clear()
+    if password_needs_rehash(stored):
+        with db.get_db() as conn:
+            db.kv_set(conn, AUTH_KV_KEY, hash_password(payload.password))
+        invalidate_lock_cache()
     response.set_cookie(COOKIE_NAME, make_session_cookie(), httponly=True, samesite="strict", max_age=SESSION_TTL_SECONDS)
     return {"ok": True, "unlocked": True}
 
@@ -109,7 +133,14 @@ def export_room(room_id: str) -> PlainTextResponse:
         room = db.get_room(conn, room_id)
         if not room:
             raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
-        msgs = db.list_messages(conn, room_id, limit=300)
+        msgs = []
+        after = 0
+        while True:
+            batch = db.list_messages(conn, room_id, limit=300, after_id=after)
+            msgs.extend(batch)
+            if len(batch) < 300:
+                break
+            after = batch[-1]["id"]
         tasks = db.list_tasks(conn, room_id)
         artifacts = db.list_artifacts(conn, room_id)
     md = format_room_markdown(room, msgs, tasks, artifacts)
@@ -197,7 +228,8 @@ def add_room_artifact(room_id: str, payload: ArtifactIn) -> dict:
 @router.delete("/api/rooms/{room_id}/artifacts/{artifact_id}")
 def remove_room_artifact(room_id: str, artifact_id: int) -> dict:
     with db.get_db() as conn:
-        if not db.delete_artifact(conn, artifact_id):
+        owned = [a for a in db.list_artifacts(conn, room_id, limit=200) if a["id"] == artifact_id]
+        if not owned or not db.delete_artifact(conn, artifact_id):
             raise HTTPException(status_code=404, detail="Artefak tidak ditemukan.")
     bus.publish("artifacts.changed", {"room_id": room_id})
     return {"ok": True}

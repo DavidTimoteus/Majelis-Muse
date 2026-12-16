@@ -49,15 +49,19 @@ class AttachmentStore:
         ext = Path(clean).suffix.lower()
         if ext not in ALLOWED_EXTENSIONS:
             raise AttachmentError(f"Format file {ext or '(tanpa ekstensi)'} tidak diizinkan.")
-        guessed = mime_type or mimetypes.guess_type(clean)[0] or "application/octet-stream"
+        # MIME comes from the allowlisted extension only; a caller-supplied
+        # Content-Type (e.g. text/html on a .txt) must never be served back.
+        guessed = mimetypes.guess_type(clean)[0] or "application/octet-stream"
         now = datetime.now(timezone.utc)
         att_id = uuid.uuid4().hex[:16]
         rel = Path(f"{now.year:04d}") / f"{now.month:02d}" / f"{att_id}{ext}"
         dest = (self.root / rel).resolve()
-        if not str(dest).startswith(str(self.root)):
+        if not dest.is_relative_to(self.root):
             raise AttachmentError("Path tujuan tidak valid.")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(dest)
         return {
             "id": att_id,
             "filename": clean,
@@ -68,6 +72,6 @@ class AttachmentStore:
 
     def resolve_path(self, storage_rel: str) -> Path:
         target = (self.root / storage_rel).resolve()
-        if not str(target).startswith(str(self.root)) or not target.is_file():
+        if not target.is_relative_to(self.root) or not target.is_file():
             raise FileNotFoundError("Lampiran tidak ditemukan.")
         return target

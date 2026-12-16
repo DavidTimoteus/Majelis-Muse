@@ -1,5 +1,13 @@
 # Threat model
 
+> v5 note (2026-12-16 audit): the app is now pure muse.ai (no Gemini,
+> no MuseLink, no provider API keys). Sections below mentioning those are
+> historical. Current controls: loopback bind + Host validation +
+> same-port Origin guard + CSP, AES-GCM cookie store, optional scrypt
+> lock (n=2^17, rate-limited), bounded queues, extension-derived MIME.
+> Residual: lock is OFF by default, so any local process/user session can
+> use the studio; enable the password lock on shared machines.
+
 ## Scope
 
 Local, single-owner application reachable only on IPv4/IPv6 loopback by default. The Muse-compatible gateway and Google Gemini API are distinct external trust boundaries. The application does not own their authentication sessions.

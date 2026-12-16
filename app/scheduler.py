@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime, time, timedelta, timezone
+import logging
+from datetime import datetime, time, timedelta, timezone
 from typing import Final
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,7 @@ from app.events import bus
 SCHEDULE_TYPES: Final[frozenset[str]] = frozenset({"daily", "weekdays", "weekly", "interval"})
 GRACE_MINUTES: Final[int] = 15
 DEFAULT_TZ: Final[str] = "Asia/Jakarta"
+log = logging.getLogger("majelis.scheduler")
 
 
 class ScheduleError(ValueError):
@@ -22,12 +24,27 @@ class ScheduleError(ValueError):
 def _parse_hm(value: str) -> time:
     parts = value.strip().split(":")
     if len(parts) != 2:
-        raise ScheduleError(f"Format jam harus HH:MM ({value!r}).")
-    return time(int(parts[0]), int(parts[1]))
+        raise ScheduleError("Format jam harus HH:MM.")
+    try:
+        return time(int(parts[0]), int(parts[1]))
+    except ValueError as exc:
+        raise ScheduleError("Format jam harus HH:MM (00:00-23:59).") from exc
 
 
 def _parse_days(raw: str) -> set[int]:
-    return {int(t.strip()) for t in (raw or "").split(",") if t.strip() and 1 <= int(t.strip()) <= 7}
+    days: set[int] = set()
+    for tok in (raw or "").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            day = int(tok)
+        except ValueError as exc:
+            raise ScheduleError("Hari harus angka 1-7 dipisah koma.") from exc
+        if not 1 <= day <= 7:
+            raise ScheduleError("Hari harus angka 1-7 dipisah koma.")
+        days.add(day)
+    return days
 
 
 def _in_window(hm: time, start_s: str, end_s: str) -> bool:
@@ -42,7 +59,10 @@ def compute_next_run(fields: dict, *, after_utc: datetime | None = None) -> str 
     stype = fields.get("schedule_type", "daily")
     if stype not in SCHEDULE_TYPES:
         raise ScheduleError(f"Tipe jadwal tidak valid: {stype}")
-    tz = ZoneInfo(fields.get("timezone") or DEFAULT_TZ)
+    try:
+        tz = ZoneInfo(fields.get("timezone") or DEFAULT_TZ)
+    except Exception as exc:
+        raise ScheduleError("Zona waktu tidak dikenal.") from exc
     now_local = (after_utc or datetime.now(timezone.utc)).astimezone(tz)
     win_s, win_e = (fields.get("window_start") or "").strip(), (fields.get("window_end") or "").strip()
 
@@ -89,9 +109,9 @@ class DiscussionScheduler:
     async def _loop(self) -> None:
         while True:
             try:
-                self.tick_once()
+                await asyncio.to_thread(self.tick_once)
             except Exception:
-                pass
+                log.exception("scheduler tick failed")
             await asyncio.sleep(self.tick_seconds)
 
     def tick_once(self, *, now_utc: datetime | None = None) -> int:

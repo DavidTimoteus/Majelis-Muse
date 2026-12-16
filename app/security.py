@@ -30,22 +30,52 @@ SESSION_TTL_SECONDS: Final[int] = 7 * 24 * 3600
 LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::1"})
 PUBLIC_API_PATHS: Final[frozenset[str]] = frozenset({"/api/auth/status", "/api/auth/login", "/api/auth/logout"})
 _SIGNING_SECRET: bytes = secrets.token_bytes(32)
+SCRYPT_N: Final[int] = 2**17
+_lock_cache: tuple[tuple[int, int], bool] | None = None
+
+
+def rotate_signing_secret() -> None:
+    """Revoke every outstanding studio session (password change/disable)."""
+    global _SIGNING_SECRET
+    _SIGNING_SECRET = secrets.token_bytes(32)
+
+
+def invalidate_lock_cache() -> None:
+    global _lock_cache
+    _lock_cache = None
 
 
 def hash_password(password: str) -> str:
     salt = os.urandom(16)
-    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
-    return f"scrypt${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=SCRYPT_N, r=8, p=1, dklen=32, maxmem=256 * 1024 * 1024)
+    return f"scrypt${SCRYPT_N}$8$1${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"
+
+
+def password_needs_rehash(stored: str) -> bool:
+    parts = stored.split("$")
+    return len(parts) != 6 or parts[0] != "scrypt" or not parts[1].isdigit() or int(parts[1]) < SCRYPT_N
 
 
 def verify_password(password: str, stored: str) -> bool:
     try:
-        scheme, salt_b64, dk_b64 = stored.split("$", 2)
-        if scheme != "scrypt":
+        parts = stored.split("$")
+        if parts[0] != "scrypt":
+            return False
+        if len(parts) == 6:  # current: scrypt$n$r$p$salt$dk
+            n, r, pp = int(parts[1]), int(parts[2]), int(parts[3])
+            salt_b64, dk_b64 = parts[4], parts[5]
+            if n < 2**14 or n > 2**20 or r > 32 or pp > 16:
+                return False
+        elif len(parts) == 3:  # legacy v5: scrypt$salt$dk at n=2**14
+            n, r, pp = 2**14, 8, 1
+            salt_b64, dk_b64 = parts[1], parts[2]
+        else:
             return False
         salt = base64.b64decode(salt_b64)
         expected = base64.b64decode(dk_b64)
-        got = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=len(expected))
+        if not (8 <= len(salt) <= 64 and 16 <= len(expected) <= 64):
+            return False
+        got = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=pp, dklen=len(expected), maxmem=512 * 1024 * 1024)
         return hmac.compare_digest(got, expected)
     except Exception:
         return False
@@ -71,35 +101,93 @@ def verify_session_cookie(raw: str | None) -> bool:
 
 
 def is_lock_enabled() -> bool:
+    global _lock_cache
+    try:
+        st = db.DB_FILE.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = (0, 0)
+    if _lock_cache is not None and _lock_cache[0] == stamp and stamp != (0, 0):
+        return _lock_cache[1]
     with db.get_db() as conn:
-        return bool(db.kv_get(conn, AUTH_KV_KEY))
+        enabled = bool(db.kv_get(conn, AUTH_KV_KEY))
+    _lock_cache = (stamp, enabled)
+    return enabled
 
 
-def is_origin_allowed(origin: str) -> bool:
+def is_origin_allowed(origin: str, host_header: str | None = None) -> bool:
+    """Origin must be loopback AND the same port we are served on.
+
+    A loopback origin on another port is a different local app and must not
+    be able to mutate this studio (CSRF from another localhost service).
+    """
     try:
         parsed = urllib.parse.urlparse(origin)
-        return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in LOOPBACK_HOSTS
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if (parsed.hostname or "").lower() not in LOOPBACK_HOSTS:
+            return False
+        if host_header:
+            host_port = urllib.parse.urlparse(f"//{host_header}").port
+            origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            if host_port is not None and origin_port != host_port:
+                return False
+        return True
     except Exception:
         return False
+
+
+def is_host_allowed(host_header: str | None) -> bool:
+    """Reject DNS-rebinding: only loopback Host values may reach the API."""
+    if not host_header:
+        return False
+    try:
+        hostname = urllib.parse.urlparse(f"//{host_header}").hostname
+    except Exception:
+        return False
+    return (hostname or "").lower() in LOOPBACK_HOSTS
+
+
+CSP: Final[str] = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+    "font-src 'self'; object-src 'none'; base-uri 'none'; "
+    "frame-ancestors 'none'; form-action 'self'"
+)
+
+
+def _guard_response(detail: str, status_code: int) -> JSONResponse:
+    resp = JSONResponse({"detail": detail}, status_code=status_code)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    resp.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    resp.headers["Content-Security-Policy"] = CSP
+    return resp
 
 
 class StudioSecurityMiddleware(BaseHTTPMiddleware):
     """Applies security headers, loopback Origin CSRF guard, and optional password gate."""
 
     async def dispatch(self, request: Request, call_next):
+        if not is_host_allowed(request.headers.get("host")):
+            return _guard_response("Host tidak diizinkan.", 403)
         if request.method in ("POST", "PUT", "DELETE", "PATCH"):
             origin = request.headers.get("origin")
-            if origin and not is_origin_allowed(origin):
-                return JSONResponse({"detail": "Origin tidak diizinkan (CSRF guard)."}, status_code=403)
+            if origin and not is_origin_allowed(origin, request.headers.get("host")):
+                return _guard_response("Origin tidak diizinkan (CSRF guard).", 403)
 
         path = request.url.path
         if path.startswith("/api/") and path not in PUBLIC_API_PATHS and is_lock_enabled():
             if not verify_session_cookie(request.cookies.get(COOKIE_NAME)):
-                return JSONResponse({"detail": "Studio terkunci. Masukkan password dulu."}, status_code=401)
+                return _guard_response("Studio terkunci. Masukkan password dulu.", 401)
 
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        response.headers["Content-Security-Policy"] = CSP
         return response
