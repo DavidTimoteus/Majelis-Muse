@@ -7,7 +7,7 @@ import logging
 
 from app import db
 from app.events import bus
-from app.muse_client import fetch_session_info
+from app.muse_client import classify_error, fetch_session_info
 
 log = logging.getLogger("majelis.keepalive")
 
@@ -64,7 +64,8 @@ class SessionKeepalive:
                 except Exception as exc:
                     log.debug("keepalive failed for %s: %s", aid, exc)
                     with db.get_db() as conn:
-                        db.set_account_status(conn, aid, "error", error=str(exc)[:240])
+                        db.set_account_status(conn, aid, "error",
+                                              error=f"[{classify_error(str(exc))}] {exc}"[:240])
                     return False
                 finally:
                     bus.publish("accounts.changed", {"account_id": aid})

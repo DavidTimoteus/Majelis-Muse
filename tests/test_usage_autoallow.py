@@ -29,6 +29,10 @@ class FakeClient:
             text = f"Balasan {self.name} " + "x" * 100
         return ReplyResult(ok=True, text=text, session_id="s")
 
+    async def direct_feature(self, action):
+        return {"action": action, "ok": True,
+                "lines": [f"{action}: langsung"], "errors": {}}
+
     async def close(self):
         pass
 
@@ -138,3 +142,24 @@ class DirectSyncParseTests(unittest.TestCase):
         risky = MuseAccountClient.RISKY_KEYWORDS
         for word in ("bayar", "kirim", "hapus", "checkout", "upload", "webhook"):
             self.assertIn(word, risky)
+
+
+class DirectFeatureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_feature_and_classify(self):
+        from app.muse_client import classify_error, summarize_direct
+        self.assertEqual(classify_error("HTTP 401"), "auth")
+        self.assertEqual(classify_error("unknown method"), "protocol")
+        self.assertEqual(classify_error("read timeout"), "busy")
+        self.assertIn("- FPL (active)",
+                      summarize_direct("goals", {"goals.list": {"goals": [{"title": "FPL", "status": "active"}]}}))
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "d.db"):
+                db.init_db()
+                hub = MuseHub(Path(td) / "k", client_factory=lambda row, _s: FakeClient(row["name"]))
+                with db.get_db() as conn:
+                    cipher = hub.secrets.encrypt("hatch_sess=s", b"acct:muse-a")
+                    aid = db.upsert_account(conn, account_id="muse-a", name="A", ciphertext=cipher)
+                result = await hub.direct_feature(aid, "goals")
+                self.assertTrue(result["ok"])
+                self.assertIn("goals: langsung", result["lines"])
+                await hub.aclose()
