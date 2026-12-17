@@ -227,6 +227,7 @@ class MuseStudioApp {
         document.getElementById("closeAgentsBtn").addEventListener("click", () => this.closeDrawer());
         document.getElementById("refreshUsageBtn").addEventListener("click", () => this.loadUsage());
         document.getElementById("dashboardBtn").addEventListener("click", () => this.loadDashboard());
+        document.getElementById("addProxyBtn").addEventListener("click", () => this.addProxy());
         document.getElementById("skillCenterBtn").addEventListener("click", () => this.loadSkillCenter());
         document.getElementById("accountCreatorBtn").addEventListener("click", () => this.loadAccountCreator());
         document.getElementById("devToolsBtn").addEventListener("click", () => this.loadDevTools());
@@ -342,6 +343,7 @@ class MuseStudioApp {
         document.getElementById("drawerStatus").textContent = "";
         this.renderAgentCards();
         this.loadUsage();
+        this.loadProxies();
         document.getElementById("agentsBackdrop").hidden = false;
         document.getElementById("agentsDrawer").hidden = false;
         document.getElementById("closeAgentsBtn").focus();
@@ -1055,6 +1057,54 @@ class MuseStudioApp {
         card.append(info);
         box.replaceChildren(card);
         return info;
+    }
+
+    async loadProxies() {
+        const box = document.getElementById("proxyPanel");
+        if (!box) return;
+        const data = await this.api("/api/proxies").catch(() => ({ proxies: [] }));
+        box.replaceChildren();
+        if (!data.proxies.length) {
+            box.append(this.el("p", "muted", "Pool kosong. Tambahkan proxy US pertama di atas."));
+            return;
+        }
+        for (const p of data.proxies) {
+            const row = this.el("div", "agent-card");
+            const owner = this.accounts.find((a) => a.id === p.assigned_account_id);
+            row.append(this.el("strong", "", `${p.label} · ${p.region}`));
+            row.append(this.el("small", "muted", owner ? `Dipakai ${owner.name}` : "Bebas"));
+            const acts = this.el("div", "row-gap");
+            const sel = document.createElement("select");
+            for (const a of this.accounts) {
+                const opt = document.createElement("option");
+                opt.value = a.id; opt.textContent = a.name; sel.append(opt);
+            }
+            const assign = this.el("button", "btn soft sm", "Pasang ke Akun");
+            assign.addEventListener("click", async () => {
+                await this.api(`/api/accounts/${encodeURIComponent(sel.value)}/assign-proxy`,
+                    { method: "POST", body: JSON.stringify({ proxy_id: p.id }) });
+                await Promise.all([this.loadAccounts(), this.loadProxies()]);
+            });
+            const del = this.el("button", "btn danger sm", "Hapus");
+            del.addEventListener("click", async () => {
+                await this.api(`/api/proxies/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+                await this.loadProxies();
+            });
+            acts.append(sel, assign, del);
+            row.append(acts);
+            box.append(row);
+        }
+    }
+
+    async addProxy() {
+        const label = document.getElementById("proxyLabel").value.trim();
+        const url = document.getElementById("proxyUrl").value.trim();
+        if (!label || !url) { this.setDrawerStatus("Isi label dan alamat proxy dulu.", true); return; }
+        await this.api("/api/proxies", { method: "POST",
+            body: JSON.stringify({ label, url, region: "US" }) });
+        document.getElementById("proxyLabel").value = "";
+        document.getElementById("proxyUrl").value = "";
+        await this.loadProxies();
     }
 
     async loadDashboard() {

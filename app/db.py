@@ -274,6 +274,14 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 last_used_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS proxy_pool (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                region TEXT NOT NULL DEFAULT 'US',
+                encrypted_url BLOB NOT NULL,
+                assigned_account_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS approval_records (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 account_id TEXT NOT NULL DEFAULT '',
@@ -1265,3 +1273,44 @@ def best_karyawan(conn, exclude_id=""):
         return None
     return max(candidates, key=lambda h: (h["health_score"],
                                           -(h["weekly_used_pct"] or 0)))
+
+
+def add_proxy(conn, proxy_id, label, region, encrypted_url):
+    conn.execute(
+        "INSERT INTO proxy_pool (id, label, region, encrypted_url, created_at)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (proxy_id, label, region or "US", encrypted_url, now_iso()))
+    return proxy_id
+
+
+def list_proxies(conn):
+    return [dict(r) for r in conn.execute(
+        "SELECT id, label, region, assigned_account_id, created_at"
+        " FROM proxy_pool ORDER BY created_at").fetchall()]
+
+
+def get_proxy(conn, proxy_id):
+    row = conn.execute("SELECT * FROM proxy_pool WHERE id=?", (proxy_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_proxy(conn, proxy_id):
+    cur = conn.execute("DELETE FROM proxy_pool WHERE id=?", (proxy_id,))
+    return cur.rowcount > 0
+
+
+def assign_proxy(conn, proxy_id, account_id, proxy_url):
+    """1 akun 1 IP: proxy hanya untuk satu akun, akun hanya satu proxy pool."""
+    conn.execute("UPDATE proxy_pool SET assigned_account_id=''"
+                 " WHERE assigned_account_id=?", (account_id,))
+    conn.execute("UPDATE proxy_pool SET assigned_account_id=? WHERE id=?",
+                 (account_id, proxy_id))
+    conn.execute("UPDATE accounts SET proxy_url=?, updated_at=? WHERE id=?",
+                 (proxy_url, now_iso(), account_id))
+
+
+def free_proxy(conn):
+    row = conn.execute(
+        "SELECT * FROM proxy_pool WHERE assigned_account_id=''"
+        " ORDER BY created_at LIMIT 1").fetchone()
+    return dict(row) if row else None

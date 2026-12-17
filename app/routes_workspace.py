@@ -664,3 +664,58 @@ async def quota_sync(account_id: str) -> dict:
         raise HTTPException(status_code=502,
                             detail="Endpoint kuota muse.ai belum menjawab untuk akun ini.")
     return {"ok": True, "quota": quota}
+
+
+class ProxyIn(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    url: str = Field(min_length=4, max_length=500)
+    region: str = Field(default="US", max_length=20)
+
+
+@router.get("/api/proxies")
+def proxies_list() -> dict:
+    with db.get_db() as conn:
+        return {"proxies": db.list_proxies(conn),
+                "guide": [
+                    "1. Daftar VPN gratis ber-server US (mis. Proton VPN / Windscribe) pakai akun Boss sendiri.",
+                    "2. Ambil alamat proxy/SOCKS dari penyedia, atau jalankan VPN itu sebagai proxy lokal.",
+                    "3. Tambahkan ke pool di sini; Majelis membagikan 1 IP untuk 1 akun.",
+                    "Jangan pakai proxy gratis publik tidak dikenal: cookie akun lewat server orang.",
+                ]}
+
+
+@router.post("/api/proxies")
+def proxies_add(payload: ProxyIn) -> dict:
+    assert _hub_getter is not None
+    import uuid as _uuid
+    pid = "proxy-" + _uuid.uuid4().hex[:10]
+    cipher = _hub_getter().secrets.encrypt(payload.url.strip(), f"proxy:{pid}".encode())
+    with db.get_db() as conn:
+        db.add_proxy(conn, pid, payload.label.strip(), payload.region.strip(), cipher)
+    return {"ok": True, "id": pid}
+
+
+@router.delete("/api/proxies/{proxy_id}")
+def proxies_delete(proxy_id: str) -> dict:
+    with db.get_db() as conn:
+        if not db.delete_proxy(conn, proxy_id):
+            raise HTTPException(status_code=404, detail="Proxy tidak ditemukan")
+    return {"ok": True}
+
+
+@router.post("/api/accounts/{account_id}/assign-proxy")
+def assign_proxy(account_id: str, payload: dict | None = None) -> dict:
+    """Assign a pool proxy (specific id or first free) to one account."""
+    assert _hub_getter is not None
+    wanted = (payload or {}).get("proxy_id", "")
+    with db.get_db() as conn:
+        if not db.get_account(conn, account_id):
+            raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+        proxy = db.get_proxy(conn, wanted) if wanted else db.free_proxy(conn)
+        if not proxy:
+            raise HTTPException(status_code=409, detail="Tidak ada proxy bebas di pool")
+        url = _hub_getter().secrets.decrypt(bytes(proxy["encrypted_url"]),
+                                            f"proxy:{proxy['id']}".encode())
+        db.assign_proxy(conn, proxy["id"], account_id, url)
+    return {"ok": True, "proxy_id": proxy["id"], "label": proxy["label"],
+            "region": proxy["region"]}
