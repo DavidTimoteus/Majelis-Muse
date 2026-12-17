@@ -617,3 +617,15 @@ label { font-size: 13px; font-weight: 600; }
     .room-topbar-right .btn { flex: 1 1 auto; }
     .agent-card-top { flex-wrap: wrap; }
 }
+
+/* Screenshot audit Boss 17 Des malam */
+* { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--line); border-radius: 99px; }
+::-webkit-scrollbar-track { background: transparent; }
+.studio-floor.floor-compact .desk-stage { height: 64px; }
+.drawer-tabs { flex-wrap: nowrap; overflow-x: auto; }
+.desk-tabs button, .drawer-tabs .tab-pill { white-space: nowrap; }
+#proxyLabel, #proxyUrl { min-width: 0; flex: 1 1 140px; }
+.row-gap { flex-wrap: wrap; }
+.agent-card-top small { word-break: break-all; }
