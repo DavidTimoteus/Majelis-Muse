@@ -248,6 +248,16 @@
         <div id="orgPanel" class="agent-cards"></div>
 
         <div class="drawer-divider"></div>
+        <h3 class="sub-heading">Pool Proxy / VPN (utama US)</h3>
+        <p class="muted">Majelis tidak menyediakan VPN bawaan. Daftar VPN gratis ber-server US pakai akun Boss sendiri (mis. Proton VPN / Windscribe), ambil alamat proxy/SOCKS-nya, tambahkan ke pool ini. Majelis membagikan 1 IP untuk 1 akun. Jangan pakai proxy gratis publik tidak dikenal: cookie akun lewat server orang.</p>
+        <div class="row-gap">
+            <input id="proxyLabel" type="text" placeholder="Label (mis. US-1)" maxlength="80">
+            <input id="proxyUrl" type="text" placeholder="http://user:pass@host:port">
+            <button id="addProxyBtn" class="btn soft sm" type="button">Tambah ke Pool</button>
+        </div>
+        <div id="proxyPanel" class="agent-cards"></div>
+
+        <div class="drawer-divider"></div>
         <div class="row-between">
             <h3 id="agentFormHeading" class="sub-heading">Tambah Agen muse.ai Baru</h3>
             <button id="cancelEditAgentBtn" class="text-action" type="button" hidden>Batal Edit</button>

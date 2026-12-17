@@ -424,3 +424,29 @@ class PaketHTests(unittest.TestCase):
             self.assertTrue(second["deduped"])
             self.assertEqual(first["storage_rel"], second["storage_rel"])
             self.assertEqual(len(first["sha256"]), 64)
+
+
+class ProxyPoolTests(unittest.TestCase):
+    def test_pool_assign_one_ip_one_account(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "p.db"):
+                db.init_db()
+                hub = MuseHub(Path(td) / "k", client_factory=lambda row, _s: FakeClient(row["name"]))
+                with db.get_db() as conn:
+                    for aid in ("muse-a", "muse-b"):
+                        db.upsert_account(conn, account_id=aid, name=aid,
+                                          ciphertext=hub.secrets.encrypt("s", f"acct:{aid}".encode()))
+                with patch.object(main, "HUB", hub), TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                    pid = client.post("/api/proxies", json={
+                        "label": "US-1", "url": "http://user:pass@us.example:8080"}).json()["id"]
+                    listed = client.get("/api/proxies").json()
+                    self.assertEqual(listed["proxies"][0]["region"], "US")
+                    self.assertNotIn("pass", str(listed))  # url terenkripsi, tidak tampil
+                    r = client.post("/api/accounts/muse-a/assign-proxy", json={"proxy_id": pid})
+                    self.assertEqual(r.status_code, 200, r.text)
+                    # pool habis untuk akun kedua
+                    self.assertEqual(client.post("/api/accounts/muse-b/assign-proxy",
+                                                 json={}).status_code, 409)
+                with db.get_db() as conn:
+                    acct = db.get_account(conn, "muse-a")
+                self.assertEqual(acct["proxy_url"], "http://user:pass@us.example:8080")
