@@ -533,3 +533,11 @@ html, body {
 .quota-track{height:8px;border-radius:4px;background:rgba(127,127,127,.35);overflow:hidden;margin:4px 0 8px}
 .quota-fill{height:100%;background:#1e9bff;border-radius:4px}
 .agent-card small { display: block; margin-top: 2px; }
+
+.md-quote { border-left: 3px solid var(--accent); margin: 6px 0; padding: 2px 12px; color: var(--muted); }
+.md-table { border-collapse: collapse; margin: 8px 0; font-size: 13px; }
+.md-table th, .md-table td { border: 1px solid var(--line); padding: 5px 9px; text-align: left; }
+.md-table th { background: var(--bg-deep); }
+.drawer-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.drawer-tabs .tab-pill.active { background: var(--accent); color: #fff; }
+.desk-stage { scroll-snap-type: x mandatory; }

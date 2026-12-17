@@ -2,7 +2,7 @@
 // Builds strictly DOM nodes via document.createElement and textContent.
 
 function appendInline(parent, text) {
-    const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+    const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g;
     let last = 0;
     let m;
     while ((m = tokenRe.exec(text)) !== null) {
@@ -17,6 +17,14 @@ function appendInline(parent, text) {
             const strong = document.createElement("strong");
             strong.textContent = tok.slice(2, -2);
             parent.append(strong);
+        } else if (tok.startsWith("[")) {
+            const m2 = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+            const a = document.createElement("a");
+            a.textContent = m2[1];
+            a.href = m2[2];
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            parent.append(a);
         } else {
             const em = document.createElement("em");
             em.textContent = tok.slice(1, -1);
@@ -83,7 +91,44 @@ function consumeCode(lines, start) {
 }
 
 function isBlockStart(line) {
-    return line.trim().startsWith("```") || /^(#{1,3})\s+/.test(line) || /^\s*([-*]|\d+\.)\s+/.test(line);
+    return line.trim().startsWith("```") || /^(#{1,3})\s+/.test(line)
+        || /^\s*([-*]|\d+\.)\s+/.test(line) || /^>\s?/.test(line)
+        || /^\|.*\|$/.test(line.trim());
+}
+
+function consumeQuote(lines, start) {
+    const q = document.createElement("blockquote");
+    q.className = "md-quote";
+    let i = start;
+    while (i < lines.length && /^>\s?/.test(lines[i])) {
+        const p = document.createElement("p");
+        appendInline(p, lines[i].replace(/^>\s?/, ""));
+        q.append(p);
+        i += 1;
+    }
+    return { node: q, next: i };
+}
+
+function consumeTable(lines, start) {
+    const rows = [];
+    let i = start;
+    while (i < lines.length && /^\|.*\|$/.test(lines[i].trim())) {
+        rows.push(lines[i].trim().slice(1, -1).split("|").map((c) => c.trim()));
+        i += 1;
+    }
+    const table = document.createElement("table");
+    table.className = "md-table";
+    rows.forEach((cells, r) => {
+        if (r === 1 && cells.every((c) => /^:?-{2,}:?$/.test(c))) return;
+        const tr = document.createElement("tr");
+        cells.forEach((cell) => {
+            const td = document.createElement(r === 0 ? "th" : "td");
+            appendInline(td, cell);
+            tr.append(td);
+        });
+        table.append(tr);
+    });
+    return { node: table, next: i };
 }
 
 function consumeParagraph(lines, start) {
@@ -110,6 +155,14 @@ export function renderMarkdownDOM(rawText) {
         if (!line.trim()) { i += 1; continue; }
         if (line.trim().startsWith("```")) {
             const res = consumeCode(lines, i);
+            frag.append(res.node); i = res.next; continue;
+        }
+        if (/^>\s?/.test(line)) {
+            const res = consumeQuote(lines, i);
+            frag.append(res.node); i = res.next; continue;
+        }
+        if (/^\|.*\|$/.test(line.trim())) {
+            const res = consumeTable(lines, i);
             frag.append(res.node); i = res.next; continue;
         }
         const heading = line.match(/^(#{1,3})\s+(.+)$/);

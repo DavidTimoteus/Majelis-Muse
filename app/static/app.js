@@ -262,13 +262,20 @@ class MuseStudioApp {
             });
         });
         document.addEventListener("keydown", (e) => {
+            if (e.key === "Tab") {
+                const drawer = document.getElementById("agentsDrawer");
+                if (!drawer.hidden) { this.trapFocus(drawer, e); return; }
+                const modal = document.querySelector(".modal.open");
+                if (modal) this.trapFocus(modal, e);
+                return;
+            }
             if (e.key !== "Escape") return;
             if (!document.getElementById("agentsDrawer").hidden) { this.closeDrawer(); return; }
             this.toggleMobileRail(false);
             for (const id of ["newRoomModal", "roomSettingsModal"]) this.closeModal(id);
         });
 
-        document.querySelectorAll(".tab-pill").forEach((btn) => {
+        document.querySelectorAll(".tab-pill[data-tab]").forEach((btn) => {
             btn.addEventListener("click", () => this.activateDrawerTab(btn.dataset.tab));
         });
         document.querySelectorAll(".desk-tab").forEach((btn) => {
@@ -338,9 +345,52 @@ class MuseStudioApp {
         document.getElementById(tabId)?.classList.add("active");
     }
 
+    setupDrawerTabs() {
+        const body = document.querySelector(".drawer-body");
+        if (!body || body.dataset.tabsReady) return;
+        body.dataset.tabsReady = "1";
+        // Assign each drawer section to a tab by its heading/id, in order.
+        let current = "agen";
+        for (const child of body.children) {
+            if (child.classList.contains("drawer-tabs")) continue;
+            const text = child.textContent || "";
+            if (child.id === "usagePanel" || text.includes("Token per Akun")) current = "kuota";
+            else if (child.id === "orgPanel" || text.startsWith("Organisasi AI")) current = "org";
+            else if (text.includes("Tambah Agen") || text.includes("Edit Agen")) current = "agen";
+            else if (text.includes("Kunci Password") || text.includes("Studio Password")) current = "keamanan";
+            child.dataset.drawerSection = current;
+        }
+        body.querySelectorAll("[data-drawer-tab]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                body.querySelectorAll("[data-drawer-tab]").forEach((b) =>
+                    b.classList.toggle("active", b === btn));
+                const tab = btn.dataset.drawerTab;
+                for (const child of body.children) {
+                    if (!child.dataset.drawerSection) continue;
+                    child.hidden = tab !== "semua" && child.dataset.drawerSection !== tab;
+                }
+            });
+        });
+    }
+
+    trapFocus(container, event) {
+        const items = [...container.querySelectorAll(
+            "button, input, select, textarea, a[href], [tabindex]")]
+            .filter((el) => !el.disabled && el.offsetParent !== null);
+        if (!items.length) return;
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault(); last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault(); first.focus();
+        }
+    }
+
     openDrawer() {
         this._lastFocus = document.activeElement;
         document.getElementById("drawerStatus").textContent = "";
+        this.setupDrawerTabs();
         this.renderAgentCards();
         this.loadUsage();
         this.loadProxies();
