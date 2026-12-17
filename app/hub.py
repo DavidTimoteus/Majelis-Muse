@@ -333,6 +333,26 @@ class MuseHub:
         ok, detail = await client.wake()
         return {"ok": ok, "detail": detail}
 
+    def delegate_task(self, room_id: str, title: str, assignee_id: str) -> dict:
+        """Mandor -> karyawan: create board task and dispatch to assignee direct room."""
+        with db.get_db() as conn:
+            room = db.get_room(conn, room_id)
+            acct = db.get_account(conn, assignee_id)
+            if not room or not acct:
+                raise KeyError(room_id if not room else assignee_id)
+            task = db.create_task(conn, room_id, title, assignee_id)
+            direct = db.find_direct_room(conn, assignee_id) if hasattr(db, "find_direct_room") else None
+        dispatched = False
+        if direct:
+            self.submit_user_message(
+                direct["id"],
+                f"[Delegasi dari Mandor — ruang {room['name']}] Kerjakan tugas ini dan laporkan hasilnya "
+                f"ringkas dengan bukti:\n{title}")
+            dispatched = True
+        bus.publish("tasks.changed", {"room_id": room_id})
+        return {"task": task, "dispatched": dispatched,
+                "direct_room_id": direct["id"] if direct else None}
+
     async def direct_feature(self, account_id: str, action: str) -> dict:
         with db.get_db() as conn:
             acct = db.get_account(conn, account_id)

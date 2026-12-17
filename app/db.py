@@ -61,6 +61,7 @@ def _ensure_columns(conn) -> None:
                   "majelis_budget": "INTEGER NOT NULL DEFAULT 0",
                   "auto_allow": "INTEGER NOT NULL DEFAULT 0"},
         "room_decisions": {"dissent": "TEXT NOT NULL DEFAULT ''"},
+        "accounts": {"org_role": "TEXT NOT NULL DEFAULT 'karyawan'"},
     }
     for table, cols in wanted.items():
         exists = conn.execute(
@@ -88,6 +89,7 @@ def init_db() -> None:
                 avatar_style TEXT NOT NULL DEFAULT 'cat',
                 vm_id TEXT NOT NULL DEFAULT '',
                 proxy_url TEXT NOT NULL DEFAULT '',
+                org_role TEXT NOT NULL DEFAULT 'karyawan',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 encrypted_secret BLOB NOT NULL,
                 hint TEXT NOT NULL DEFAULT '',
@@ -228,6 +230,15 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_quota_account ON quota_snapshots(account_id, id);
 
+            CREATE TABLE IF NOT EXISTS skill_templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                category TEXT NOT NULL DEFAULT 'umum',
+                desk_role TEXT NOT NULL DEFAULT 'Agen Muse',
+                role_prompt TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -281,7 +292,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
         "*"
         if include_secret
         else "id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, "
-             "enabled, hint, status, last_error, last_checked_at, color, created_at, updated_at"
+             "enabled, hint, status, org_role, last_error, last_checked_at, color, created_at, updated_at"
     )
     rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
     return [dict(r) for r in rows]
@@ -374,7 +385,7 @@ def list_rooms(conn: sqlite3.Connection) -> list[dict]:
     for row in conn.execute(
         """
         SELECT rm.room_id, a.id, a.name, a.kind, a.desk_role, a.role_prompt, a.avatar_style,
-               a.vm_id, a.proxy_url, a.enabled, a.status, a.color, rm.sort_order, rm.muse_session_id
+               a.vm_id, a.proxy_url, a.enabled, a.status, a.org_role, a.color, rm.sort_order, rm.muse_session_id
         FROM room_members rm JOIN accounts a ON a.id = rm.account_id
         WHERE a.kind = 'muse' ORDER BY rm.sort_order ASC, a.name ASC
         """
@@ -915,4 +926,86 @@ def parse_quota_report(report: str) -> dict:
         "additional_used_pct": pct("ADDITIONAL_USED_PCT"),
         "additional_left": clean("ADDITIONAL_LEFT"),
         "additional_expiry": clean("ADDITIONAL_EXPIRY"),
+    }
+
+
+BUILTIN_SKILLS = [
+    ("Coding", "coding", "Software Engineer",
+     "Fokus coding: baca kode dulu, solusi terkecil lengkap, tes sebelum lapor, bukti file dan hasil tes."),
+    ("Video Editing", "video", "Video Editor",
+     "Fokus editing video pendek: hook 0-2 detik, retensi, payoff, caption dan cover yang terbaca di HP."),
+    ("Desain Grafis", "desain", "Graphic Designer",
+     "Fokus desain: satu pesan, hierarki jelas, wireframe dulu, uji tampilan kecil sebelum kirim."),
+    ("Marketing", "marketing", "Marketer",
+     "Fokus marketing berbasis data: audiens, penawaran, kanal, metrik yang membuktikan hasil."),
+    ("Research", "research", "Researcher",
+     "Fokus riset: sumber primer dulu, pisahkan fakta/inferensi/belum diketahui, cantumkan bukti."),
+    ("Mandor", "manajemen", "AI Mandor",
+     "Kamu mandor: pecah pekerjaan, bagi ke karyawan sesuai keahlian, pantau progres, laporkan hasil dan blocker apa adanya."),
+]
+
+
+def seed_skill_templates(conn: sqlite3.Connection) -> None:
+    for name, cat, role, prompt in BUILTIN_SKILLS:
+        conn.execute(
+            "INSERT OR IGNORE INTO skill_templates (name, category, desk_role, role_prompt, created_at)"
+            " VALUES (?, ?, ?, ?, ?)", (name, cat, role, prompt, now_iso()))
+
+
+def list_skill_templates(conn: sqlite3.Connection) -> list[dict]:
+    seed_skill_templates(conn)
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM skill_templates ORDER BY category, name").fetchall()]
+
+
+def create_skill_template(conn: sqlite3.Connection, name: str, category: str,
+                          desk_role: str, role_prompt: str) -> dict:
+    cur = conn.execute(
+        "INSERT INTO skill_templates (name, category, desk_role, role_prompt, created_at)"
+        " VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET category=excluded.category,"
+        " desk_role=excluded.desk_role, role_prompt=excluded.role_prompt",
+        (name.strip()[:64], category.strip()[:32] or "umum",
+         desk_role.strip()[:48] or "Agen Muse", role_prompt.strip()[:3000], now_iso()))
+    row = conn.execute("SELECT * FROM skill_templates WHERE name = ?",
+                       (name.strip()[:64],)).fetchone()
+    return dict(row) if row else {"id": int(cur.lastrowid or 0)}
+
+
+def get_skill_template(conn: sqlite3.Connection, template_id: int) -> dict | None:
+    seed_skill_templates(conn)
+    row = conn.execute("SELECT * FROM skill_templates WHERE id = ?", (template_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def set_org_role(conn: sqlite3.Connection, account_id: str, org_role: str) -> bool:
+    role = org_role if org_role in ("mandor", "karyawan") else "karyawan"
+    return conn.execute("UPDATE accounts SET org_role = ?, updated_at = ? WHERE id = ?",
+                        (role, now_iso(), account_id)).rowcount > 0
+
+
+def apply_skill_template(conn: sqlite3.Connection, account_id: str, template: dict) -> bool:
+    return conn.execute(
+        "UPDATE accounts SET desk_role = ?, role_prompt = ?, updated_at = ? WHERE id = ?",
+        (template["desk_role"][:48], template["role_prompt"][:3000], now_iso(), account_id),
+    ).rowcount > 0
+
+
+def dashboard_summary(conn: sqlite3.Connection) -> dict:
+    accounts = list_accounts(conn)
+    tasks = [dict(r) for r in conn.execute(
+        "SELECT status, COUNT(*) AS n FROM workspace_tasks GROUP BY status").fetchall()]
+    decisions = [dict(r) for r in conn.execute(
+        "SELECT status, COUNT(*) AS n FROM room_decisions GROUP BY status").fetchall()]
+    rooms = int(conn.execute("SELECT COUNT(*) FROM rooms").fetchone()[0])
+    return {
+        "accounts": [{"id": a["id"], "name": a["name"], "org_role": a.get("org_role") or "karyawan",
+                      "desk_role": a.get("desk_role"), "status": a.get("status"),
+                      "error": a.get("last_error") or "", "proxy": bool(a.get("proxy_url"))}
+                     for a in accounts],
+        "mandor": sum(1 for a in accounts if (a.get("org_role") or "") == "mandor"),
+        "karyawan": sum(1 for a in accounts if (a.get("org_role") or "karyawan") != "mandor"),
+        "rooms": rooms,
+        "tasks": {t["status"]: t["n"] for t in tasks},
+        "decisions": {d["status"]: d["n"] for d in decisions},
+        "usage": usage_summary(conn),
     }

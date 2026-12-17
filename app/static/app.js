@@ -1,8 +1,9 @@
-// Majelis Muse Studio v5.0 — Pure muse.ai Living Workspace Client
+// Majelis Muse Studio v6.0 — Pure muse.ai Living Workspace Client
 // Strictly safe DOM construction via createElement, createElementNS, textContent.
 
 import { MASCOT_CATALOG, createMascotSVG } from "/static/mascots.js";
 import { renderMarkdownDOM } from "/static/markdown.js";
+import { attachUsage } from "/static/usage.js";
 
 const MODE_LABELS = {
     majelis: "Majelis 3 Fase",
@@ -217,6 +218,10 @@ class MuseStudioApp {
         document.getElementById("heroAddAgentBtn").addEventListener("click", () => this.openDrawer());
         document.getElementById("closeAgentsBtn").addEventListener("click", () => this.closeDrawer());
         document.getElementById("refreshUsageBtn").addEventListener("click", () => this.loadUsage());
+        document.getElementById("dashboardBtn").addEventListener("click", () => this.loadDashboard());
+        document.getElementById("skillCenterBtn").addEventListener("click", () => this.loadSkillCenter());
+        document.getElementById("accountCreatorBtn").addEventListener("click", () => this.loadAccountCreator());
+        document.getElementById("devToolsBtn").addEventListener("click", () => this.loadDevTools());
         document.getElementById("agentsBackdrop").addEventListener("click", () => this.closeDrawer());
         document.getElementById("cancelEditAgentBtn").addEventListener("click", () => this.resetAgentForm());
 
@@ -986,92 +991,73 @@ class MuseStudioApp {
         return { replies: 2, phases: ["Usulan", "Sintesis"] };
     }
 
-    fmtTokens(n) {
-        if (n >= 1e6) return `${(n / 1e6).toFixed(2)} jt`;
-        if (n >= 1e3) return `${(n / 1e3).toFixed(1)} rb`;
-        return String(n);
+    orgCard(title, lines) {
+        const box = document.getElementById("orgPanel");
+        const card = this.el("div", "agent-card");
+        const info = this.el("div");
+        info.append(this.el("strong", "", title));
+        for (const line of lines) info.append(this.el("small", "", line));
+        card.append(info);
+        box.replaceChildren(card);
+        return info;
     }
 
-    async loadUsage() {
-        const box = document.getElementById("usagePanel");
-        if (!box) return;
-        const data = await this.api("/api/usage/sync", { method: "POST" }).catch(() => this.api("/api/usage"));
-        box.replaceChildren();
-        if (!data.accounts.length) { box.append(this.el("p", "muted", "Belum ada akun.")); return; }
-        for (const a of data.accounts) {
-            const card = this.el("div", "agent-card");
-            const info = this.el("div");
-            info.append(this.el("strong", "", a.name));
-            info.append(this.el("small", "",
-                `Hari ini ≈${this.fmtTokens(a.today.est_tokens)} · 7 hari ≈${this.fmtTokens(a.week.est_tokens)} · ` +
-                `30 hari ≈${this.fmtTokens(a.month.est_tokens)} · Total ≈${this.fmtTokens(a.total.est_tokens)} token ` +
-                `(${a.total.replies} balasan)`));
-            if (a.daily_14d.length) {
-                const max = Math.max(...a.daily_14d.map((d) => d.est_tokens), 1);
-                const bars = this.el("div", "row-gap");
-                for (const d of a.daily_14d) {
-                    const bar = this.el("span", "usage-bar");
-                    bar.style.height = `${4 + Math.round(28 * d.est_tokens / max)}px`;
-                    bar.title = `${d.date}: ≈${this.fmtTokens(d.est_tokens)}`;
-                    bars.append(bar);
-                }
-                info.append(bars);
-            }
-            if (a.quota && (a.quota.plan || a.quota.weekly_used_pct !== null)) {
-                const q = a.quota;
-                const bar = (pct) => {
-                    const track = this.el("div", "quota-track");
-                    const fill = this.el("div", "quota-fill");
-                    fill.style.width = `${pct ?? 0}%`;
-                    track.append(fill);
-                    return track;
-                };
-                if (q.plan || q.weekly_used_pct !== null) {
-                    info.append(this.el("small", "", `${q.plan || "Plan"} · ${q.weekly_used_pct ?? "-"}% used` +
-                        (q.weekly_reset ? ` · Weekly limit resets on ${q.weekly_reset}` : "")));
-                    info.append(bar(q.weekly_used_pct));
-                }
-                if (q.additional_used_pct !== null || q.additional_left) {
-                    info.append(this.el("small", "", `Additional tokens · ${q.additional_used_pct ?? "-"}% used` +
-                        (q.additional_left ? ` (${q.additional_left} tokens left)` : "") +
-                        (q.additional_expiry ? ` · ${q.additional_expiry}` : "")));
-                    info.append(bar(q.additional_used_pct));
-                }
-                info.append(this.el("small", "muted", `Snapshot resmi ${a.quota_snapshot.created_at.slice(0, 16).replace("T", " ")}`));
-            } else if (a.quota_snapshot) {
-                info.append(this.el("small", "", `Kuota resmi (${a.quota_snapshot.created_at.slice(0, 16).replace("T", " ")}): ${a.quota_snapshot.report.slice(0, 220)}`));
-            }
-            card.append(info);
-            box.append(card);
-        }
+    async loadDashboard() {
+        const d = await this.api("/api/dashboard");
+        const lines = [
+            `${d.mandor} mandor · ${d.karyawan} karyawan · ${d.rooms} ruang`,
+            `Tugas: ${JSON.stringify(d.tasks)} · Keputusan: ${JSON.stringify(d.decisions)}`,
+            ...d.accounts.map((a) => `${a.org_role === "mandor" ? "👑" : "🧑‍💼"} ${a.name} (${a.desk_role}) — ${a.status}${a.proxy ? " · proxy" : ""}${a.error ? " · " + a.error : ""}`),
+        ];
+        this.orgCard("Dashboard Monitoring", lines);
     }
 
-    async runFeature(account, action) {
-        if (action !== "quota") {
-            const box = document.getElementById("usagePanel");
-            box.replaceChildren(this.el("p", "muted", "Membaca langsung dari Muse..."));
-            try {
-                const r = await this.api(
-                    `/api/accounts/${encodeURIComponent(account.id)}/direct/${action}`,
-                    { method: "POST" });
-                const card = this.el("div", "usage-card");
-                card.append(this.el("strong", "", `${account.name} — ${action} (langsung, tanpa token)`));
-                for (const line of r.lines || []) card.append(this.el("div", "usage-line", line));
-                for (const [m, e] of Object.entries(r.errors || {})) {
-                    card.append(this.el("small", "muted", `${m}: ${e}`));
-                }
-                box.replaceChildren(card);
-            } catch (err) {
-                box.replaceChildren(this.el("p", "muted", `Gagal langsung: ${err.message}`));
+    async loadSkillCenter() {
+        const d = await this.api("/api/skills/templates");
+        const info = this.orgCard("Skill Center + Skill Builder", []);
+        for (const t of d.templates) {
+            const row = this.el("div", "row-between");
+            row.append(this.el("small", "", `${t.name} · ${t.category} · ${t.desk_role}`));
+            const sel = document.createElement("select");
+            for (const a of this.accounts) {
+                const opt = document.createElement("option");
+                opt.value = a.id; opt.textContent = a.name; sel.append(opt);
             }
-            return;
+            const btn = this.el("button", "text-action", "Terapkan");
+            btn.type = "button";
+            btn.addEventListener("click", async () => {
+                await this.api(`/api/accounts/${encodeURIComponent(sel.value)}/apply-skill/${t.id}`, { method: "POST" });
+                btn.textContent = "Diterapkan ✓";
+            });
+            row.append(sel, btn);
+            info.append(row);
         }
-        const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
-            method: "POST", body: JSON.stringify({ action }),
+        const name = document.createElement("input");
+        name.placeholder = "Nama skill baru";
+        const prompt = document.createElement("input");
+        prompt.placeholder = "Instruksi peran skill";
+        const create = this.el("button", "text-action", "Buat Skill");
+        create.type = "button";
+        create.addEventListener("click", async () => {
+            await this.api("/api/skills/templates", { method: "POST",
+                body: JSON.stringify({ name: name.value, category: "kustom",
+                    desk_role: name.value, role_prompt: prompt.value }) });
+            this.loadSkillCenter();
         });
-        this.closeDrawer();
-        await this.loadRooms();
-        await this.selectRoom(r.room_id);
+        info.append(name, prompt, create);
+    }
+
+    async loadAccountCreator() {
+        const d = await this.api("/api/account-creator/plan");
+        this.orgCard("Account Creator", d.steps.map((s) => `${s.step}. ${s.title} — ${s.detail}`));
+    }
+
+    async loadDevTools() {
+        const d = await this.api("/api/dev/info");
+        this.orgCard(`Developer Tools v${d.version}`, [
+            `Gateway routes: ${d.gateway_routes.join(", ")}`,
+            `Tabel: ${JSON.stringify(d.tables)}`,
+        ]);
     }
 
     async loadDecisions() {
@@ -1463,6 +1449,8 @@ class MuseStudioApp {
         await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/stop`, { method: "POST" });
     }
 }
+
+attachUsage(MuseStudioApp);
 
 document.addEventListener("DOMContentLoaded", () => {
     const app = new MuseStudioApp();

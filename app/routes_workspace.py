@@ -336,3 +336,130 @@ def accounts_health() -> dict:
     return {"accounts": [{"id": a["id"], "name": a["name"], "status": a.get("status"),
                           "error": a.get("last_error") or a.get("error") or "",
                           "vm_id": a.get("vm_id") or ""} for a in accounts]}
+
+
+class OrgRoleIn(BaseModel):
+    org_role: str = Field(max_length=16)
+
+
+class SkillTemplateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    category: str = Field(default="umum", max_length=32)
+    desk_role: str = Field(default="Agen Muse", max_length=48)
+    role_prompt: str = Field(default="", max_length=3000)
+
+
+class DelegateIn(BaseModel):
+    title: str = Field(min_length=1, max_length=240)
+    assignee_id: str = Field(min_length=1, max_length=64)
+
+
+@router.get("/api/dashboard")
+def dashboard() -> dict:
+    with db.get_db() as conn:
+        return db.dashboard_summary(conn)
+
+
+@router.post("/api/accounts/{account_id}/org-role")
+def set_org_role(account_id: str, payload: OrgRoleIn) -> dict:
+    with db.get_db() as conn:
+        ok = db.set_org_role(conn, account_id, payload.org_role)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+    bus.publish("accounts.changed", {"account_id": account_id})
+    return {"ok": True, "org_role": payload.org_role}
+
+
+@router.get("/api/skills/templates")
+def skill_templates() -> dict:
+    with db.get_db() as conn:
+        return {"templates": db.list_skill_templates(conn)}
+
+
+@router.post("/api/skills/templates")
+def create_skill_template(payload: SkillTemplateIn) -> dict:
+    with db.get_db() as conn:
+        tpl = db.create_skill_template(conn, payload.name, payload.category,
+                                       payload.desk_role, payload.role_prompt)
+    log_event("skill_template.create", name=payload.name)
+    return {"template": tpl}
+
+
+@router.post("/api/accounts/{account_id}/apply-skill/{template_id}")
+def apply_skill(account_id: str, template_id: int) -> dict:
+    with db.get_db() as conn:
+        tpl = db.get_skill_template(conn, template_id)
+        if not tpl:
+            raise HTTPException(status_code=404, detail="Template skill tidak ditemukan")
+        ok = db.apply_skill_template(conn, account_id, tpl)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+    bus.publish("accounts.changed", {"account_id": account_id})
+    return {"ok": True, "template": tpl["name"]}
+
+
+@router.post("/api/rooms/{room_id}/delegate")
+def delegate(room_id: str, payload: DelegateIn) -> dict:
+    assert _hub_getter is not None
+    try:
+        return _hub_getter().delegate_task(room_id, payload.title, payload.assignee_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Ruang atau akun tidak ditemukan") from None
+
+
+@router.post("/api/accounts/{account_id}/proxy-test")
+async def proxy_test(account_id: str) -> dict:
+    """Test the account proxy/VPN route against muse.ai without an agent turn."""
+    import asyncio as _asyncio
+
+    from app.muse_client import classify_error, fetch_session_info
+    assert _hub_getter is not None
+    hub = _hub_getter()
+    with db.get_db() as conn:
+        acct = db.get_account(conn, account_id)
+    if not acct:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+    if not acct.get("proxy_url"):
+        return {"ok": False, "proxy": False, "detail": "Proxy belum diatur untuk akun ini"}
+    try:
+        cookies = hub.secrets.decrypt(bytes(acct["encrypted_secret"]),
+                                      f"acct:{account_id}".encode("utf-8"))
+        info = await _asyncio.wait_for(
+            _asyncio.to_thread(fetch_session_info, cookies, proxy_url=acct["proxy_url"]),
+            timeout=30)
+        return {"ok": True, "proxy": True, "vm_id": info.get("vm_id") or ""}
+    except Exception as exc:
+        return {"ok": False, "proxy": True,
+                "detail": f"[{classify_error(str(exc))}] {exc}"[:240]}
+
+
+@router.get("/api/dev/info")
+def dev_info() -> dict:
+    """Developer tools: version, gateway routes, table counts (no secrets)."""
+    from app.muse_client import DIRECT_FEATURES, ROUTES
+    with db.get_db() as conn:
+        counts = {}
+        for table in ("accounts", "rooms", "messages", "workspace_tasks",
+                      "room_decisions", "usage_events", "skill_templates"):
+            try:
+                counts[table] = int(conn.execute(
+                    "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
+            except Exception:
+                counts[table] = None
+    return {"version": "6.0.0", "gateway_routes": sorted(ROUTES),
+            "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
+            "tables": counts}
+
+
+@router.get("/api/account-creator/plan")
+def account_creator_plan() -> dict:
+    """Account Creator wizard plan. Signup itself stays with the owner:
+    muse.ai registration needs a human email/OTP/captcha, so Majelis prepares
+    the slot, opens signup, then imports the cookie the owner pastes."""
+    return {"steps": [
+        {"step": 1, "title": "Buat slot akun", "detail": "Nama + peran mandor/karyawan + skill template"},
+        {"step": 2, "title": "Daftar di muse.ai", "detail": "Pemilik daftar sendiri (email/OTP/captcha manusia)",
+         "url": "https://muse.ai/"},
+        {"step": 3, "title": "Impor cookie", "detail": "Tempel cookie akun baru, Majelis mengenkripsi dan menguji koneksi"},
+        {"step": 4, "title": "Masuk ruang", "detail": "Tambahkan ke ruang grup, beri tugas pertama dari mandor"},
+    ]}

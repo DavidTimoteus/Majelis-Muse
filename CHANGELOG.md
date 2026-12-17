@@ -2,8 +2,9 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
-## [Unreleased]
+## [6.0.0] - 2026-12-17
 ### Added
+- AI organization: mandor/karyawan roles per account, mandor-to-karyawan task delegation dispatched to the assignee direct room, Skill Center templates (coding/video/desain/marketing/research/mandor) + Skill Builder custom templates applied to accounts, monitoring dashboard, per-account proxy/VPN test, Account Creator wizard (owner signup + cookie import), developer tools panel, usage panel split into `static/usage.js`, pinned `requirements.lock`.
 - Direct Muse feature reads over the gateway (status/goals/schedules/VM/skills/connectors) with no agent turn and no token cost; protocol-health error classification (auth/protocol/busy/network) in keepalive and API errors; rolling topic summary replaces the blind history cut in prompts.
 ### Added
 - Token usage per account: local chars/4 estimate ledger with today/7d/30d/total windows and 14-day bars in the agents drawer, plus official quota snapshots reported by the agent itself via subscription-status (Muse reports usage against allowance, not exact token balance).
