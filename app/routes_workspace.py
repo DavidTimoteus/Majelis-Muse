@@ -246,7 +246,14 @@ def list_room_decisions(room_id: str) -> dict:
 
 @router.post("/api/rooms/{room_id}/decisions/{decision_id}/approve")
 def approve_decision(room_id: str, decision_id: int) -> dict:
-    return _decide(room_id, decision_id, "approved")
+    with db.get_db() as conn:
+        decision, tasks = db.approve_decision_to_tasks(conn, room_id, decision_id)
+        if not decision:
+            raise HTTPException(status_code=409, detail="Keputusan tidak ditemukan atau sudah diputuskan.")
+    log_event("decision.approved", room_id=room_id, status="approved")
+    bus.publish("decisions.changed", {"room_id": room_id, "decision": decision})
+    bus.publish("tasks.changed", {"room_id": room_id})
+    return {"ok": True, "decision": decision, "tasks_created": tasks}
 
 
 @router.post("/api/rooms/{room_id}/decisions/{decision_id}/reject")

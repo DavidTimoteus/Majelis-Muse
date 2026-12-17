@@ -961,7 +961,7 @@ class MuseStudioApp {
                 okBtn.type = "button";
                 okBtn.addEventListener("click", async () => {
                     await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/decisions/${d.id}/approve`, { method: "POST" });
-                    await this.loadDecisions();
+                    await Promise.all([this.loadDecisions(), this.loadTasks()]);
                 });
                 const noBtn = this.el("button", "btn danger sm", "Tolak");
                 noBtn.type = "button";

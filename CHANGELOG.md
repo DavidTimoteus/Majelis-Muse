@@ -4,6 +4,11 @@ All notable changes to **Majelis Muse Studio** are documented here.
 
 ## [Unreleased]
 ### Added
+- Approving a Majelis decision materializes its next steps as board tasks (assignee: synthesizer), atomically and exactly once.
+### Changed
+- CI: actions/checkout v7 + actions/setup-python v7 (Node 20 deprecation gone), pip-audit gate on runtime + login requirements.
+
+### Added
 - Majelis v6 deliberation mode: Usulan -> Kritik -> Sintesis phases, structured synthesis parsed into a decision board, owner approve/reject gate (once only, 409 after), decisions in Markdown export, ADR-0008.
 
 ### Fixed
