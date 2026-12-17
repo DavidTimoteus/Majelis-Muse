@@ -54,7 +54,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-app = FastAPI(title="Majelis Muse Studio", version="6.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Majelis Muse Studio", version="6.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.include_router(bind_hub_getter(lambda: HUB))
@@ -153,7 +153,7 @@ def index() -> FileResponse:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "mode": "pure-muse", "version": "6.0.0"}
+    return {"status": "ok", "mode": "pure-muse", "version": "6.1.0"}
 
 
 @app.get("/api/events")
