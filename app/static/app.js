@@ -1017,7 +1017,28 @@ class MuseStudioApp {
                 }
                 info.append(bars);
             }
-            if (a.quota_snapshot) {
+            if (a.quota && (a.quota.plan || a.quota.weekly_used_pct !== null)) {
+                const q = a.quota;
+                const bar = (pct) => {
+                    const track = this.el("div", "quota-track");
+                    const fill = this.el("div", "quota-fill");
+                    fill.style.width = `${pct ?? 0}%`;
+                    track.append(fill);
+                    return track;
+                };
+                if (q.plan || q.weekly_used_pct !== null) {
+                    info.append(this.el("small", "", `${q.plan || "Plan"} · ${q.weekly_used_pct ?? "-"}% used` +
+                        (q.weekly_reset ? ` · Weekly limit resets on ${q.weekly_reset}` : "")));
+                    info.append(bar(q.weekly_used_pct));
+                }
+                if (q.additional_used_pct !== null || q.additional_left) {
+                    info.append(this.el("small", "", `Additional tokens · ${q.additional_used_pct ?? "-"}% used` +
+                        (q.additional_left ? ` (${q.additional_left} tokens left)` : "") +
+                        (q.additional_expiry ? ` · ${q.additional_expiry}` : "")));
+                    info.append(bar(q.additional_used_pct));
+                }
+                info.append(this.el("small", "muted", `Snapshot resmi ${a.quota_snapshot.created_at.slice(0, 16).replace("T", " ")}`));
+            } else if (a.quota_snapshot) {
                 info.append(this.el("small", "", `Kuota resmi (${a.quota_snapshot.created_at.slice(0, 16).replace("T", " ")}): ${a.quota_snapshot.report.slice(0, 220)}`));
             }
             card.append(info);

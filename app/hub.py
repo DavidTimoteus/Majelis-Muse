@@ -171,8 +171,11 @@ QUOTA_MARKER = "[MAJELIS-QUOTA]"
 FEATURE_PROMPTS = {
     "quota": (
         QUOTA_MARKER + " Cek kuota/langganan Muse-mu sendiri dengan skill subscription-status "
-        "(perintah status), lalu laporkan ringkas: paket, pemakaian terhadap jatah, dan kapan reset. "
-        "Jangan menebak angka token persis bila tidak dilaporkan."
+        "(perintah status), lalu laporkan PERSIS format ini, satu baris per field, tanpa tambahan lain:\n"
+        "PLAN: <nama paket>\nWEEKLY_USED_PCT: <angka persen terpakai limit mingguan>\n"
+        "WEEKLY_RESET: <tanggal reset limit mingguan>\nADDITIONAL_USED_PCT: <angka persen token tambahan terpakai>\n"
+        "ADDITIONAL_LEFT: <sisa token tambahan, mis. 28B>\nADDITIONAL_EXPIRY: <kedaluwarsa token tambahan, mis. Never expires>\n"
+        "Bila field tidak dilaporkan, tulis '-'. Jangan menebak."
     ),
     "status": "Laporkan statusmu ringkas: siapa kamu, memori/preferensi penting pemilik yang kamu pegang, dan pekerjaan terakhir yang kamu kerjakan.",
     "goals": "Daftar goal dan pekerjaan aktifmu saat ini beserta status dan langkah berikutnya. Ringkas, berbasis data nyata.",

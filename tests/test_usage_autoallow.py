@@ -21,7 +21,8 @@ class FakeClient:
 
     async def reply(self, prompt, **kwargs):
         if QUOTA_MARKER in prompt:
-            text = "Paket Pro, pemakaian 40% jatah, reset Senin."
+            text = ("PLAN: Free plan\nWEEKLY_USED_PCT: 100\nWEEKLY_RESET: Dec 21\n"
+                    "ADDITIONAL_USED_PCT: 7\nADDITIONAL_LEFT: 28B\nADDITIONAL_EXPIRY: Never expires")
         elif "SINTESIS" in prompt:
             text = "## Keputusan\nJalan B.\n## Langkah Berikutnya\n- Eksekusi B\n## Disent\nTidak ada"
         else:
@@ -61,7 +62,11 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
                 await hub._tasks[rid]
                 with db.get_db() as conn:
                     summary = db.usage_summary(conn)
-                self.assertIn("40%", summary[0]["quota_snapshot"]["report"])
+                self.assertEqual(summary[0]["quota"]["plan"], "Free plan")
+                self.assertEqual(summary[0]["quota"]["weekly_used_pct"], 100.0)
+                self.assertEqual(summary[0]["quota"]["weekly_reset"], "Dec 21")
+                self.assertEqual(summary[0]["quota"]["additional_used_pct"], 7.0)
+                self.assertEqual(summary[0]["quota"]["additional_left"], "28B")
                 await hub.aclose()
 
     def test_auto_allow_prompt_guardrails(self):

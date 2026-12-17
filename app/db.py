@@ -877,6 +877,7 @@ def usage_summary(conn) -> list[dict]:
             (acct["id"],),
         ).fetchone()
         row["quota_snapshot"] = dict(snap) if snap else None
+        row["quota"] = parse_quota_report(snap["report"]) if snap else None
         out.append(row)
     return out
 
@@ -886,3 +887,32 @@ def save_quota_snapshot(conn, account_id, report):
         "INSERT INTO quota_snapshots (account_id, report, created_at) VALUES (?, ?, ?)",
         (account_id, report.strip()[:4000], now_iso()),
     )
+
+
+def parse_quota_report(report: str) -> dict:
+    """Parse the structured quota report into plan/weekly/additional fields."""
+    fields = {}
+    for line in (report or "").splitlines():
+        if ":" in line:
+            key, _, val = line.partition(":")
+            fields[key.strip().upper()] = val.strip()
+
+    def pct(key):
+        raw = fields.get(key, "").rstrip("%").strip()
+        try:
+            return max(0.0, min(100.0, float(raw)))
+        except ValueError:
+            return None
+
+    def clean(key):
+        val = fields.get(key, "")
+        return val if val and val != "-" else None
+
+    return {
+        "plan": clean("PLAN"),
+        "weekly_used_pct": pct("WEEKLY_USED_PCT"),
+        "weekly_reset": clean("WEEKLY_RESET"),
+        "additional_used_pct": pct("ADDITIONAL_USED_PCT"),
+        "additional_left": clean("ADDITIONAL_LEFT"),
+        "additional_expiry": clean("ADDITIONAL_EXPIRY"),
+    }
