@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from app import db, main
 from app.attachments import AttachmentStore
+from app.db import decision_next_step_titles
 from app.hub import MuseHub, build_prompt, parse_synthesis, plan_responders
 from app.muse_client import ReplyResult
 
@@ -33,6 +34,11 @@ class PlanAndParseTests(unittest.TestCase):
             prompt = build_prompt(room, member, [], "topik", mode="majelis", round_idx=rnd)
             self.assertIn(marker, prompt)
             self.assertIn("Jangan mengeksekusi", prompt)
+
+    def test_next_step_titles(self):
+        self.assertEqual(decision_next_step_titles("- A\n* B\n3. C\nTidak ada\n"),
+                         ["A", "B", "C"])
+        self.assertEqual(decision_next_step_titles("Tidak ada"), [])
 
     def test_parse_synthesis(self):
         parsed = parse_synthesis(
@@ -119,8 +125,18 @@ class DecisionApiTests(unittest.TestCase):
                     with db.get_db() as conn:
                         d = db.create_decision(conn, rid, title="T", content="C")
                     self.assertEqual(len(client.get(f"/api/rooms/{rid}/decisions").json()["decisions"]), 1)
+                    with db.get_db() as conn:
+                        d2 = db.create_decision(conn, rid, title="T2", content="C2",
+                                                next_steps="- Langkah satu\n2. Langkah dua\nTidak ada",
+                                                source_sender="A")
+                    ok = client.post(f"/api/rooms/{rid}/decisions/{d2['id']}/approve")
+                    self.assertEqual(ok.json()["decision"]["status"], "approved")
+                    self.assertEqual([t["title"] for t in ok.json()["tasks_created"]],
+                                     ["Langkah satu", "Langkah dua"])
+                    self.assertEqual(ok.json()["tasks_created"][0]["assignee_id"], aid)
                     ok = client.post(f"/api/rooms/{rid}/decisions/{d['id']}/approve")
                     self.assertEqual(ok.json()["decision"]["status"], "approved")
+                    self.assertEqual([t["title"] for t in ok.json()["tasks_created"]], ["T"])
                     conflict = client.post(f"/api/rooms/{rid}/decisions/{d['id']}/reject")
                     self.assertEqual(conflict.status_code, 409)
                     html = client.get("/").text

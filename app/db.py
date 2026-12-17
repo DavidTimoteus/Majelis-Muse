@@ -728,3 +728,40 @@ def decide(conn, room_id, decision_id, status):
     if cur.rowcount != 1:
         return None
     return get_decision(conn, decision_id)
+
+
+def decision_next_step_titles(next_steps: str, limit: int = 20) -> list[str]:
+    """One task title per next-step line, bullet/numbering stripped."""
+    titles = []
+    for raw in (next_steps or "").splitlines():
+        line = raw.strip().lstrip("-*•").strip()
+        head, sep, rest = line.partition(". ")
+        if sep and head.isdigit():
+            line = rest.strip()
+        if line and line.lower() not in ("tidak ada", "tidak ada."):
+            titles.append(line[:240])
+        if len(titles) >= limit:
+            break
+    return titles
+
+
+def approve_decision_to_tasks(conn, room_id, decision_id):
+    """Approve once and materialize next steps as board tasks, atomically.
+
+    Returns (decision, tasks) or (None, []) when already decided/missing.
+    Assignee: the synthesizer (source_sender) when still a room member,
+    else the first member, else unassigned.
+    """
+    decision = decide(conn, room_id, decision_id, "approved")
+    if not decision:
+        return None, []
+    room = get_room(conn, room_id) or {}
+    members = room.get("members") or []
+    assignee = next((m["id"] for m in members if m["name"] == decision.get("source_sender")), "")
+    if not assignee and members:
+        assignee = members[0]["id"]
+    titles = decision_next_step_titles(decision.get("next_steps") or "")
+    if not titles:
+        titles = [decision["title"]]
+    tasks = [create_task(conn, room_id, title, assignee) for title in titles]
+    return decision, tasks
