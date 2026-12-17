@@ -129,3 +129,12 @@ class DirectSyncParseTests(unittest.TestCase):
         self.assertEqual(p["weekly_used_pct"], 100.0)
         self.assertEqual(p["additional_left"], "28B")
         self.assertIsNone(parse_usage_payload({"vm_id": "x"}))
+        # plan-only / generic-percent payloads are not quota evidence
+        self.assertIsNone(parse_usage_payload({"plan": "Free plan"}))
+        self.assertIsNone(parse_usage_payload({"usage_percent": 50, "reset_at": "x"}))
+
+    def test_auto_allow_fails_closed(self):
+        from app.muse_client import MuseAccountClient
+        risky = MuseAccountClient.RISKY_KEYWORDS
+        for word in ("bayar", "kirim", "hapus", "checkout", "upload", "webhook"):
+            self.assertIn(word, risky)
