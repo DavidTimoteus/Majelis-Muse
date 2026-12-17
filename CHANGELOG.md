@@ -4,6 +4,7 @@ All notable changes to **Majelis Muse Studio** are documented here.
 
 ## [Unreleased]
 ### Added
+- Paket F (sapuan Facebook): latensi per akun dari keepalive, ringkasan pool siap/abnormal/cooldown + kuota tertinggi, brief semalam + laporan pagi.
 - Paket C closed-loop delegation: task codes, expected-output contract, result returns to review, mandor accept/rework (max 2, then stuck)/reject.
 - Paket D persistent employees (identity/soul/memory/skills, switch account), tiered API keys (read/generate/staff) with /v1 employees+tasks, broadcast.
 - Paket E quota thresholds + Smart Switch routing, per-account circuit breaker cooldown, approval records + auto-allow kill switch, health score with shared-proxy/needs-login flags.

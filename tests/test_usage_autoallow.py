@@ -283,3 +283,31 @@ class PaketCDEAuditTests(unittest.TestCase):
                     self.assertIsNotNone(db.verify_api_key(conn, key["key"], "read"))
                     self.assertIsNone(db.verify_api_key(conn, key["key"], "generate"))
                     self.assertIsNone(db.verify_api_key(conn, "msk_salah", "read"))
+
+
+class PaketFTests(unittest.TestCase):
+    def test_pool_latency_morning(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "f.db"):
+                db.init_db()
+                hub = MuseHub(Path(td) / "k", client_factory=lambda row, _s: FakeClient(row["name"]))
+                main.app.state.hub = hub
+                with db.get_db() as conn:
+                    for aid, name in (("muse-a", "A"), ("muse-b", "B")):
+                        cipher = hub.secrets.encrypt("hatch_sess=s", f"acct:{aid}".encode())
+                        db.upsert_account(conn, account_id=aid, name=name, ciphertext=cipher)
+                    db.create_room(conn, "Grup", "group", ["muse-a", "muse-b"])
+                    db.set_latency(conn, "muse-a", 377)
+                    pool = db.pool_summary(conn)
+                self.assertEqual(pool["total"], 2)
+                self.assertEqual(pool["ready"], 2)
+                self.assertEqual(pool["avg_latency_ms"], 377)
+                with TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                    brief = client.post("/api/overnight-brief",
+                                        json={"title": "Kerja semalam", "assignee_id": "muse-b"})
+                    self.assertEqual(brief.status_code, 200, brief.text)
+                    report = client.get("/api/morning-report").json()
+                    self.assertGreaterEqual(report["running"] + report["review"], 1)
+                    self.assertEqual(client.get("/api/pool").json()["pool"]["total"], 2)
+                    dash = client.get("/api/dashboard").json()
+                    self.assertIn("pool", dash)

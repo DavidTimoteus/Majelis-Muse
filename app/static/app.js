@@ -1007,6 +1007,8 @@ class MuseStudioApp {
     async loadDashboard() {
         const d = await this.api("/api/dashboard");
         const lines = [
+            `Pool: ${d.pool.ready}/${d.pool.total} siap, ${d.pool.abnormal} abnormal, ${d.pool.cooldown} cooldown, latensi rata-rata ${d.pool.avg_latency_ms}ms` +
+            (d.pool.highest_quota ? `, kuota tertinggi ${d.pool.highest_quota.name}` : ""),
             `${d.mandor} mandor · ${d.karyawan} karyawan · ${d.rooms} ruang`,
             `Tugas: ${JSON.stringify(d.tasks)} · Keputusan: ${JSON.stringify(d.decisions)}`,
             ...d.accounts.map((a) => `${a.org_role === "mandor" ? "👑" : "🧑‍💼"} ${a.name} (${a.desk_role}) — ${a.status}${a.proxy ? " · proxy" : ""}${a.error ? " · " + a.error : ""}`),
@@ -1067,7 +1069,7 @@ class MuseStudioApp {
         const lines = d.health.map((h) =>
             `${h.org_role === "mandor" ? "👑" : "🧑‍💼"} ${h.name} — health ${h.health_score}` +
             `${h.quota_alert ? " · kuota " + h.quota_alert : ""}${h.cooldown ? " · cooldown" : ""}` +
-            `${h.shared_proxy ? " · proxy bersama ⚠" : ""}${h.needs_login ? " · perlu login ulang" : ""}`);
+            `${h.shared_proxy ? " · proxy bersama ⚠" : ""}${h.needs_login ? " · perlu login ulang" : ""}${h.latency_ms ? " · " + h.latency_ms + "ms" : ""}`);
         for (const e of d.employees) lines.push(`@${e.handle} → ${e.account_name} (${e.desk_role})`);
         this.orgCard("Karyawan + Health Score", lines.length ? lines : ["Belum ada karyawan."]);
     }
