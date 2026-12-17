@@ -46,7 +46,7 @@ class MuseStudioApp {
     }
 
     async api(path, opts = {}) {
-        const headers = { ...(opts.headers || {}) };
+        const headers = { "X-Requested-With": "MajelisStudio", ...(opts.headers || {}) };
         if (opts.body && !(opts.body instanceof FormData)) headers["Content-Type"] = "application/json";
         const res = await fetch(path, { ...opts, headers });
         const data = await res.json().catch(() => ({}));

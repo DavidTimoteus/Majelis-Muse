@@ -2,9 +2,10 @@
 
 - SecurityHeadersMiddleware: nosniff, DENY framing, no-referrer, COOP same-origin
 - OriginGuardMiddleware: blocks cross-site browser CSRF on mutating HTTP methods
-- Optional Studio Password: OFF by default (tester phase). When enabled, stores
-  an scrypt hash in SQLite kv('auth.password_hash') and issues an HMAC-signed
-  HttpOnly SameSite=Strict session cookie.
+- Studio Password: REQUIRED by default (setup on first run; opt-out only
+  via MAJELIS_ALLOW_NO_LOCK=1). Stores an scrypt hash in SQLite
+  kv('auth.password_hash') and issues an HMAC-signed HttpOnly
+  SameSite=Strict session cookie.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ def setup_required() -> bool:
     return not is_lock_enabled()
 _SIGNING_SECRET: bytes = secrets.token_bytes(32)
 SCRYPT_N: Final[int] = 2**17
-_lock_cache: tuple[tuple[int, int], bool] | None = None
+_lock_cache: tuple[str, bool] | None = None
 
 
 def rotate_signing_secret() -> None:
@@ -108,17 +109,14 @@ def verify_session_cookie(raw: str | None) -> bool:
 
 
 def is_lock_enabled() -> bool:
+    # Explicit invalidation only: stat() is stale under SQLite WAL, where
+    # kv writes land in musehub.db-wal before checkpointing the main file.
     global _lock_cache
-    try:
-        st = db.DB_FILE.stat()
-        stamp = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        stamp = (0, 0)
-    if _lock_cache is not None and _lock_cache[0] == stamp and stamp != (0, 0):
+    if _lock_cache is not None and _lock_cache[0] == str(db.DB_FILE):
         return _lock_cache[1]
     with db.get_db() as conn:
         enabled = bool(db.kv_get(conn, AUTH_KV_KEY))
-    _lock_cache = (stamp, enabled)
+    _lock_cache = (str(db.DB_FILE), enabled)
     return enabled
 
 
@@ -184,6 +182,11 @@ class StudioSecurityMiddleware(BaseHTTPMiddleware):
             origin = request.headers.get("origin")
             if origin and not is_origin_allowed(origin, request.headers.get("host")):
                 return _guard_response("Origin tidak diizinkan (CSRF guard).", 403)
+            if (request.url.path.startswith("/api/") and not origin
+                    and not request.headers.get("x-requested-with")
+                    and request.headers.get("sec-fetch-site") == "cross-site"):
+                return _guard_response(
+                    "Permintaan mutasi cross-site tanpa Origin ditolak (CSRF guard).", 403)
 
         path = request.url.path
         if path.startswith("/api/") and path not in PUBLIC_API_PATHS:
