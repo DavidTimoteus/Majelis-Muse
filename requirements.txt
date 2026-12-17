@@ -3,6 +3,6 @@ curl_cffi>=0.10.0,<0.18
 fastapi>=0.115.0,<1
 protobuf>=5.29.0,<8
 pydantic>=2.10.0,<3
-python-multipart>=0.0.20,<0.1
+python-multipart>=0.0.34,<0.1
 tzdata>=2025.1
 uvicorn>=0.34.0,<1
