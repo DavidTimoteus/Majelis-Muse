@@ -110,7 +110,7 @@ html, body {
     font-weight: 800; font-size: 16px; letter-spacing: -0.04em;
 }
 .brand strong { display: block; font-size: 14.5px; letter-spacing: -0.02em; }
-.brand small { display: block; font-size: 10px; color: var(--muted); letter-spacing: 0.06em; }
+.brand small { display: block; font-size: 11px; color: var(--muted); letter-spacing: 0.06em; }
 .rail-actions { display: flex; gap: 6px; }
 .rail-search { padding: 10px 14px 6px; }
 .rail-search input {
@@ -156,7 +156,7 @@ html, body {
 .room-info { min-width: 0; flex: 1; }
 .room-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .room-name { font-weight: 650; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.room-mode-tag { font-size: 10px; color: var(--muted); background: var(--bg-deep); padding: 2px 7px; border-radius: 99px; flex-shrink: 0; }
+.room-mode-tag { font-size: 11px; color: var(--muted); background: var(--bg-deep); padding: 2px 7px; border-radius: 99px; flex-shrink: 0; }
 .room-preview { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
 
 .sidebar-agents {
@@ -222,7 +222,7 @@ html, body {
 .floor-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
 .floor-title, .floor-badges { display: flex; align-items: center; gap: 8px; }
 .floor-badge {
-    font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.08em;
     color: var(--sage); background: oklch(0.45 0.12 162 / 0.14);
     padding: 3px 9px; border-radius: 99px;
 }
@@ -241,7 +241,7 @@ html, body {
 .floor-zone.lounge {
     padding-left: 14px; border-left: 1px dashed var(--line); opacity: 0.9;
 }
-.zone-label { font-size: 10px; font-weight: 700; letter-spacing: 0.07em; color: var(--muted); }
+.zone-label { font-size: 11px; font-weight: 700; letter-spacing: 0.07em; color: var(--muted); }
 .zone-row { display: flex; gap: 12px; align-items: flex-end; }
 
 .agent-desk-wrap { display: flex; flex-direction: column; align-items: center; gap: 5px; }
@@ -280,7 +280,7 @@ html, body {
 .desk-role { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .desk-state-pill {
     display: inline-block; margin-top: 6px; padding: 2px 8px; border-radius: 99px;
-    font-size: 10px; font-weight: 600; background: var(--glass-strong); color: var(--muted);
+    font-size: 11px; font-weight: 600; background: var(--glass-strong); color: var(--muted);
 }
 .agent-desk.is-active .desk-state-pill { background: var(--accent); color: #fff; }
 .agent-desk.is-online .desk-state-pill { color: var(--sage); }
@@ -436,7 +436,7 @@ html, body {
 @keyframes slideIn { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: translateX(0); } }
 .drawer-head { display: flex; justify-content: space-between; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--line); }
 .drawer-head h2 { margin: 2px 0 0; font-size: 17px; letter-spacing: -0.02em; }
-.drawer-eyebrow { font-size: 10px; letter-spacing: 0.08em; color: var(--accent); font-weight: 700; }
+.drawer-eyebrow { font-size: 11px; letter-spacing: 0.08em; color: var(--accent); font-weight: 700; }
 .drawer-body { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 10px; }
 .drawer-body label, .modal-body label { font-size: 12px; font-weight: 600; color: var(--muted); }
 .drawer-body input, .drawer-body textarea, .modal-body input, .modal-body textarea, .modal-body select {
@@ -529,7 +529,7 @@ html, body {
     *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
 
-.usage-bar{display:inline-block;width:10px;background:var(--accent,#e8912d);border-radius:2px;vertical-align:bottom}
+.usage-bar { display: inline-block; width: 10px; background: var(--accent); border-radius: 2px; vertical-align: bottom; }
 .quota-track{height:8px;border-radius:4px;background:rgba(127,127,127,.35);overflow:hidden;margin:4px 0 8px}
 .quota-fill{height:100%;background:#1e9bff;border-radius:4px}
 .agent-card small { display: block; margin-top: 2px; }
