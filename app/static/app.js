@@ -1174,14 +1174,14 @@ class MuseStudioApp {
         const d = await this.api("/api/skills/templates");
         const info = this.orgCard("Skill Center + Skill Builder", []);
         for (const t of d.templates) {
-            const row = this.el("div", "row-between");
+            const row = this.el("div", "skill-row");
             row.append(this.el("small", "", `${t.name} · ${t.category} · ${t.desk_role}`));
             const sel = document.createElement("select");
             for (const a of this.accounts) {
                 const opt = document.createElement("option");
                 opt.value = a.id; opt.textContent = a.name; sel.append(opt);
             }
-            const btn = this.el("button", "text-action", "Terapkan");
+            const btn = this.el("button", "btn soft sm", "Terapkan");
             btn.type = "button";
             btn.addEventListener("click", async () => {
                 await this.api(`/api/accounts/${encodeURIComponent(sel.value)}/apply-skill/${t.id}`, { method: "POST" });
@@ -1194,7 +1194,7 @@ class MuseStudioApp {
         name.placeholder = "Nama skill baru";
         const prompt = document.createElement("input");
         prompt.placeholder = "Instruksi peran skill";
-        const create = this.el("button", "text-action", "Buat Skill");
+        const create = this.el("button", "btn primary sm", "Buat Skill");
         create.type = "button";
         create.addEventListener("click", async () => {
             await this.api("/api/skills/templates", { method: "POST",
