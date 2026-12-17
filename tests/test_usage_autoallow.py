@@ -455,9 +455,11 @@ class ProxyPoolTests(unittest.TestCase):
 class AuditFase12Tests(unittest.TestCase):
     def test_sse_replay_and_csrf_cross_site(self):
         import asyncio as _a
+
         from app.events import EventBus
         bus = EventBus()
-        bus.publish("x", {"n": 1}); bus.publish("x", {"n": 2})
+        bus.publish("x", {"n": 1})
+        bus.publish("x", {"n": 2})
         async def first():
             gen = bus.subscribe(last_event_id=1)
             item = await gen.__anext__()

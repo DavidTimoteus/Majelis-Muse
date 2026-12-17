@@ -1113,7 +1113,7 @@ class MuseStudioApp {
             `Pool: ${d.pool.ready}/${d.pool.total} siap, ${d.pool.abnormal} abnormal, ${d.pool.cooldown} cooldown, latensi rata-rata ${d.pool.avg_latency_ms}ms` +
             (d.pool.highest_quota ? `, kuota tertinggi ${d.pool.highest_quota.name}` : ""),
             `${d.mandor} mandor · ${d.karyawan} karyawan · ${d.rooms} ruang`,
-            `Tugas: ${JSON.stringify(d.tasks)} · Keputusan: ${JSON.stringify(d.decisions)}`,
+            `Tugas: ${Object.entries(d.tasks||{}).map(([k,v])=>`${k} ${v}`).join(" · ")||"-"} · Keputusan: ${Object.entries(d.decisions||{}).map(([k,v])=>`${k} ${v}`).join(" · ")||"-"}`,
             ...d.accounts.map((a) => `${a.org_role === "mandor" ? "👑" : "🧑‍💼"} ${a.name} (${a.desk_role}) — ${a.status}${a.proxy ? " · proxy" : ""}${a.error ? " · " + a.error : ""}`),
         ];
         this.orgCard("Dashboard Monitoring", lines);
@@ -1163,7 +1163,7 @@ class MuseStudioApp {
         const d = await this.api("/api/dev/info");
         this.orgCard(`Developer Tools v${d.version}`, [
             `Gateway routes: ${d.gateway_routes.join(", ")}`,
-            `Tabel: ${JSON.stringify(d.tables)}`,
+            `Tabel: ${Object.entries(d.tables||{}).map(([k,v])=>`${k} ${v}`).join(" · ")}`,
         ]);
     }
 
