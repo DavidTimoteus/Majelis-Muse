@@ -541,3 +541,8 @@ html, body {
 .drawer-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
 .drawer-tabs .tab-pill.active { background: var(--accent); color: #fff; }
 .desk-stage { scroll-snap-type: x mandatory; }
+
+.skill-row { display: grid; grid-template-columns: minmax(0, 1fr) 130px auto; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.skill-row small { overflow-wrap: anywhere; }
+.skill-row select { width: 100%; padding: 6px 8px; border-radius: 9px; border: 1px solid var(--line); background: var(--input-bg); color: var(--text); font: inherit; font-size: 13px; }
+@media (max-width: 560px) { .skill-row { grid-template-columns: minmax(0, 1fr) auto; } .skill-row select { grid-column: 1 / -1; order: 3; } }
