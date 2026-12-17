@@ -5,10 +5,10 @@ Path-traversal safe, size-bounded (default 25 MB), and auth-gated via API.
 
 from __future__ import annotations
 
+import hashlib
 import mimetypes
 import re
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
 
@@ -52,22 +52,26 @@ class AttachmentStore:
         # MIME comes from the allowlisted extension only; a caller-supplied
         # Content-Type (e.g. text/html on a .txt) must never be served back.
         guessed = mimetypes.guess_type(clean)[0] or "application/octet-stream"
-        now = datetime.now(timezone.utc)
-        att_id = uuid.uuid4().hex[:16]
-        rel = Path(f"{now.year:04d}") / f"{now.month:02d}" / f"{att_id}{ext}"
+        digest = hashlib.sha256(data).hexdigest()
+        att_id = uuid.uuid4().hex[:16]  # row id unik; file didedup via hash
+        rel = Path("by-hash") / digest[:2] / f"{digest}{ext}"
         dest = (self.root / rel).resolve()
         if not dest.is_relative_to(self.root):
             raise AttachmentError("Path tujuan tidak valid.")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(dest)
+        deduped = dest.is_file() and dest.stat().st_size == len(data)
+        if not deduped:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(dest.suffix + ".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(dest)
         return {
             "id": att_id,
             "filename": clean,
             "mime_type": guessed,
             "size_bytes": len(data),
             "storage_rel": rel.as_posix(),
+            "sha256": digest,
+            "deduped": deduped,
         }
 
     def resolve_path(self, storage_rel: str) -> Path:
