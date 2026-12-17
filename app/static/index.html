@@ -5,6 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Majelis Muse Studio — Ruang Kerja Agen muse.ai</title>
     <link rel="stylesheet" href="/static/styles.css">
+    <link rel="manifest" href="/static/manifest.webmanifest">
+    <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+    <meta name="theme-color" content="#c96f4a">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
 </head>
 <body>
 <div class="ambient-bg" aria-hidden="true"></div>
@@ -72,6 +77,7 @@
         <section id="workspaceView" class="workspace-view" hidden>
             <header class="room-topbar glass">
                 <div class="room-topbar-left">
+                    <button id="sidebarToggleBtn" class="icon-btn" type="button" aria-label="Tutup/buka sidebar" title="Tutup/buka sidebar">⇤</button>
                     <button id="mobileRailBtn" class="icon-btn mobile-only" type="button" aria-label="Buka daftar ruang">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
                     </button>
@@ -83,6 +89,7 @@
                     <button id="exportRoomBtn" class="btn soft sm" type="button" title="Unduh riwayat ruang sebagai Markdown">Ekspor .md</button>
                     <button id="resetSessionsBtn" class="btn soft sm" type="button" title="Mulai thread memori VM Muse baru di ruang ini">Reset VM</button>
                     <button id="toggleDeskBtn" class="btn soft sm" type="button" aria-pressed="true">Meja Kerja</button>
+                    <button id="deleteRoomTopBtn" class="btn danger sm" type="button" title="Hapus ruang kerja ini beserta riwayatnya">Hapus Ruang</button>
                     <button id="roomSettingsBtn" class="icon-btn" type="button" title="Pengaturan Ruang" aria-label="Pengaturan Ruang">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
                     </button>
@@ -95,6 +102,7 @@
                     <div class="floor-title">
                         <span class="floor-badge mono">STUDIO FLOOR</span>
                         <span id="floorHint" class="floor-hint">Klik agen di meja untuk langsung @tag</span>
+                        <button id="floorSizeBtn" class="btn soft sm" type="button" title="Studio Floor kecil/besar">Floor: Besar</button>
                     </div>
                     <div class="floor-badges">
                         <span id="roundPill" class="round-pill mono" hidden></span>

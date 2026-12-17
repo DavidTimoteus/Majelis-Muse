@@ -58,6 +58,11 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Majelis Muse Studio", version="6.2.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+@app.get("/sw.js")
+def service_worker() -> FileResponse:
+    return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript",
+                        headers={"Service-Worker-Allowed": "/"})
 app.include_router(bind_hub_getter(lambda: HUB))
 
 
@@ -424,6 +429,21 @@ async def upload_attachment(room_id: str, file: UploadFile = File(...)) -> dict:
         att = db.add_attachment(conn, room_id, meta)
     bus.publish("attachments.changed", {"room_id": room_id})
     return {"ok": True, "attachment": att}
+
+
+@app.delete("/api/rooms/{room_id}/attachments/{att_id}")
+def delete_attachment(room_id: str, att_id: str) -> dict:
+    with db.get_db() as conn:
+        att = db.delete_attachment(conn, room_id, att_id)
+    if not att:
+        raise HTTPException(status_code=404, detail="Lampiran tidak ditemukan.")
+    # Content-addressed dedup: only unlink when no other row shares the file.
+    if att["shared_refs"] == 0:
+        target = (UPLOAD_STORE.root / att["storage_rel"]).resolve()
+        if target.is_relative_to(UPLOAD_STORE.root.resolve()):
+            target.unlink(missing_ok=True)
+    bus.publish("attachments.changed", {"room_id": room_id})
+    return {"ok": True}
 
 
 @app.get("/api/media/{att_id}")

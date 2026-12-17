@@ -237,6 +237,16 @@ class MuseStudioApp {
         document.getElementById("cancelEditAgentBtn").addEventListener("click", () => this.resetAgentForm());
 
         document.getElementById("mobileRailBtn").addEventListener("click", () => this.toggleMobileRail(true));
+        document.getElementById("sidebarToggleBtn").addEventListener("click", (e) => {
+            const shell = document.querySelector(".studio-shell");
+            const collapsed = shell.classList.toggle("rail-collapsed");
+            e.currentTarget.textContent = collapsed ? "⇥" : "⇤";
+        });
+        document.getElementById("floorSizeBtn").addEventListener("click", (e) => {
+            const floor = document.querySelector(".studio-floor");
+            const compact = floor.classList.toggle("floor-compact");
+            e.currentTarget.textContent = compact ? "Floor: Kecil" : "Floor: Besar";
+        });
         document.getElementById("railBackdrop").addEventListener("click", () => this.toggleMobileRail(false));
 
         document.getElementById("newRoomBtn").addEventListener("click", () => this.openNewRoom());
@@ -305,6 +315,7 @@ class MuseStudioApp {
         document.getElementById("createRoomBtn").addEventListener("click", () => this.createRoom());
         document.getElementById("saveRoomBtn").addEventListener("click", () => this.saveRoomSettings());
         document.getElementById("deleteRoomBtn").addEventListener("click", () => this.deleteRoom());
+        document.getElementById("deleteRoomTopBtn").addEventListener("click", () => this.deleteRoom());
         document.getElementById("saveBriefBtn").addEventListener("click", () => this.saveBrief());
         document.getElementById("addTaskBtn").addEventListener("click", () => this.addTask());
         document.getElementById("saveSchedBtn").addEventListener("click", () => this.saveSchedule());
@@ -1605,6 +1616,11 @@ class MuseStudioApp {
 
     async uploadFile(file) {
         if (!this.currentRoomId) return;
+        if (file.size > 25 * 1024 * 1024) {
+            document.getElementById("composerError").textContent =
+                `File ${(file.size / (1024 * 1024)).toFixed(1)} MB melebihi batas lampiran Muse 25 MB.`;
+            return;
+        }
         const fd = new FormData();
         fd.append("file", file);
         try {
@@ -1620,7 +1636,33 @@ class MuseStudioApp {
         const tray = document.getElementById("attachTray");
         tray.replaceChildren();
         tray.hidden = !this.pendingAttachments.length;
-        for (const att of this.pendingAttachments) tray.append(this.el("span", "attach-chip", att.filename));
+        for (const att of this.pendingAttachments) {
+            const chip = this.el("span", "attach-chip");
+            const mime = att.mime_type || "";
+            if (mime.startsWith("image/")) {
+                const img = document.createElement("img");
+                img.src = att.url; img.alt = att.filename; img.className = "attach-thumb";
+                chip.append(img);
+            } else if (mime.startsWith("video/")) {
+                const vid = document.createElement("video");
+                vid.src = att.url; vid.className = "attach-thumb"; vid.muted = true;
+                chip.append(vid);
+            }
+            const mb = ((att.size_bytes || 0) / (1024 * 1024)).toFixed(1);
+            chip.append(this.el("span", "", `${att.filename} · ${mb} MB / 25 MB`));
+            const del = this.el("button", "attach-del", "✕");
+            del.type = "button";
+            del.title = `Hapus lampiran ${att.filename}`;
+            del.setAttribute("aria-label", del.title);
+            del.addEventListener("click", async () => {
+                await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/attachments/${encodeURIComponent(att.id)}`,
+                    { method: "DELETE" }).catch(() => {});
+                this.pendingAttachments = this.pendingAttachments.filter((a) => a.id !== att.id);
+                this.renderAttachTray();
+            });
+            chip.append(del);
+            tray.append(chip);
+        }
     }
 
     async sendMessage() {
@@ -1656,3 +1698,7 @@ document.addEventListener("DOMContentLoaded", () => {
     window.museStudio = app;
     app.init();
 });
+
+if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+}

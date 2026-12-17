@@ -546,3 +546,65 @@ html, body {
 .skill-row small { overflow-wrap: anywhere; }
 .skill-row select { width: 100%; padding: 6px 8px; border-radius: 9px; border: 1px solid var(--line); background: var(--input-bg); color: var(--text); font: inherit; font-size: 13px; }
 @media (max-width: 560px) { .skill-row { grid-template-columns: minmax(0, 1fr) auto; } .skill-row select { grid-column: 1 / -1; order: 3; } }
+
+.attach-chip { display: inline-flex; align-items: center; gap: 7px; }
+.attach-thumb { width: 44px; height: 44px; object-fit: cover; border-radius: 8px; }
+.attach-del { border: 0; background: transparent; color: var(--accent); cursor: pointer; font: inherit; padding: 2px 4px; }
+
+.studio-shell.rail-collapsed .rail { display: none; }
+.studio-floor.floor-compact { padding: 6px 12px 8px; }
+.studio-floor.floor-compact .desk-stage { transform: scale(0.62); transform-origin: top left; height: 92px; overflow: hidden; padding-top: 4px; }
+.studio-floor.floor-compact .floor-hint { display: none; }
+
+/* --- Form controls: one system (ui-ux-design-system) --- */
+input[type="text"], input[type="email"], input[type="password"], input[type="search"],
+input[type="number"], textarea, select {
+    font: inherit; font-size: 14px; color: var(--text);
+    background: var(--input-bg); border: 1px solid var(--line);
+    border-radius: 11px; padding: 9px 12px; min-height: 40px;
+    transition: border-color .15s, box-shadow .15s;
+}
+input:focus, textarea:focus, select:focus {
+    outline: none; border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+select {
+    appearance: none; padding-right: 34px; cursor: pointer;
+    background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+        linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position: calc(100% - 18px) 55%, calc(100% - 12px) 55%;
+    background-size: 6px 6px; background-repeat: no-repeat;
+}
+input[type="checkbox"], input[type="radio"] {
+    appearance: none; width: 19px; height: 19px; flex-shrink: 0; cursor: pointer;
+    border: 1.5px solid var(--line); background: var(--input-bg);
+    display: inline-grid; place-content: center; vertical-align: -4px;
+}
+input[type="checkbox"] { border-radius: 6px; }
+input[type="radio"] { border-radius: 50%; }
+input[type="checkbox"]:checked, input[type="radio"]:checked {
+    background: var(--accent); border-color: var(--accent);
+}
+input[type="checkbox"]:checked::after { content: "✓"; color: #fff; font-size: 13px; font-weight: 800; }
+input[type="radio"]:checked::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #fff; }
+label { font-size: 13px; font-weight: 600; }
+
+/* --- Responsive / PWA --- */
+@media (max-width: 1120px) {
+    .rail { width: 240px; }
+    .room-topbar-right .btn { padding: 5px 8px; font-size: 12px; }
+}
+@media (max-width: 820px) {
+    .studio-shell { padding: 8px; gap: 8px; height: 100dvh; }
+    .mobile-only { display: inline-grid; }
+    .room-topbar { flex-wrap: wrap; }
+    .drawer { width: 100vw; }
+    .org-grid { grid-template-columns: repeat(2, 1fr); }
+    .composer { padding: 8px; }
+    input, textarea, select { font-size: 16px; } /* cegah auto-zoom iOS */
+}
+@media (max-width: 480px) {
+    .org-grid { grid-template-columns: 1fr 1fr; }
+    .drawer-tabs .tab-pill { flex: 1 1 30%; }
+    .msg-bubble { max-width: 92vw; }
+}
