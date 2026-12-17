@@ -411,3 +411,16 @@ class QuotaDirectTests(unittest.TestCase):
                 with db.get_db() as conn:
                     msgs = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
                 self.assertEqual(msgs, 0)  # tidak ada prompt agent terkirim
+
+
+class PaketHTests(unittest.TestCase):
+    def test_attachment_dedup_by_hash(self):
+        from app.attachments import AttachmentStore
+        with tempfile.TemporaryDirectory() as td:
+            store = AttachmentStore(Path(td))
+            first = store.save("a.png", b"same-bytes")
+            second = store.save("b.png", b"same-bytes")
+            self.assertFalse(first["deduped"])
+            self.assertTrue(second["deduped"])
+            self.assertEqual(first["storage_rel"], second["storage_rel"])
+            self.assertEqual(len(first["sha256"]), 64)
