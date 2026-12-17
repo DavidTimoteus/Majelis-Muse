@@ -162,7 +162,16 @@ def build_prompt(
     # Keep identity/brief (head) and the latest instruction (tail); cut the
     # middle of the history instead of amputating the head.
     head, tail = prompt[:4_000], prompt[-(PROMPT_BUDGET - 4_100):]
-    return head + "\n\n[...riwayat dipotong...]\n\n" + tail
+    omitted = prompt[4_000:-(PROMPT_BUDGET - 4_100)]
+    topics = [ln.strip()[:100] for ln in omitted.splitlines()
+              if ln.strip().startswith("[") and "]: " in ln][:6]
+    summary = "[Ringkasan bergulir riwayat yang dipotong]"
+    if topics:
+        summary += "\nTopik sebelumnya: " + " | ".join(topics)
+    overflow = len(head) + len(summary) + 4 + len(tail) - PROMPT_BUDGET
+    if overflow > 0:
+        tail = tail[overflow:]
+    return head + "\n\n" + summary + "\n\n" + tail
 
 
 MAJELIS_PHASES = {1: "Usulan", 2: "Kritik", 3: "Sintesis"}
@@ -323,6 +332,17 @@ class MuseHub:
         client = self._get_client(acct)
         ok, detail = await client.wake()
         return {"ok": ok, "detail": detail}
+
+    async def direct_feature(self, account_id: str, action: str) -> dict:
+        with db.get_db() as conn:
+            acct = db.get_account(conn, account_id)
+            members = db.list_accounts(conn, include_secret=True)
+        if not acct:
+            raise KeyError(account_id)
+        member = next(m for m in members if m["id"] == account_id)
+        client = self._get_client(member)
+        result = await client.direct_feature(action)
+        return result
 
     async def sync_usage(self, account_id: str) -> dict | None:
         """Direct quota sync from muse.ai; no agent message, no token cost."""

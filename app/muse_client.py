@@ -53,7 +53,65 @@ ROUTES: dict[str, dict[str, str]] = {
     "fs.write": {"http": "POST", "path": "/fs/write"},
     "egress.approvals": {"http": "GET", "path": "/approvals"},
     "egress.approval.decide": {"http": "POST", "path": "/approvals/{approval_id}/decide"},
+    "goals.list": {"http": "GET", "path": "/api/goals"},
+    "tasks.list": {"http": "GET", "path": "/api/tasks"},
+    "identity": {"http": "GET", "path": "/api/identity"},
+    "sessions.list": {"http": "GET", "path": "/api/session/list"},
+    "skills.list": {"http": "GET", "path": "/api/skills"},
+    "connectors.list": {"http": "GET", "path": "/connectors"},
+    "chat.unread_count": {"http": "GET", "path": "/chat/unread-count"},
 }
+
+DIRECT_FEATURES = {
+    "status": ("identity", "sessions.list", "chat.unread_count"),
+    "goals": ("goals.list",),
+    "schedules": ("tasks.list",),
+    "health": ("vm.health",),
+    "skills": ("skills.list",),
+    "connectors": ("connectors.list",),
+}
+
+
+def classify_error(message: str) -> str:
+    """Protocol health bucket: auth / protocol / busy / network / unknown."""
+    m = (message or "").lower()
+    if any(k in m for k in ("401", "403", "unauthorized", "cookie", "login", "auth", "session expired")):
+        return "auth"
+    if any(k in m for k in ("404", "405", "unknown method", "no route", "protocol", "protobuf", "decode")):
+        return "protocol"
+    if any(k in m for k in ("timeout", "timed out", "busy", "429", "rate", "queue")):
+        return "busy"
+    if any(k in m for k in ("502", "503", "504", "connection", "network", "dns", "tls", "eof")):
+        return "network"
+    return "unknown"
+
+
+def summarize_direct(action: str, payloads: dict) -> list[str]:
+    """Flatten gateway payloads into short owner-readable lines."""
+    lines: list[str] = []
+    for method, data in payloads.items():
+        if isinstance(data, dict):
+            items = None
+            for key in ("goals", "tasks", "sessions", "skills", "connectors", "items", "data"):
+                if isinstance(data.get(key), list):
+                    items = data[key]
+                    break
+            if items is not None:
+                lines.append(f"{method}: {len(items)} item")
+                for it in items[:8]:
+                    if isinstance(it, dict):
+                        title = it.get("title") or it.get("name") or it.get("id") or ""
+                        status = it.get("status") or it.get("state") or ""
+                        lines.append(f"- {title}" + (f" ({status})" if status else ""))
+                continue
+            for key, val in list(data.items())[:10]:
+                if isinstance(val, (str, int, float, bool)) and str(val)[:80]:
+                    lines.append(f"{key}: {val}")
+        elif isinstance(data, list):
+            lines.append(f"{method}: {len(data)} item")
+        elif data is not None:
+            lines.append(f"{method}: {str(data)[:120]}")
+    return lines or [f"{action}: tidak ada data"]
 
 
 class MuseError(RuntimeError):
@@ -664,6 +722,22 @@ class MuseAccountClient:
             except Exception:
                 continue
         return approved
+
+    async def direct_feature(self, action: str) -> dict:
+        """Read Muse features straight over the gateway; no agent turn, no tokens."""
+        methods = DIRECT_FEATURES.get(action)
+        if not methods:
+            raise MuseError(f"Aksi langsung tidak dikenal: {action}")
+        gw = await self._gw_live()
+        payloads: dict = {}
+        errors: dict = {}
+        for method in methods:
+            try:
+                payloads[method] = await asyncio.to_thread(gw.call_json, method, body={}, timeout=15)
+            except Exception as exc:
+                errors[method] = classify_error(str(exc))
+        return {"action": action, "lines": summarize_direct(action, payloads),
+                "errors": errors, "ok": bool(payloads)}
 
     async def wake(self) -> tuple[bool, str]:
         try:

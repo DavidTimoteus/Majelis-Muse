@@ -313,3 +313,26 @@ async def sync_usage() -> dict:
     synced = await _hub_getter().sync_all_usage()
     with db.get_db() as conn:
         return {"ok": True, "synced": synced, "accounts": db.usage_summary(conn)}
+
+
+@router.post("/api/accounts/{account_id}/direct/{action}")
+async def direct_feature(account_id: str, action: str) -> dict:
+    """Direct gateway feature read; costs no agent tokens."""
+    assert _hub_getter is not None
+    try:
+        return await _hub_getter().direct_feature(account_id, action)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan") from None
+    except Exception as exc:
+        from app.muse_client import classify_error
+        raise HTTPException(status_code=502,
+                            detail=f"[{classify_error(str(exc))}] {exc}") from None
+
+
+@router.get("/api/health/accounts")
+def accounts_health() -> dict:
+    with db.get_db() as conn:
+        accounts = db.list_accounts(conn)
+    return {"accounts": [{"id": a["id"], "name": a["name"], "status": a.get("status"),
+                          "error": a.get("last_error") or a.get("error") or "",
+                          "vm_id": a.get("vm_id") or ""} for a in accounts]}

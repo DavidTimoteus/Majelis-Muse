@@ -1047,6 +1047,25 @@ class MuseStudioApp {
     }
 
     async runFeature(account, action) {
+        if (action !== "quota") {
+            const box = document.getElementById("usagePanel");
+            box.replaceChildren(this.el("p", "muted", "Membaca langsung dari Muse..."));
+            try {
+                const r = await this.api(
+                    `/api/accounts/${encodeURIComponent(account.id)}/direct/${action}`,
+                    { method: "POST" });
+                const card = this.el("div", "usage-card");
+                card.append(this.el("strong", "", `${account.name} — ${action} (langsung, tanpa token)`));
+                for (const line of r.lines || []) card.append(this.el("div", "usage-line", line));
+                for (const [m, e] of Object.entries(r.errors || {})) {
+                    card.append(this.el("small", "muted", `${m}: ${e}`));
+                }
+                box.replaceChildren(card);
+            } catch (err) {
+                box.replaceChildren(this.el("p", "muted", `Gagal langsung: ${err.message}`));
+            }
+            return;
+        }
         const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
             method: "POST", body: JSON.stringify({ action }),
         });

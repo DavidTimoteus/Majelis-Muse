@@ -4,6 +4,8 @@ All notable changes to **Majelis Muse Studio** are documented here.
 
 ## [Unreleased]
 ### Added
+- Direct Muse feature reads over the gateway (status/goals/schedules/VM/skills/connectors) with no agent turn and no token cost; protocol-health error classification (auth/protocol/busy/network) in keepalive and API errors; rolling topic summary replaces the blind history cut in prompts.
+### Added
 - Token usage per account: local chars/4 estimate ledger with today/7d/30d/total windows and 14-day bars in the agents drawer, plus official quota snapshots reported by the agent itself via subscription-status (Muse reports usage against allowance, not exact token balance).
 - Muse feature actions per agent (Kuota/Status/Goal/Jadwal/VM) sent to its direct room.
 - Auto-Allow per room (default off): routine reversible agent actions pre-approved in prompt, Majelis decisions auto-approved into tasks; payment/sending/deletion still require explicit owner approval.
