@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from app import db
 from app.events import bus
@@ -52,6 +53,7 @@ class SessionKeepalive:
             async with sem:
                 try:
                     cookies = self.hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
+                    _t0 = time.monotonic()
                     info = await asyncio.wait_for(
                         asyncio.to_thread(fetch_session_info, cookies, proxy_url=acct.get("proxy_url") or ""),
                         timeout=40,
@@ -59,6 +61,7 @@ class SessionKeepalive:
                     vm_id = str(info.get("vm_id") or acct.get("vm_id") or "")
                     with db.get_db() as conn:
                         db.set_account_status(conn, aid, "online", error="", vm_id=vm_id or None)
+                        db.set_latency(conn, aid, (time.monotonic() - _t0) * 1000)
                     await self.hub.sync_usage(aid)
                     return True
                 except Exception as exc:

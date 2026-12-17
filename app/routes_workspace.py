@@ -593,3 +593,36 @@ async def v1_assign(request: Request, payload: DelegateContractIn) -> dict:
                                            delegated_by="api")
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
+
+
+@router.get("/api/pool")
+def pool() -> dict:
+    with db.get_db() as conn:
+        return {"pool": db.pool_summary(conn), "health": db.account_health(conn)}
+
+
+@router.post("/api/overnight-brief")
+async def overnight_brief(payload: DelegateContractIn) -> dict:
+    """Brief semalam: delegasikan sekarang, laporan pagi dari /api/morning-report."""
+    assert _hub_getter is not None
+    with db.get_db() as conn:
+        rooms = db.list_rooms(conn)
+        db.kv_set(conn, "overnight_brief_at", db.now_iso())
+    if not rooms:
+        raise HTTPException(status_code=409, detail="Belum ada ruang")
+    try:
+        return _hub_getter().delegate_task(rooms[0]["id"], payload.title,
+                                           payload.assignee_id, payload.expected_output,
+                                           delegated_by="overnight")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+
+
+@router.get("/api/morning-report")
+def morning_report() -> dict:
+    with db.get_db() as conn:
+        since = db.kv_get(conn, "overnight_brief_at", "")
+        report = db.morning_report(conn, since)
+        report["since"] = since
+        report["pool"] = db.pool_summary(conn)
+        return report

@@ -63,7 +63,8 @@ def _ensure_columns(conn) -> None:
         "room_decisions": {"dissent": "TEXT NOT NULL DEFAULT ''"},
         "accounts": {"org_role": "TEXT NOT NULL DEFAULT 'karyawan'",
                      "fail_count": "INTEGER NOT NULL DEFAULT 0",
-                     "cooldown_until": "TEXT NOT NULL DEFAULT ''"},
+                     "cooldown_until": "TEXT NOT NULL DEFAULT ''",
+                     "latency_ms": "INTEGER NOT NULL DEFAULT 0"},
         "workspace_tasks": {"code": "TEXT NOT NULL DEFAULT ''",
                             "expected_output": "TEXT NOT NULL DEFAULT ''",
                             "result_full": "TEXT NOT NULL DEFAULT ''",
@@ -101,6 +102,7 @@ def init_db() -> None:
                 org_role TEXT NOT NULL DEFAULT 'karyawan',
                 fail_count INTEGER NOT NULL DEFAULT 0,
                 cooldown_until TEXT NOT NULL DEFAULT '',
+                latency_ms INTEGER NOT NULL DEFAULT 0,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 encrypted_secret BLOB NOT NULL,
                 hint TEXT NOT NULL DEFAULT '',
@@ -334,7 +336,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
         "*"
         if include_secret
         else "id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, "
-             "enabled, hint, status, org_role, last_error, last_checked_at, color, created_at, updated_at"
+             "enabled, hint, status, org_role, latency_ms, last_error, last_checked_at, color, created_at, updated_at"
     )
     rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
     return [dict(r) for r in rows]
@@ -1050,7 +1052,39 @@ def dashboard_summary(conn: sqlite3.Connection) -> dict:
         "tasks": {t["status"]: t["n"] for t in tasks},
         "decisions": {d["status"]: d["n"] for d in decisions},
         "usage": usage_summary(conn),
+        "pool": pool_summary(conn),
     }
+
+
+def pool_summary(conn):
+    health = account_health(conn)
+    ready = [h for h in health if h["status"] != "error" and not h["cooldown"]
+             and h["quota_alert"] != "habis"]
+    abnormal = [h for h in health if h["status"] == "error" or h["needs_login"]]
+    best = max(health, key=lambda h: -(h["weekly_used_pct"] or 0), default=None)
+    return {"total": len(health), "ready": len(ready), "abnormal": len(abnormal),
+            "cooldown": sum(1 for h in health if h["cooldown"]),
+            "highest_quota": ({"name": best["name"], "weekly_used_pct": best["weekly_used_pct"]}
+                              if best else None),
+            "avg_latency_ms": (round(sum(h["latency_ms"] for h in health if h["latency_ms"])
+                                     / max(1, sum(1 for h in health if h["latency_ms"])))
+                               if any(h["latency_ms"] for h in health) else 0)}
+
+
+def set_latency(conn, account_id, latency_ms):
+    conn.execute("UPDATE accounts SET latency_ms=? WHERE id=?",
+                 (max(0, int(latency_ms)), account_id))
+
+
+def morning_report(conn, since_iso=""):
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM workspace_tasks WHERE code!='' AND (?='' OR updated_at>=?)"
+        " ORDER BY updated_at DESC LIMIT 50", (since_iso, since_iso)).fetchall()]
+    return {"tasks": rows,
+            "done": sum(1 for t in rows if t["status"] == "done"),
+            "review": sum(1 for t in rows if t["status"] == "review"),
+            "running": sum(1 for t in rows if t["status"] == "running"),
+            "stuck": sum(1 for t in rows if t["status"] == "stuck")}
 
 
 # --- Paket C/D/E -----------------------------------------------------------
@@ -1217,7 +1251,8 @@ def account_health(conn):
                                     else "peringatan" if weekly is not None and weekly >= 80 else ""),
                     "shared_proxy": shared_proxy,
                     "cooldown": bool(a.get("cooldown_until")) and a["cooldown_until"] > now,
-                    "needs_login": "auth" in (a.get("last_error") or "")})
+                    "needs_login": "auth" in (a.get("last_error") or ""),
+                    "latency_ms": a.get("latency_ms") or 0})
     return out
 
 
