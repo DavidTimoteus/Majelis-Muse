@@ -399,7 +399,7 @@ def apply_skill(account_id: str, template_id: int) -> dict:
 
 
 @router.post("/api/rooms/{room_id}/delegate")
-def delegate(room_id: str, payload: DelegateIn) -> dict:
+async def delegate(room_id: str, payload: DelegateIn) -> dict:
     assert _hub_getter is not None
     try:
         return _hub_getter().delegate_task(room_id, payload.title, payload.assignee_id)
@@ -463,3 +463,133 @@ def account_creator_plan() -> dict:
         {"step": 3, "title": "Impor cookie", "detail": "Tempel cookie akun baru, Majelis mengenkripsi dan menguji koneksi"},
         {"step": 4, "title": "Masuk ruang", "detail": "Tambahkan ke ruang grup, beri tugas pertama dari mandor"},
     ]}
+
+
+class DelegateContractIn(BaseModel):
+    title: str = Field(min_length=1, max_length=240)
+    assignee_id: str = Field(default="", max_length=64)
+    expected_output: str = Field(default="", max_length=1000)
+
+
+class EvaluateIn(BaseModel):
+    verdict: str = Field(max_length=16)
+    note: str = Field(default="", max_length=500)
+
+
+class EmployeeIn(BaseModel):
+    handle: str = Field(min_length=1, max_length=48)
+    identity: str = Field(default="", max_length=4000)
+    soul: str = Field(default="", max_length=4000)
+    memory: str = Field(default="", max_length=8000)
+    skills: str = Field(default="", max_length=4000)
+
+
+class ApiKeyIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    tier: str = Field(default="read", max_length=16)
+
+
+@router.post("/api/rooms/{room_id}/delegate-contract")
+async def delegate_contract(room_id: str, payload: DelegateContractIn) -> dict:
+    assert _hub_getter is not None
+    try:
+        return _hub_getter().delegate_task(room_id, payload.title, payload.assignee_id,
+                                           payload.expected_output)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+
+
+@router.post("/api/tasks/{task_id}/evaluate")
+async def evaluate_task(task_id: int, payload: EvaluateIn) -> dict:
+    assert _hub_getter is not None
+    task = _hub_getter().evaluate_delegation(task_id, payload.verdict, payload.note)
+    if not task:
+        raise HTTPException(status_code=409, detail="Tugas tidak dalam status review")
+    return {"task": task}
+
+
+@router.post("/api/broadcast")
+async def broadcast(payload: DelegateIn) -> dict:
+    assert _hub_getter is not None
+    return _hub_getter().broadcast(payload.title)
+
+
+@router.get("/api/employees")
+def employees() -> dict:
+    with db.get_db() as conn:
+        return {"employees": db.list_employee_profiles(conn),
+                "health": db.account_health(conn)}
+
+
+@router.put("/api/accounts/{account_id}/employee")
+def put_employee(account_id: str, payload: EmployeeIn) -> dict:
+    with db.get_db() as conn:
+        if not db.get_account(conn, account_id):
+            raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+        profile = db.upsert_employee_profile(conn, account_id, payload.handle,
+                                             payload.identity, payload.soul,
+                                             payload.memory, payload.skills)
+    return {"employee": profile}
+
+
+@router.post("/api/employees/{from_id}/switch/{to_id}")
+def switch_employee(from_id: str, to_id: str) -> dict:
+    with db.get_db() as conn:
+        profile = db.switch_employee_account(conn, from_id, to_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profil atau akun tujuan tidak ditemukan")
+    return {"employee": profile}
+
+
+@router.post("/api/api-keys")
+def create_key(payload: ApiKeyIn) -> dict:
+    with db.get_db() as conn:
+        return db.create_api_key(conn, payload.name, payload.tier)
+
+
+@router.get("/api/approvals/history")
+def approvals_history() -> dict:
+    with db.get_db() as conn:
+        return {"records": db.list_approvals(conn),
+                "kill_switch": db.kv_get(conn, "auto_allow_kill", "0") == "1"}
+
+
+@router.post("/api/approvals/kill-switch")
+def kill_switch(payload: OrgRoleIn) -> dict:
+    on = payload.org_role in ("on", "1", "true")
+    with db.get_db() as conn:
+        db.kv_set(conn, "auto_allow_kill", "1" if on else "0")
+    log_event("auto_allow.kill_switch", on=on)
+    return {"kill_switch": on}
+
+
+def _require_key(request: Request, tier: str) -> dict:
+    raw = request.headers.get("x-api-key", "")
+    with db.get_db() as conn:
+        key = db.verify_api_key(conn, raw, tier)
+    if not key:
+        raise HTTPException(status_code=401, detail="API key tidak sah atau tier kurang")
+    return key
+
+
+@router.get("/v1/employees")
+def v1_employees(request: Request) -> dict:
+    _require_key(request, "read")
+    with db.get_db() as conn:
+        return {"employees": db.list_employee_profiles(conn)}
+
+
+@router.post("/v1/tasks")
+async def v1_assign(request: Request, payload: DelegateContractIn) -> dict:
+    _require_key(request, "generate")
+    assert _hub_getter is not None
+    with db.get_db() as conn:
+        rooms = db.list_rooms(conn)
+    if not rooms:
+        raise HTTPException(status_code=409, detail="Belum ada ruang")
+    try:
+        return _hub_getter().delegate_task(rooms[0]["id"], payload.title,
+                                           payload.assignee_id, payload.expected_output,
+                                           delegated_by="api")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None

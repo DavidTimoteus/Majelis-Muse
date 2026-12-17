@@ -333,25 +333,63 @@ class MuseHub:
         ok, detail = await client.wake()
         return {"ok": ok, "detail": detail}
 
-    def delegate_task(self, room_id: str, title: str, assignee_id: str) -> dict:
-        """Mandor -> karyawan: create board task and dispatch to assignee direct room."""
+    def delegate_task(self, room_id: str, title: str, assignee_id: str = "",
+                      expected_output: str = "", delegated_by: str = "") -> dict:
+        """Mandor -> karyawan closed loop: contract, code, dispatch, result review."""
         with db.get_db() as conn:
             room = db.get_room(conn, room_id)
+            if not room:
+                raise KeyError(room_id)
+            if not assignee_id:  # Smart Switch: sehat + sisa kuota terbesar
+                best = db.best_karyawan(conn)
+                if not best:
+                    raise KeyError("tidak ada karyawan tersedia")
+                assignee_id = best["id"]
             acct = db.get_account(conn, assignee_id)
-            if not room or not acct:
-                raise KeyError(room_id if not room else assignee_id)
-            task = db.create_task(conn, room_id, title, assignee_id)
-            direct = db.find_direct_room(conn, assignee_id) if hasattr(db, "find_direct_room") else None
+            if not acct:
+                raise KeyError(assignee_id)
+            task = db.create_delegation(conn, room_id, title, assignee_id,
+                                        expected_output, delegated_by)
+            direct = db.find_direct_room(conn, assignee_id)
         dispatched = False
         if direct:
-            self.submit_user_message(
-                direct["id"],
-                f"[Delegasi dari Mandor — ruang {room['name']}] Kerjakan tugas ini dan laporkan hasilnya "
-                f"ringkas dengan bukti:\n{title}")
+            contract = (f"[Delegasi {task['code']} dari Mandor — ruang {room['name']}]\n"
+                        f"Tugas: {title}\n")
+            if expected_output:
+                contract += f"Kriteria selesai: {expected_output}\n"
+            contract += "Laporkan hasil akhir ringkas dengan bukti. Hasilmu dinilai mandor."
+            self.submit_user_message(direct["id"], contract)
             dispatched = True
         bus.publish("tasks.changed", {"room_id": room_id})
         return {"task": task, "dispatched": dispatched,
                 "direct_room_id": direct["id"] if direct else None}
+
+    def evaluate_delegation(self, task_id: int, verdict: str, note: str = "") -> dict | None:
+        with db.get_db() as conn:
+            task = db.evaluate_delegation(conn, task_id, verdict, note)
+            if not task:
+                return None
+            direct = db.find_direct_room(conn, task["assignee_id"]) if task["status"] == "running" else None
+        if direct:  # rework with specific feedback, not blind retry
+            self.submit_user_message(
+                direct["id"],
+                f"[Rework {task['code']} — percobaan {task['rework_count']}/2] Hasil sebelumnya belum "
+                f"memenuhi kriteria. Catatan mandor: {note or 'perbaiki dan lengkapi bukti'}.\n"
+                f"Tugas: {task['title']}\nKriteria selesai: {task.get('expected_output') or '-'}")
+        bus.publish("tasks.changed", {"room_id": task["room_id"]})
+        return task
+
+    def broadcast(self, text: str) -> dict:
+        """Send one instruction to every enabled account direct room."""
+        with db.get_db() as conn:
+            accounts = [a for a in db.list_accounts(conn) if a.get("enabled", 1)]
+            rooms = [(a, db.find_direct_room(conn, a["id"])) for a in accounts]
+        sent = 0
+        for _acct, direct in rooms:
+            if direct:
+                self.submit_user_message(direct["id"], f"[Broadcast pemilik]\n{text}")
+                sent += 1
+        return {"sent": sent, "accounts": len(accounts)}
 
     async def direct_feature(self, account_id: str, action: str) -> dict:
         with db.get_db() as conn:
@@ -677,7 +715,16 @@ class MuseHub:
             async def _auto_allow() -> None:
                 while True:
                     try:
-                        await client.approve_pending()
+                        with db.get_db() as conn:
+                            killed = db.kv_get(conn, "auto_allow_kill", "0") == "1"
+                        if not killed:
+                            records = await client.approve_pending()
+                            if isinstance(records, list) and records:
+                                with db.get_db() as conn:
+                                    for rec in records:
+                                        db.record_approval(conn, member["id"], rec.get("host", ""),
+                                                           rec.get("path", ""), rec.get("summary", ""),
+                                                           rec.get("decision", "allow_once"))
                     except Exception:
                         pass
                     await asyncio.sleep(5)
@@ -700,6 +747,13 @@ class MuseHub:
         updated = self._finalize_reply_message(room_id, member, placeholder["id"], res, saved_media)
         with db.get_db() as conn:
             db.record_usage(conn, member["id"], room_id, len(prompt), len(res.text or ""), ok=res.ok)
+            from app.muse_client import classify_error as _classify
+            db.note_account_result(conn, member["id"], res.ok,
+                                   "" if res.ok else _classify(res.error))
+            if res.ok and room.get("kind") == "direct" and res.text.strip():
+                done_task = db.attach_delegation_result(conn, member["id"], res.text)
+                if done_task:
+                    bus.publish("tasks.changed", {"room_id": done_task["room_id"]})
             if res.ok and QUOTA_MARKER in user_text and res.text.strip():
                 db.save_quota_snapshot(conn, member["id"], res.text)
         bus.publish("usage.changed", {"room_id": room_id, "account_id": member["id"]})

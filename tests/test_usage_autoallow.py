@@ -195,3 +195,91 @@ class OrgFeatureTests(unittest.TestCase):
                     self.assertEqual(len(client.get("/api/account-creator/plan").json()["steps"]), 4)
                     proxy = client.post(f"/api/accounts/{aid}/proxy-test").json()
                     self.assertFalse(proxy["proxy"])
+
+
+class PaketCDETests(unittest.IsolatedAsyncioTestCase):
+    async def test_closed_loop_employee_api_quota(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "c.db"):
+                db.init_db()
+                hub = MuseHub(Path(td) / "k", client_factory=lambda row, _s: FakeClient(row["name"]))
+                main.app.state.hub = hub
+                with db.get_db() as conn:
+                    for aid, name in (("muse-a", "A"), ("muse-b", "B")):
+                        cipher = hub.secrets.encrypt("hatch_sess=s", f"acct:{aid}".encode())
+                        db.upsert_account(conn, account_id=aid, name=name, ciphertext=cipher)
+                    rid = db.create_room(conn, "Grup", "group", ["muse-a", "muse-b"])
+                    direct_id = db.create_room(conn, "B", "direct", ["muse-b"])
+                    db.set_org_role(conn, "muse-a", "mandor")
+                # C: contract + dispatch + result returns to review + evaluate
+                out = hub.delegate_task(rid, "Buat ringkasan", "muse-b", "3 poin dengan bukti")
+                self.assertTrue(out["task"]["code"].startswith("T-"))
+                await hub._tasks[direct_id]
+                with db.get_db() as conn:
+                    task = db.get_task(conn, out["task"]["id"])
+                self.assertEqual(task["status"], "review")
+                self.assertTrue(task["result_full"])
+                reworked = hub.evaluate_delegation(task["id"], "rework", "kurang bukti")
+                self.assertEqual(reworked["status"], "running")
+                await hub._tasks[direct_id]
+                accepted = hub.evaluate_delegation(task["id"], "accept")
+                self.assertEqual(accepted["status"], "done")
+                with TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                    # D: employee profile + switch + api key tiers + broadcast
+                    put = client.put("/api/accounts/muse-b/employee",
+                                     json={"handle": "scriptwriter", "identity": "Penulis"})
+                    self.assertEqual(put.status_code, 200, put.text)
+                    switched = client.post("/api/employees/muse-b/switch/muse-a")
+                    self.assertEqual(switched.json()["employee"]["account_id"], "muse-a")
+                    key = client.post("/api/api-keys", json={"name": "claude", "tier": "generate"}).json()
+                    self.assertTrue(key["key"].startswith("msk_"))
+                    self.assertEqual(client.get("/v1/employees").status_code, 401)
+                    ok = client.get("/v1/employees", headers={"x-api-key": key["key"]})
+                    self.assertEqual(ok.status_code, 200)
+                    assigned = client.post("/v1/tasks", headers={"x-api-key": key["key"]},
+                                           json={"title": "Tugas API", "assignee_id": "muse-b"})
+                    self.assertEqual(assigned.status_code, 200, assigned.text)
+                    self.assertGreaterEqual(client.post("/api/broadcast",
+                                                        json={"title": "Halo semua",
+                                                              "assignee_id": "x"}).json()["sent"], 1)
+                    # E: kill switch + approval history + health
+                    self.assertTrue(client.post("/api/approvals/kill-switch",
+                                                json={"org_role": "on"}).json()["kill_switch"])
+                    hist = client.get("/api/approvals/history").json()
+                    self.assertTrue(hist["kill_switch"])
+                    health = client.get("/api/employees").json()["health"]
+                    self.assertEqual(len(health), 2)
+                # E: circuit breaker after 3 busy failures
+                with db.get_db() as conn:
+                    for _ in range(3):
+                        db.note_account_result(conn, "muse-b", False, "busy")
+                    acct = db.get_account(conn, "muse-b")
+                self.assertTrue(acct["cooldown_until"])
+                await hub.aclose()
+
+
+class PaketCDEAuditTests(unittest.TestCase):
+    def test_rework_budget_stuck_and_smart_switch(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "a.db"):
+                db.init_db()
+                hub = MuseHub(Path(td) / "k", client_factory=lambda row, _s: FakeClient(row["name"]))
+                with db.get_db() as conn:
+                    for aid, name in (("muse-a", "A"), ("muse-b", "B")):
+                        cipher = hub.secrets.encrypt("hatch_sess=s", f"acct:{aid}".encode())
+                        db.upsert_account(conn, account_id=aid, name=name, ciphertext=cipher)
+                    rid = db.create_room(conn, "Grup", "group", ["muse-a", "muse-b"])
+                    task = db.create_delegation(conn, rid, "T", "muse-b", "kriteria")
+                    for _ in range(3):
+                        db.attach_delegation_result(conn, "muse-b", "hasil")
+                        task = db.evaluate_delegation(conn, task["id"], "rework", "kurang")
+                    self.assertEqual(task["status"], "stuck")
+                    # quota habis -> Smart Switch melewati akun itu
+                    db.save_quota_snapshot(conn, "muse-b",
+                                           "PLAN: Free\nWEEKLY_USED_PCT: 100\nWEEKLY_RESET: Dec 21")
+                    self.assertIsNone(db.best_karyawan(conn, exclude_id="muse-a"))
+                    # api key tier: read tidak cukup untuk generate
+                    key = db.create_api_key(conn, "ro", "read")
+                    self.assertIsNotNone(db.verify_api_key(conn, key["key"], "read"))
+                    self.assertIsNone(db.verify_api_key(conn, key["key"], "generate"))
+                    self.assertIsNone(db.verify_api_key(conn, "msk_salah", "read"))

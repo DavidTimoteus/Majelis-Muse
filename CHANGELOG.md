@@ -2,6 +2,12 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
+## [Unreleased]
+### Added
+- Paket C closed-loop delegation: task codes, expected-output contract, result returns to review, mandor accept/rework (max 2, then stuck)/reject.
+- Paket D persistent employees (identity/soul/memory/skills, switch account), tiered API keys (read/generate/staff) with /v1 employees+tasks, broadcast.
+- Paket E quota thresholds + Smart Switch routing, per-account circuit breaker cooldown, approval records + auto-allow kill switch, health score with shared-proxy/needs-login flags.
+
 ## [6.0.0] - 2026-12-17
 ### Added
 - AI organization: mandor/karyawan roles per account, mandor-to-karyawan task delegation dispatched to the assignee direct room, Skill Center templates (coding/video/desain/marketing/research/mandor) + Skill Builder custom templates applied to accounts, monitoring dashboard, per-account proxy/VPN test, Account Creator wizard (owner signup + cookie import), developer tools panel, usage panel split into `static/usage.js`, pinned `requirements.lock`.
