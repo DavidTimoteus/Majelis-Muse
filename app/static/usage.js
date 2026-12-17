@@ -83,12 +83,30 @@ export function attachUsage(AppClass) {
             }
             return;
         }
-        const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
-            method: "POST", body: JSON.stringify({ action }),
-        });
-        this.closeDrawer();
-        await this.loadRooms();
-        await this.selectRoom(r.room_id);
+        const box = document.getElementById("usagePanel");
+        box.replaceChildren(this.el("p", "muted", "Sinkron kuota langsung dari muse.ai (tanpa pesan ke agent)..."));
+        try {
+            await this.api(`/api/accounts/${encodeURIComponent(account.id)}/quota-sync`,
+                           { method: "POST" });
+            await this.loadUsage();
+        } catch (err) {
+            const card = this.el("div", "usage-card");
+            card.append(this.el("strong", "", `${account.name} — kuota langsung belum terbaca`));
+            card.append(this.el("p", "muted",
+                "Endpoint kuota muse.ai belum menjawab untuk akun ini. " +
+                "Tidak ada pesan yang dikirim ke agent dan tidak ada token terpakai."));
+            const btn = this.el("button", "btn btn-ghost", "Minta agent laporkan (pakai token)");
+            btn.addEventListener("click", async () => {
+                const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
+                    method: "POST", body: JSON.stringify({ action: "quota" }),
+                });
+                this.closeDrawer();
+                await this.loadRooms();
+                await this.selectRoom(r.room_id);
+            });
+            card.append(btn);
+            box.replaceChildren(card);
+        }
     }
     });
 }
