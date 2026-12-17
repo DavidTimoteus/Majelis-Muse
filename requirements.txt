@@ -1,6 +1,6 @@
 cryptography>=44.0.0,<52
 curl_cffi>=0.10.0,<0.18
-fastapi>=0.115.0,<1
+fastapi>=0.168.0,<1
 protobuf>=5.29.0,<8
 pydantic>=2.10.0,<3
 python-multipart>=0.0.20,<0.1
