@@ -284,7 +284,7 @@ class ApiSecurityAndUiTests(unittest.TestCase):
     def test_full_v5_api_edit_tasks_artifacts_reset_export(self):
         with TestClient(main.app, base_url='http://127.0.0.1:8765') as client:
             h = client.get("/health")
-            self.assertEqual(h.json()["version"], "6.4.0")
+            self.assertEqual(h.json()["version"], "6.5.0")
             self.assertEqual(h.headers["x-content-type-options"], "nosniff")
             self.assertEqual(h.headers["x-frame-options"], "DENY")
 
@@ -372,6 +372,8 @@ class ApiSecurityAndUiTests(unittest.TestCase):
         self.assertIn("studio-floor", html)
         self.assertIn("member-strip", html)
         self.assertIn("deskUsagePanel", html)
+        self.assertIn("roomMoreMenu", html)
+        self.assertIn("modeSelect", html)
         self.assertIn("taskList", html)
         self.assertIn("artifactList", html)
         self.assertIn("unlockModal", html)

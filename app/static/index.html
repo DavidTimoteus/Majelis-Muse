@@ -14,6 +14,7 @@
 <body>
 <div class="ambient-bg" aria-hidden="true"></div>
 <div id="railBackdrop" class="drawer-backdrop" hidden></div>
+<div id="deskBackdrop" class="drawer-backdrop" hidden></div>
 
 <div class="studio-shell">
     <!-- Left Navigation Rail -->
@@ -23,16 +24,14 @@
                 <div class="brand-badge" aria-hidden="true">M</div>
                 <div>
                     <strong>Majelis Muse</strong>
-                    <small class="mono">STUDIO v6.4</small>
+                    <small class="mono">STUDIO v6.5</small>
                 </div>
             </div>
             <div class="rail-actions">
                 <button id="themeToggleBtn" class="icon-btn" type="button" title="Ganti suasana Daylight / Twilight" aria-label="Ganti tema studio">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
                 </button>
-                <button id="newRoomBtn" class="icon-btn primary-tint" type="button" title="Buat Ruang Kerja Baru" aria-label="Buat Ruang Kerja Baru">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
-                </button>
+                <button id="sidebarCollapseBtn" class="icon-btn desktop-only" type="button" title="Ciutkan sidebar" aria-label="Ciutkan sidebar">⇤</button>
             </div>
         </header>
 
@@ -40,7 +39,13 @@
             <input id="roomSearch" type="search" placeholder="Cari ruang kerja…" aria-label="Cari ruang kerja">
         </div>
 
-        <div class="rail-section-row"><span class="rail-section-label">RUANG KERJA</span><button id="diskusiBtn" class="text-action" type="button" title="Ruang diskusi khusus antar agent: semua agen, mode Majelis 3 fase">💬 Diskusi Antar Agent</button></div>
+        <div class="rail-section-row">
+            <span class="rail-section-label">RUANG KERJA</span>
+            <div class="rail-sec-acts">
+                <button id="diskusiBtn" class="text-action" type="button" title="Buka ruang diskusi khusus antar agent (Majelis 3 fase)">💬 Diskusi</button>
+                <button id="newRoomBtn" class="text-action primary-link" type="button" title="Buat Ruang Kerja Baru">+ Baru</button>
+            </div>
+        </div>
         <nav id="roomList" class="room-list" aria-label="Daftar Ruang Kerja"></nav>
 
         <div class="rail-section-row">
@@ -50,7 +55,7 @@
         <div id="sidebarAgents" class="sidebar-agents"></div>
 
         <footer class="rail-foot">
-            <button id="statusBtn" class="status-pill" type="button" aria-label="Status agen muse.ai dan pengaturan studio">
+            <button id="statusBtn" class="status-pill" type="button" aria-label="Status agen muse.ai dan pengaturan keamanan studio">
                 <span id="statusDot" class="status-dot"></span>
                 <span id="statusText">Memuat agen muse.ai…</span>
             </button>
@@ -61,6 +66,7 @@
     <main class="stage">
         <!-- Empty Welcome Studio -->
         <section id="emptyState" class="empty-stage">
+            <button id="emptyMobileRailBtn" class="btn soft sm mobile-only empty-menu-btn" type="button" aria-label="Buka daftar ruang">☰ Ruang &amp; Agen</button>
             <div class="welcome-glass glass">
                 <div id="welcomeMascots" class="welcome-mascots"></div>
                 <span class="pill-eyebrow mono">100% NATIVE MUSE.AI WORKSPACE</span>
@@ -77,26 +83,34 @@
         <section id="workspaceView" class="workspace-view" hidden>
             <header class="room-topbar glass">
                 <div class="room-topbar-left">
-                    <button id="sidebarToggleBtn" class="icon-btn" type="button" aria-label="Tutup/buka sidebar" title="Tutup/buka sidebar">⇤</button>
+                    <button id="sidebarExpandBtn" class="icon-btn expand-rail-btn desktop-only" type="button" aria-label="Buka sidebar" title="Buka sidebar">⇥</button>
                     <button id="mobileRailBtn" class="icon-btn mobile-only" type="button" aria-label="Buka daftar ruang">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
                     </button>
-                    <h1 id="roomTitle">—</h1>
-                    <span id="roomMeta" class="mono room-meta-tag">—</span>
+                    <div class="room-title-wrap">
+                        <h1 id="roomTitle">—</h1>
+                        <span id="roomMeta" class="mono room-meta-tag">—</span>
+                    </div>
                 </div>
                 <div class="room-topbar-right">
                     <span id="liveActivityPill" class="live-pill" hidden>Agen bekerja…</span>
-                    <button id="exportRoomBtn" class="btn soft sm" type="button" title="Unduh riwayat ruang sebagai Markdown">Ekspor .md</button>
-                    <button id="resetSessionsBtn" class="btn soft sm" type="button" title="Mulai thread memori VM Muse baru di ruang ini">Reset VM</button>
                     <button id="toggleDeskBtn" class="btn soft sm" type="button" aria-pressed="true">Meja Kerja</button>
-                    <button id="deleteRoomTopBtn" class="btn danger sm" type="button" title="Hapus ruang kerja ini beserta riwayatnya">Hapus Ruang</button>
-                    <button id="roomSettingsBtn" class="icon-btn" type="button" title="Pengaturan Ruang" aria-label="Pengaturan Ruang">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
-                    </button>
+                    <div class="popover-wrap">
+                        <button id="roomMoreBtn" class="icon-btn" type="button" title="Menu Ruang Kerja" aria-label="Menu Ruang Kerja" aria-haspopup="menu" aria-expanded="false">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
+                        </button>
+                        <div id="roomMoreMenu" class="popover-menu glass" role="menu" hidden>
+                            <button id="roomSettingsBtn" class="popover-item" type="button" role="menuitem">Atur Ruang &amp; Urutan Estafet</button>
+                            <button id="resetSessionsBtn" class="popover-item" type="button" role="menuitem">Reset Sesi Memori VM</button>
+                            <button id="exportRoomBtn" class="popover-item" type="button" role="menuitem">Ekspor Riwayat (.md)</button>
+                            <div class="popover-sep" role="separator"></div>
+                            <button id="deleteRoomTopBtn" class="popover-item danger" type="button" role="menuitem">Hapus Ruang Ini</button>
+                        </div>
+                    </div>
                 </div>
             </header>
 
-            <!-- Compact 1-line Room Member Strip (replaces bulky Studio Floor) -->
+            <!-- Compact 1-line Room Member Strip -->
             <section class="studio-floor member-strip glass" aria-label="Anggota Ruang Kerja">
                 <div id="deskStage" class="member-strip-row"></div>
                 <div class="floor-badges">
@@ -111,15 +125,6 @@
                     <div id="messageList" class="messages" role="log" aria-live="polite"></div>
 
                     <form id="composer" class="composer">
-                        <div id="modeBar" class="mode-bar" hidden>
-                            <span class="mode-caption mono">ALUR:</span>
-                            <button type="button" class="mode-chip" data-mode="majelis" aria-pressed="false">Majelis 3 Fase</button>
-                            <button type="button" class="mode-chip" data-mode="discuss" aria-pressed="false">Rapat Diskusi 2x</button>
-                            <button type="button" class="mode-chip" data-mode="relay" aria-pressed="false">Estafet Relay</button>
-                            <button type="button" class="mode-chip" data-mode="all" aria-pressed="false">Giliran 1x</button>
-                            <button type="button" class="mode-chip" data-mode="none" aria-pressed="false">Manual @tag</button>
-                        </div>
-                        <p id="composerEstimate" class="muted" hidden></p>
                         <div id="mentionMenu" class="mention-menu glass" hidden></div>
                         <div id="attachTray" class="attach-tray" hidden></div>
                         <div class="composer-box">
@@ -127,7 +132,7 @@
                             <button id="attachBtn" class="icon-btn" type="button" title="Lampirkan gambar / dokumen ke VM Muse" aria-label="Lampirkan file">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                             </button>
-                            <textarea id="composerInput" rows="1" maxlength="12000" placeholder="Beri arahan ke ruang kerja… (@nama untuk panggil agen tertentu, Enter kirim)"></textarea>
+                            <textarea id="composerInput" rows="1" maxlength="12000" placeholder="Beri arahan ke ruang kerja… (@nama untuk panggil agen, Enter kirim)"></textarea>
                             <button id="stopBtn" class="icon-btn danger" type="button" title="Hentikan giliran" aria-label="Hentikan giliran" hidden>
                                 <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
                             </button>
@@ -135,12 +140,27 @@
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
                             </button>
                         </div>
+                        <div id="modeBar" class="composer-meta-row" hidden>
+                            <label class="sr-only" for="modeSelect">Alur kolaborasi</label>
+                            <select id="modeSelect" class="mode-pill-select" aria-label="Alur kolaborasi ruang">
+                                <option value="majelis">Alur: Majelis 3 Fase</option>
+                                <option value="discuss">Alur: Rapat Diskusi 2x</option>
+                                <option value="relay">Alur: Estafet Relay</option>
+                                <option value="all">Alur: Giliran 1x</option>
+                                <option value="none">Alur: Manual @tag</option>
+                            </select>
+                            <p id="composerEstimate" class="muted composer-est" hidden></p>
+                        </div>
                         <p id="composerError" class="error-line" role="alert"></p>
                     </form>
                 </section>
 
-                <!-- Collapsible Workspace Desk (Brief, Tasks, Artifacts, Shared Files, Schedules) -->
+                <!-- Collapsible Workspace Desk (Brief, Kuota, Artefak, File) -->
                 <aside id="workspaceDesk" class="desk-panel glass" aria-label="Meja Workspace">
+                    <div class="desk-sheet-head">
+                        <strong>Meja Kerja</strong>
+                        <button id="closeDeskBtn" class="icon-btn" type="button" aria-label="Tutup Meja Kerja">✕</button>
+                    </div>
                     <div class="desk-tabs" role="tablist">
                         <button type="button" class="desk-tab active" data-desk-tab="deskWork" role="tab" aria-selected="true">Brief</button>
                         <button type="button" class="desk-tab" data-desk-tab="deskQuota" role="tab" aria-selected="false">Kuota</button>
@@ -256,14 +276,17 @@
 
         <div class="drawer-divider"></div>
         <h3 class="sub-heading">Organisasi AI</h3>
-        <p class="muted">Mandor membagi tugas, Skill Center template keahlian, Dashboard pantau akun dan tugas.</p>
+        <span class="org-group-label mono">OPERASIONAL</span>
         <div class="org-grid">
             <button id="dashboardBtn" class="btn soft sm" type="button">Dashboard</button>
+            <button id="employeesBtn" class="btn soft sm" type="button">Karyawan</button>
             <button id="skillCenterBtn" class="btn soft sm" type="button">Skill Center</button>
-            <button id="accountCreatorBtn" class="btn soft sm" type="button">Account Creator</button>
-            <button id="devToolsBtn" class="btn soft sm" type="button">Developer Tools</button>
-            <button id="employeesBtn" class="btn soft sm" type="button">Karyawan + Health</button>
-            <button id="approvalsBtn" class="btn soft sm" type="button">Riwayat Approval</button>
+        </div>
+        <span class="org-group-label mono">ADMINISTRASI</span>
+        <div class="org-grid">
+            <button id="approvalsBtn" class="btn soft sm" type="button">Approval</button>
+            <button id="accountCreatorBtn" class="btn soft sm" type="button">Buat Akun</button>
+            <button id="devToolsBtn" class="btn soft sm" type="button">Dev Tools</button>
         </div>
         <div id="orgPanel" class="agent-cards"></div>
 

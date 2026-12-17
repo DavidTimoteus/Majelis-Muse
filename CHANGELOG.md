@@ -2,6 +2,16 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
+## [6.5.0] - 2026-12-17
+### Changed
+- **Button Placement & Spatial Ergonomics (Law of Proximity)**:
+  - Removed destructive `Hapus Ruang` from top-right topbar; added contextual per-room hover actions (`⚙` Settings & `🗑` Delete) directly beside each room in the left sidebar `RUANG KERJA` list, plus a clean topbar `⋯` popover menu (*Atur Ruang*, *Reset VM*, *Ekspor .md*, *Hapus Ruang*).
+  - Simplified active room topbar right side to 2 controls (`Meja Kerja` + `⋯`), moved sidebar collapse `⇤` into sidebar header (with expand `⇥` appearing only when collapsed), and grouped `+ Baru` + `💬 Diskusi` right on the `RUANG KERJA` header.
+  - Simplified Agent Cards in Drawer to `Edit`, `Uji VM`, and a `⋯` popover (*Wake VM*, *Tes Proxy*, *Hapus Agen*); grouped Organization buttons into *Operasional* and *Administrasi*; routed footer `#statusBtn` to the `Keamanan` drawer tab.
+  - **Composer Alur Varian 1**: Replaced the 5-button chip row with a compact 1-pill `#modeSelect` dropdown next to the composer estimate.
+### Fixed
+- **Zero-Overflow Responsive Consolidation (`styles.css`)**: Merged duplicate media queries, removed ~80 lines of dead Studio Floor CSS, fixed desktop `#mobileRailBtn` leakage, fixed `≤820px` drawer right-edge clipping, added mobile welcome menu button, upgraded tablet/mobile Meja Kerja sheet with backdrop + close `✕`, made Markdown tables horizontally scrollable inside chat bubbles, and raised sidebar agent quota pane height (`36vh`).
+
 ## [6.4.0] - 2026-12-17
 ### Changed
 - **Compact Member Strip (Replaces Bulky Studio Floor)**: Replaced the tall Studio Floor card with a 1-line member roster strip (`member-strip`), freeing ~180px of vertical chat space while keeping 1-click `@tag`, live thinking/typing state, round badge, and relay banner.

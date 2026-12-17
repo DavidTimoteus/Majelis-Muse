@@ -222,9 +222,9 @@ class MuseStudioApp {
 
     bindEvents() {
         document.getElementById("themeToggleBtn").addEventListener("click", () => this.toggleTheme());
-        document.getElementById("openAgentsBtn").addEventListener("click", () => this.openDrawer());
-        document.getElementById("statusBtn").addEventListener("click", () => this.openDrawer());
-        document.getElementById("heroAddAgentBtn").addEventListener("click", () => this.openDrawer());
+        document.getElementById("openAgentsBtn").addEventListener("click", () => this.openDrawer("agen"));
+        document.getElementById("statusBtn").addEventListener("click", () => this.openDrawer("keamanan"));
+        document.getElementById("heroAddAgentBtn").addEventListener("click", () => this.openDrawer("agen"));
         document.getElementById("closeAgentsBtn").addEventListener("click", () => this.closeDrawer());
         document.getElementById("refreshUsageBtn").addEventListener("click", () => this.loadUsage());
         document.getElementById("dashboardBtn").addEventListener("click", () => this.loadDashboard());
@@ -238,27 +238,36 @@ class MuseStudioApp {
         document.getElementById("cancelEditAgentBtn").addEventListener("click", () => this.resetAgentForm());
 
         document.getElementById("mobileRailBtn").addEventListener("click", () => this.toggleMobileRail(true));
-        document.getElementById("sidebarToggleBtn")?.addEventListener("click", (e) => {
-            const shell = document.querySelector(".studio-shell");
-            const collapsed = shell.classList.toggle("rail-collapsed");
-            e.currentTarget.textContent = collapsed ? "⇥" : "⇤";
+        document.getElementById("emptyMobileRailBtn")?.addEventListener("click", () => this.toggleMobileRail(true));
+        document.getElementById("sidebarCollapseBtn")?.addEventListener("click", () => {
+            document.querySelector(".studio-shell").classList.add("rail-collapsed");
+        });
+        document.getElementById("sidebarExpandBtn")?.addEventListener("click", () => {
+            document.querySelector(".studio-shell").classList.remove("rail-collapsed");
         });
         document.getElementById("deskRefreshUsageBtn")?.addEventListener("click", () => this.loadUsage(false));
         document.getElementById("railBackdrop").addEventListener("click", () => this.toggleMobileRail(false));
+        document.getElementById("deskBackdrop")?.addEventListener("click", () => this.setDeskOpen(false));
+        document.getElementById("closeDeskBtn")?.addEventListener("click", () => this.setDeskOpen(false));
 
         document.getElementById("newRoomBtn").addEventListener("click", () => this.openNewRoom());
         document.getElementById("diskusiBtn").addEventListener("click", () => this.openDiskusiRoom());
         document.getElementById("heroNewRoomBtn").addEventListener("click", () => this.openNewRoom());
-        document.getElementById("roomSettingsBtn").addEventListener("click", () => this.openRoomSettings());
-        document.getElementById("exportRoomBtn").addEventListener("click", () => this.exportRoomMarkdown());
-        document.getElementById("resetSessionsBtn").addEventListener("click", () => this.resetRoomSessions());
-        document.getElementById("toggleDeskBtn").addEventListener("click", (e) => {
-            const desk = document.getElementById("workspaceDesk");
-            let open;
-            if (window.innerWidth <= 1120) open = desk.classList.toggle("force-open");
-            else { desk.hidden = !desk.hidden; open = !desk.hidden; }
-            e.currentTarget.setAttribute("aria-pressed", String(open));
+        document.getElementById("roomMoreBtn")?.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const menu = document.getElementById("roomMoreMenu");
+            const next = !menu.hidden;
+            this.closeAllPopovers();
+            menu.hidden = next;
+            e.currentTarget.setAttribute("aria-expanded", String(!next));
         });
+        document.addEventListener("click", (e) => {
+            if (!e.target.closest(".popover-wrap")) this.closeAllPopovers();
+        });
+        document.getElementById("roomSettingsBtn").addEventListener("click", () => { this.closeAllPopovers(); this.openRoomSettings(); });
+        document.getElementById("exportRoomBtn").addEventListener("click", () => { this.closeAllPopovers(); this.exportRoomMarkdown(); });
+        document.getElementById("resetSessionsBtn").addEventListener("click", () => { this.closeAllPopovers(); this.resetRoomSessions(); });
+        document.getElementById("toggleDeskBtn").addEventListener("click", () => this.toggleDeskPanel());
         document.getElementById("roomSearch").addEventListener("input", () => this.renderRooms());
 
         document.querySelectorAll("[data-close]").forEach((btn) => {
@@ -278,7 +287,9 @@ class MuseStudioApp {
                 return;
             }
             if (e.key !== "Escape") return;
+            this.closeAllPopovers();
             if (!document.getElementById("agentsDrawer").hidden) { this.closeDrawer(); return; }
+            if (document.getElementById("workspaceDesk").classList.contains("force-open")) { this.setDeskOpen(false); return; }
             this.toggleMobileRail(false);
             for (const id of ["newRoomModal", "roomSettingsModal"]) this.closeModal(id);
         });
@@ -312,7 +323,7 @@ class MuseStudioApp {
         document.getElementById("createRoomBtn").addEventListener("click", () => this.createRoom());
         document.getElementById("saveRoomBtn").addEventListener("click", () => this.saveRoomSettings());
         document.getElementById("deleteRoomBtn").addEventListener("click", () => this.deleteRoom());
-        document.getElementById("deleteRoomTopBtn").addEventListener("click", () => this.deleteRoom());
+        document.getElementById("deleteRoomTopBtn").addEventListener("click", () => { this.closeAllPopovers(); this.deleteRoom(); });
         document.getElementById("saveBriefBtn").addEventListener("click", () => this.saveBrief());
         document.getElementById("addTaskBtn").addEventListener("click", () => this.addTask());
         document.getElementById("saveSchedBtn").addEventListener("click", () => this.saveSchedule());
@@ -338,9 +349,32 @@ class MuseStudioApp {
             e.target.value = "";
         });
         document.getElementById("stopBtn").addEventListener("click", () => this.stopRoom());
-        document.querySelectorAll(".mode-chip").forEach((chip) => {
-            chip.addEventListener("click", () => this.setQuickMode(chip.dataset.mode));
-        });
+        document.getElementById("modeSelect")?.addEventListener("change", (e) => this.setQuickMode(e.target.value));
+    }
+
+    closeAllPopovers() {
+        document.querySelectorAll(".popover-menu").forEach((m) => { m.hidden = true; });
+        document.querySelectorAll("[aria-haspopup='menu']").forEach((b) => b.setAttribute("aria-expanded", "false"));
+    }
+
+    setDeskOpen(open) {
+        const desk = document.getElementById("workspaceDesk");
+        const bd = document.getElementById("deskBackdrop");
+        const btn = document.getElementById("toggleDeskBtn");
+        if (window.innerWidth <= 1120) {
+            desk.classList.toggle("force-open", open);
+            if (bd) bd.hidden = !open;
+        } else {
+            desk.hidden = !open;
+            if (bd) bd.hidden = true;
+        }
+        btn?.setAttribute("aria-pressed", String(open));
+    }
+
+    toggleDeskPanel() {
+        const desk = document.getElementById("workspaceDesk");
+        const currentlyOpen = window.innerWidth <= 1120 ? desk.classList.contains("force-open") : !desk.hidden;
+        this.setDeskOpen(!currentlyOpen);
     }
 
     toggleMobileRail(open) {
@@ -397,10 +431,12 @@ class MuseStudioApp {
         }
     }
 
-    openDrawer() {
+    openDrawer(tab = "agen") {
         this._lastFocus = document.activeElement;
         document.getElementById("drawerStatus").textContent = "";
         this.setupDrawerTabs();
+        const body = document.querySelector(".drawer-body");
+        if (body) this.applyDrawerSectionTab(body, tab);
         this.renderAgentCards();
         this.loadUsage();
         this.loadProxies();
@@ -576,6 +612,62 @@ class MuseStudioApp {
         document.getElementById("saveCookieBtn").textContent = "Simpan & Tempatkan di Studio";
     }
 
+    buildAgentMoreMenu(a) {
+        const wrap = this.el("div", "popover-wrap");
+        const moreBtn = this.el("button", "icon-btn", "⋯");
+        moreBtn.type = "button";
+        moreBtn.title = `Aksi lain untuk ${a.name}`;
+        moreBtn.setAttribute("aria-haspopup", "menu");
+        moreBtn.setAttribute("aria-expanded", "false");
+
+        const menu = this.el("div", "popover-menu glass");
+        menu.setAttribute("role", "menu");
+        menu.hidden = true;
+
+        const wakeItem = this.el("button", "popover-item", "Bangunkan VM (Wake)");
+        wakeItem.type = "button";
+        wakeItem.addEventListener("click", async () => {
+            this.closeAllPopovers();
+            const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/wake`, { method: "POST" });
+            this.setDrawerStatus(r.detail, !r.ok);
+        });
+
+        const proxyItem = this.el("button", "popover-item", a.proxy_url ? "Tes Rute Proxy" : "Atur Proxy…");
+        proxyItem.type = "button";
+        proxyItem.addEventListener("click", async () => {
+            this.closeAllPopovers();
+            if (!a.proxy_url) { this.startEditAccount(a); return; }
+            this.setDrawerStatus(`Menguji proxy ${a.name}…`);
+            try {
+                const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/proxy-test`, { method: "POST" });
+                this.setDrawerStatus(`${a.name} proxy: ${r.ok ? "OK" : (r.detail || "gagal")}`, !r.ok);
+            } catch (err) {
+                this.setDrawerStatus(`${a.name} proxy gagal: ${err.message}`, true);
+            }
+        });
+
+        const delItem = this.el("button", "popover-item danger", "Hapus Agen");
+        delItem.type = "button";
+        delItem.addEventListener("click", async () => {
+            this.closeAllPopovers();
+            if (!window.confirm(`Hapus agen ${a.name}?`)) return;
+            await this.api(`/api/accounts/${encodeURIComponent(a.id)}`, { method: "DELETE" });
+            if (this.editingAccountId === a.id) this.resetAgentForm();
+            await Promise.all([this.loadAccounts(), this.loadRooms()]);
+        });
+
+        menu.append(wakeItem, proxyItem, this.el("div", "popover-sep"), delItem);
+        moreBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const next = !menu.hidden;
+            this.closeAllPopovers();
+            menu.hidden = next;
+            moreBtn.setAttribute("aria-expanded", String(!next));
+        });
+        wrap.append(moreBtn, menu);
+        return wrap;
+    }
+
     renderAgentCards() {
         const box = document.getElementById("agentCards");
         box.replaceChildren();
@@ -611,38 +703,7 @@ class MuseStudioApp {
                 await this.loadAccounts();
             });
 
-            const wakeBtn = this.el("button", "btn soft sm", "Wake");
-            wakeBtn.type = "button";
-            wakeBtn.addEventListener("click", async () => {
-                const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/wake`, { method: "POST" });
-                this.setDrawerStatus(r.detail, !r.ok);
-            });
-
-            const delBtn = this.el("button", "btn danger sm", "Hapus");
-            delBtn.type = "button";
-            delBtn.addEventListener("click", async () => {
-                if (!window.confirm(`Hapus agen ${a.name}?`)) return;
-                await this.api(`/api/accounts/${encodeURIComponent(a.id)}`, { method: "DELETE" });
-                if (this.editingAccountId === a.id) this.resetAgentForm();
-                await Promise.all([this.loadAccounts(), this.loadRooms()]);
-            });
-
-            const proxyBtn = this.el("button", "btn soft sm", a.proxy_url ? "Tes Proxy" : "Proxy: -");
-            proxyBtn.type = "button";
-            proxyBtn.title = a.proxy_url ? "Tes rute proxy akun ini ke muse.ai" : "Proxy belum diatur; klik Edit untuk mengisi";
-            proxyBtn.addEventListener("click", async () => {
-                if (!a.proxy_url) { this.startEditAccount(a); return; }
-                proxyBtn.textContent = "…";
-                try {
-                    const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/proxy-test`, { method: "POST" });
-                    this.setDrawerStatus(`${a.name} proxy: ${r.ok ? "OK" : (r.detail || "gagal")}`, !r.ok);
-                    proxyBtn.textContent = r.ok ? "Proxy OK" : "Proxy Gagal";
-                } catch (err) {
-                    this.setDrawerStatus(`${a.name} proxy gagal: ${err.message}`, true);
-                    proxyBtn.textContent = "Proxy Gagal";
-                }
-            });
-            acts.append(editBtn, testBtn, wakeBtn, proxyBtn, delBtn);
+            acts.append(editBtn, testBtn, this.buildAgentMoreMenu(a));
             const featOut = this.el("div", "agent-feature-out");
             featOut.hidden = true;
             const featRow = this.el("div", "row-gap");
@@ -765,12 +826,13 @@ class MuseStudioApp {
         list.replaceChildren();
         const filtered = this.rooms.filter((r) => !q || r.name.toLowerCase().includes(q));
         if (!filtered.length) {
-            list.append(this.el("p", "muted", "Belum ada ruang kerja. Klik + di atas."));
+            list.append(this.el("p", "muted", "Belum ada ruang kerja. Klik + Baru di atas."));
             return;
         }
         filtered.forEach((r, idx) => {
             const active = r.id === this.currentRoomId;
-            const btn = this.el("button", `room-item${active ? " active" : ""}`);
+            const row = this.el("div", `room-row${active ? " active" : ""}`);
+            const btn = this.el("button", "room-item");
             btn.type = "button";
             if (active) btn.setAttribute("aria-current", "true");
             const badge = this.el("div", "room-badge-icon", r.kind === "group" ? `${r.members.length}M` : r.name.slice(0, 2).toUpperCase());
@@ -786,7 +848,29 @@ class MuseStudioApp {
                 this.toggleMobileRail(false);
                 this.selectRoom(r.id);
             });
-            list.append(btn);
+
+            const hoverActs = this.el("div", "room-hover-acts");
+            const cfgBtn = this.el("button", "room-act-icon", "⚙");
+            cfgBtn.type = "button";
+            cfgBtn.title = `Atur ruang ${r.name}`;
+            cfgBtn.setAttribute("aria-label", cfgBtn.title);
+            cfgBtn.addEventListener("click", async (e) => {
+                e.stopPropagation();
+                if (this.currentRoomId !== r.id) await this.selectRoom(r.id);
+                this.openRoomSettings();
+            });
+            const delBtn = this.el("button", "room-act-icon danger", "🗑");
+            delBtn.type = "button";
+            delBtn.title = `Hapus ruang ${r.name}`;
+            delBtn.setAttribute("aria-label", delBtn.title);
+            delBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                this.deleteRoom(r.id, r.name);
+            });
+            hoverActs.append(cfgBtn, delBtn);
+
+            row.append(btn, hoverActs);
+            list.append(row);
         });
     }
 
@@ -819,11 +903,8 @@ class MuseStudioApp {
             : `${room.members.length} AGEN MUSE · ${MODE_LABELS[room.auto_mode] || room.auto_mode}`;
         const bar = document.getElementById("modeBar");
         bar.hidden = room.kind !== "group";
-        bar.querySelectorAll(".mode-chip").forEach((c) => {
-            const on = c.dataset.mode === room.auto_mode;
-            c.classList.toggle("active", on);
-            c.setAttribute("aria-pressed", String(on));
-        });
+        const modeSel = document.getElementById("modeSelect");
+        if (modeSel) modeSel.value = room.auto_mode || "discuss";
         const estEl = document.getElementById("composerEstimate");
         if (estEl) {
             const show = room.auto_mode === "majelis" && room.kind === "group";
@@ -1049,16 +1130,22 @@ class MuseStudioApp {
         this.renderStudioFloor();
     }
 
-    async deleteRoom() {
-        if (!window.confirm("Hapus ruang kerja beserta riwayatnya?")) return;
-        await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}`, { method: "DELETE" });
+    async deleteRoom(targetId = null, targetName = "") {
+        const rid = targetId || this.currentRoomId;
+        if (!rid) return;
+        const label = targetName ? ` "${targetName}"` : "";
+        if (!window.confirm(`Hapus ruang kerja${label} beserta seluruh riwayatnya?`)) return;
+        await this.api(`/api/rooms/${encodeURIComponent(rid)}`, { method: "DELETE" });
         this.closeModal("roomSettingsModal");
-        this.currentRoomId = null;
+        const deletedCurrent = rid === this.currentRoomId;
+        if (deletedCurrent) this.currentRoomId = null;
         await this.loadRooms();
-        if (this.rooms.length) await this.selectRoom(this.rooms[0].id);
-        else {
-            document.getElementById("workspaceView").hidden = true;
-            document.getElementById("emptyState").hidden = false;
+        if (deletedCurrent) {
+            if (this.rooms.length) await this.selectRoom(this.rooms[0].id);
+            else {
+                document.getElementById("workspaceView").hidden = true;
+                document.getElementById("emptyState").hidden = false;
+            }
         }
     }
 
