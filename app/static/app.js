@@ -555,8 +555,9 @@ class MuseStudioApp {
                 b.addEventListener("click", () => this.runFeature(a, action));
                 featRow.append(b);
             }
-            card.append(featRow);
-            card.append(left, acts);
+            const topRow = this.el("div", "agent-card-top");
+            topRow.append(left, acts);
+            card.append(topRow, featRow);
             box.append(card);
         });
     }
