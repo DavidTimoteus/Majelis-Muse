@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Final
 
 MAX_UPLOAD_BYTES: Final[int] = 25 * 1024 * 1024
+MAX_GENERATED_MEDIA_BYTES: Final[int] = 150 * 1024 * 1024
 ALLOWED_EXTENSIONS: Final[frozenset[str]] = frozenset(
     {
         ".png", ".jpg", ".jpeg", ".gif", ".webp",
@@ -39,11 +40,19 @@ class AttachmentStore:
         self.root = root.resolve()
         self.max_bytes = max_bytes
 
-    def save(self, filename: str, data: bytes, mime_type: str | None = None) -> dict:
+    def save(
+        self,
+        filename: str,
+        data: bytes,
+        mime_type: str | None = None,
+        *,
+        max_bytes: int | None = None,
+    ) -> dict:
         if not data:
             raise AttachmentError("File kosong tidak dapat diunggah.")
-        if len(data) > self.max_bytes:
-            mb = self.max_bytes // (1024 * 1024)
+        limit = max_bytes if max_bytes is not None else self.max_bytes
+        if len(data) > limit:
+            mb = limit // (1024 * 1024)
             raise AttachmentError(f"Ukuran file melebihi batas {mb} MB.")
         clean = safe_filename(filename)
         ext = Path(clean).suffix.lower()

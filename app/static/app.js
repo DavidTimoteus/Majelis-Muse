@@ -229,6 +229,8 @@ class MuseStudioApp {
         document.getElementById("refreshUsageBtn").addEventListener("click", () => this.loadUsage());
         document.getElementById("dashboardBtn").addEventListener("click", () => this.loadDashboard());
         document.getElementById("addProxyBtn").addEventListener("click", () => this.addProxy());
+        document.getElementById("importWgBtn")?.addEventListener("click", () => this.importWireGuard());
+        document.getElementById("reloadWgBtn")?.addEventListener("click", () => this.reloadWireGuard());
         document.getElementById("skillCenterBtn").addEventListener("click", () => this.loadSkillCenter());
         document.getElementById("accountCreatorBtn").addEventListener("click", () => this.loadAccountCreator());
         document.getElementById("devToolsBtn").addEventListener("click", () => this.loadDevTools());
@@ -440,6 +442,7 @@ class MuseStudioApp {
         this.renderAgentCards();
         this.loadUsage();
         this.loadProxies();
+        this.loadWireGuard();
         document.getElementById("agentsBackdrop").hidden = false;
         document.getElementById("agentsDrawer").hidden = false;
         document.getElementById("closeAgentsBtn").focus();
@@ -612,6 +615,28 @@ class MuseStudioApp {
         document.getElementById("saveCookieBtn").textContent = "Simpan & Tempatkan di Studio";
     }
 
+    formatProxyTestMsg(name, r) {
+        const ipTag = r.exit_ip ? `IP ${r.exit_ip}${r.country ? ` (${r.country})` : ""} · ${r.latency_ms}ms · ${r.dns_mode}` : "";
+        const advice = r.region_advice ? ` · ⚠ ${r.region_advice}` : "";
+        const warn = r.same_ip_warning ? ` · ⚠ IP sama dengan: ${(r.shared_with || []).join(", ")}` : "";
+        return r.ok
+            ? `${name} proxy OK · ${ipTag} · wss:// ter-proxy${advice}${warn}`
+            : `${name} proxy gagal${ipTag ? ` (${ipTag})` : ""}: ${r.detail || "gagal"}${advice}`;
+    }
+
+    async runAgentProxyTest(a) {
+        if (!a.proxy_url) { this.startEditAccount(a); return; }
+        this.setDrawerStatus(`Menguji Exit IP & rute proxy ${a.name}…`);
+        try {
+            const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/proxy-test`, { method: "POST" });
+            const isWarn = !r.ok || r.same_ip_warning || r.is_datacenter || !r.rollout_supported;
+            this.setDrawerStatus(this.formatProxyTestMsg(a.name, r), isWarn);
+            await Promise.all([this.loadAccounts(), this.loadProxies()]);
+        } catch (err) {
+            this.setDrawerStatus(`${a.name} proxy gagal: ${err.message}`, true);
+        }
+    }
+
     buildAgentMoreMenu(a) {
         const wrap = this.el("div", "popover-wrap");
         const moreBtn = this.el("button", "icon-btn", "⋯");
@@ -634,23 +659,7 @@ class MuseStudioApp {
 
         const proxyItem = this.el("button", "popover-item", a.proxy_url ? "Tes Rute Proxy" : "Atur Proxy…");
         proxyItem.type = "button";
-        proxyItem.addEventListener("click", async () => {
-            this.closeAllPopovers();
-            if (!a.proxy_url) { this.startEditAccount(a); return; }
-            this.setDrawerStatus(`Menguji Exit IP & rute proxy ${a.name}…`);
-            try {
-                const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/proxy-test`, { method: "POST" });
-                const ipTag = r.exit_ip ? `IP ${r.exit_ip}${r.country ? ` (${r.country})` : ""} · ${r.latency_ms}ms · ${r.dns_mode}` : "";
-                const warn = r.same_ip_warning ? ` ⚠ IP sama dengan: ${(r.shared_with || []).join(", ")}` : "";
-                const msg = r.ok
-                    ? `${a.name} proxy OK · ${ipTag} · wss:// ter-proxy${warn}`
-                    : `${a.name} proxy gagal${ipTag ? ` (${ipTag})` : ""}: ${r.detail || "gagal"}`;
-                this.setDrawerStatus(msg, !r.ok || r.same_ip_warning);
-                await Promise.all([this.loadAccounts(), this.loadProxies()]);
-            } catch (err) {
-                this.setDrawerStatus(`${a.name} proxy gagal: ${err.message}`, true);
-            }
-        });
+        proxyItem.addEventListener("click", () => { this.closeAllPopovers(); this.runAgentProxyTest(a); });
 
         const delItem = this.el("button", "popover-item danger", "Hapus Agen");
         delItem.type = "button";
@@ -1255,13 +1264,72 @@ class MuseStudioApp {
         this.setDrawerStatus(`Mengecek Exit IP ${p.label}…`);
         try {
             const r = await this.api(`/api/proxies/${encodeURIComponent(p.id)}/test`, { method: "POST" });
+            const advice = r.region_advice ? ` · ⚠ ${r.region_advice}` : "";
             const txt = r.ok
-                ? `${p.label}: IP ${r.exit_ip} (${r.country || "?"}) · ${r.latency_ms}ms · ${r.dns_mode}`
+                ? `${p.label}: IP ${r.exit_ip} (${r.country || "?"}) · ${r.latency_ms}ms · ${r.dns_mode}${advice}`
                 : `${p.label} gagal: ${r.error || "tidak terjangkau"}`;
-            this.setDrawerStatus(txt, !r.ok);
+            this.setDrawerStatus(txt, !r.ok || r.is_datacenter || !r.rollout_supported);
             await this.loadProxies();
         } catch (err) {
             this.setDrawerStatus(`Tes ${p.label} gagal: ${err.message}`, true);
+        }
+    }
+
+    buildWgCard(t) {
+        const card = this.el("div", "agent-card");
+        card.append(this.el("strong", "", `${t.label} · ${t.region} · 127.0.0.1:${t.local_port}`));
+        card.append(this.el("small", "muted", `Endpoint: ${t.endpoint} → otomatis masuk Pool Proxy (socks5h)`));
+        const del = this.el("button", "btn danger sm", "Hapus Tunnel");
+        del.type = "button";
+        del.addEventListener("click", async () => {
+            await this.api(`/api/wireguard/${encodeURIComponent(t.id)}`, { method: "DELETE" });
+            await Promise.all([this.loadWireGuard(), this.loadProxies()]);
+        });
+        card.append(del);
+        return card;
+    }
+
+    async loadWireGuard() {
+        const box = document.getElementById("wgPanel");
+        const statusEl = document.getElementById("wgStatusLine");
+        if (!box || !statusEl) return;
+        const data = await this.api("/api/wireguard").catch(() => ({ tunnels: [], bridge: {} }));
+        const b = data.bridge || {};
+        statusEl.textContent = b.running
+            ? `sing-box AKTIF (PID ${b.pid}) · ${b.tunnel_count} tunnel fail-closed`
+            : (b.binary_found
+                ? `sing-box siap (${b.binary_path}) · belum ada tunnel aktif`
+                : "Binary sing-box belum terpasang — taruh sing-box.exe di bin/sing-box.exe lalu klik Reload.");
+        box.replaceChildren();
+        for (const t of data.tunnels || []) box.append(this.buildWgCard(t));
+    }
+
+    async importWireGuard() {
+        const label = (document.getElementById("wgLabel")?.value || "").trim();
+        const region = document.getElementById("wgRegion")?.value || "US";
+        const conf = (document.getElementById("wgConf")?.value || "").trim();
+        if (!label || !conf) { this.setDrawerStatus("Isi label dan tempel konfigurasi .conf WireGuard dulu.", true); return; }
+        try {
+            const r = await this.api("/api/wireguard/import", {
+                method: "POST",
+                body: JSON.stringify({ label, region, conf }),
+            });
+            document.getElementById("wgLabel").value = "";
+            document.getElementById("wgConf").value = "";
+            this.setDrawerStatus(r.bridge?.detail || `Tunnel ${label} aktif di ${r.socks_url}`, !r.bridge?.ok);
+            await Promise.all([this.loadWireGuard(), this.loadProxies()]);
+        } catch (err) {
+            this.setDrawerStatus(`Impor WireGuard gagal: ${err.message}`, true);
+        }
+    }
+
+    async reloadWireGuard() {
+        try {
+            const r = await this.api("/api/wireguard/reload", { method: "POST" });
+            this.setDrawerStatus(r.detail || "Bridge WireGuard dimuat ulang.", !r.ok);
+            await this.loadWireGuard();
+        } catch (err) {
+            this.setDrawerStatus(`Reload sing-box gagal: ${err.message}`, true);
         }
     }
 
@@ -1589,6 +1657,23 @@ class MuseStudioApp {
 
     // ---------- Incremental Safe-DOM Messages, Markdown & Actions ----------
 
+    buildPullMediaBtn(msgId) {
+        const btn = this.el("button", "msg-act-btn", "Tarik Media");
+        btn.type = "button";
+        btn.title = "Tarik video/gambar yang baru selesai dirender di VM Muse tanpa kirim prompt baru";
+        btn.addEventListener("click", async () => {
+            btn.textContent = "Mengecek…";
+            try {
+                const r = await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/messages/${msgId}/pull-media`, { method: "POST" });
+                btn.textContent = r.count ? `+${r.count} Media` : "Belum ada";
+            } catch {
+                btn.textContent = "Gagal";
+            }
+            setTimeout(() => { btn.textContent = "Tarik Media"; }, 2200);
+        });
+        return btn;
+    }
+
     buildMessageActions(m, isUser) {
         const actions = this.el("div", "msg-actions");
         if (m.content) {
@@ -1616,7 +1701,7 @@ class MuseStudioApp {
             retryBtn.addEventListener("click", () => {
                 this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/messages/${m.id}/retry`, { method: "POST" });
             });
-            actions.append(pinBtn, retryBtn);
+            actions.append(pinBtn, this.buildPullMediaBtn(m.id), retryBtn);
         }
         return actions;
     }

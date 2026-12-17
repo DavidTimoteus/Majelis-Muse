@@ -15,10 +15,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app import db
-from app.attachments import AttachmentStore
+from app.attachments import MAX_GENERATED_MEDIA_BYTES, AttachmentStore
 from app.crypto import SecretStore
 from app.events import bus
 from app.muse_client import MuseAccountClient, ReplyResult
+from app.muse_cookies import mask_cookies
+from app.proxy_utils import detect_quota_or_video_limit, is_video_intent
 
 log = logging.getLogger(__name__)
 
@@ -314,6 +316,13 @@ class MuseHub:
             return self.secrets.decrypt(bytes(enc), f"acct-proxy:{aid}".encode("utf-8"))
         return str(account_row.get("proxy_url") or "")
 
+    def _make_cookie_saver(self, account_id: str) -> Callable[[str], None]:
+        def _save(updated_cookie: str) -> None:
+            ct = self.secrets.encrypt(updated_cookie, f"acct:{account_id}".encode("utf-8"))
+            with db.get_db() as conn:
+                db.update_account_secret(conn, account_id, ct, mask_cookies(updated_cookie))
+        return _save
+
     def _get_client(self, account_row: dict) -> Any:
         aid = account_row["id"]
         if aid in self._clients:
@@ -324,7 +333,10 @@ class MuseHub:
             client = self._client_factory(account_row, secret)
         else:
             client = MuseAccountClient(
-                secret, vm_id=account_row.get("vm_id") or "", proxy_url=proxy_url
+                secret,
+                vm_id=account_row.get("vm_id") or "",
+                proxy_url=proxy_url,
+                on_cookie_refresh=self._make_cookie_saver(aid),
             )
         self._clients[aid] = client
         return client
@@ -436,7 +448,7 @@ class MuseHub:
             cookies = self.secrets.decrypt(bytes(acct["encrypted_secret"]),
                                            f"acct:{account_id}".encode("utf-8"))
             quota = await asyncio.to_thread(fetch_usage_direct, cookies,
-                                            proxy_url=acct.get("proxy_url") or "")
+                                            proxy_url=self.resolve_proxy(acct))
         except Exception:
             return None
         if not quota:
@@ -504,7 +516,7 @@ class MuseHub:
         for data, filename in files:
             mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
             try:
-                meta = self.attachment_store.save(filename, data, mime)
+                meta = self.attachment_store.save(filename, data, mime, max_bytes=MAX_GENERATED_MEDIA_BYTES)
             except Exception:
                 continue
             with db.get_db() as conn:
@@ -518,13 +530,18 @@ class MuseHub:
             bus.publish("attachments.changed", {"room_id": room_id})
         return saved
 
-    def _spawn_late_media_watch(self, room_id: str, msg_id: int, client: Any, res: ReplyResult) -> None:
+    def _spawn_late_media_watch(
+        self, room_id: str, msg_id: int, client: Any, res: ReplyResult, *, is_video: bool = False
+    ) -> None:
         if not self.attachment_store or not hasattr(client, "poll_late_media"):
             return
+        win = 300.0 if is_video else 45.0
 
         async def _watch() -> None:
             try:
-                late = await client.poll_late_media(res.session_id, res.baseline_seq, set(res.media_refs))
+                late = await client.poll_late_media(
+                    res.session_id, res.baseline_seq, set(res.media_refs), window_seconds=win
+                )
                 if late:
                     self._save_generated_files(room_id, msg_id, late)
             except Exception:
@@ -533,6 +550,29 @@ class MuseHub:
         task = asyncio.create_task(_watch())
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+
+    def _resolve_msg_media_target(self, room_id: str, msg_id: int) -> tuple[dict, dict, str]:
+        with db.get_db() as conn:
+            msg = db.get_message(conn, msg_id)
+            room = db.get_room(conn, room_id)
+            if not msg or msg["room_id"] != room_id or not room:
+                raise KeyError("Pesan atau ruang tidak ditemukan.")
+            acct = db.get_account(conn, msg.get("sender_id") or "")
+        if not acct:
+            raise KeyError("Akun agen untuk pesan ini tidak ditemukan.")
+        member = next((m for m in room.get("members", []) if m["id"] == acct["id"]), None)
+        return msg, acct, (member or {}).get("muse_session_id") or ""
+
+    async def pull_message_media(self, room_id: str, msg_id: int) -> dict:
+        """Manually fetch pending rendered videos/images from the agent VM without spending tokens."""
+        msg, acct, sid = self._resolve_msg_media_target(room_id, msg_id)
+        client = self._get_client(acct)
+        if not hasattr(client, "fetch_recent_media"):
+            return {"ok": True, "count": 0, "attachments": []}
+        existing = {a.get("filename") for a in (msg.get("attachments") or [])}
+        files = await client.fetch_recent_media(sid)
+        saved = self._save_generated_files(room_id, msg_id, [(d, n) for d, n in files if n not in existing])
+        return {"ok": True, "count": len(saved), "attachments": saved}
 
     def submit_user_message(
         self,
@@ -694,6 +734,109 @@ class MuseHub:
                 attachments=saved_media if saved_media else None,
             )
 
+    def _pick_failover_account(self, failed_account_id: str) -> dict | None:
+        """Pick the healthiest alternate enabled account with highest remaining quota."""
+        with db.get_db() as conn:
+            best = db.best_karyawan(conn, exclude_id=failed_account_id)
+            if best:
+                return db.get_account(conn, best["id"])
+            for h in db.account_health(conn):
+                if h["id"] != failed_account_id and not h["cooldown"] and h["quota_alert"] != "habis":
+                    return db.get_account(conn, h["id"])
+        return None
+
+    async def _try_quota_failover(
+        self,
+        room: dict,
+        failed_member: dict,
+        prompt: str,
+        attachments: list[dict] | None,
+        on_delta: Callable[[str], None],
+        cancel_ev: asyncio.Event,
+    ) -> tuple[dict, Any, ReplyResult] | None:
+        alt = self._pick_failover_account(failed_member["id"])
+        if not alt:
+            return None
+        bus.publish("agent.relay", {"room_id": room["id"], "from_id": failed_member["id"], "to_id": alt["id"]})
+        bus.publish("agent.state", {
+            "room_id": room["id"], "account_id": alt["id"], "name": alt["name"],
+            "state": "thinking", "snippet": f"Auto-failover kuota dari {failed_member['name']}…",
+        })
+        alt_client = self._get_client(alt)
+        alt_lock = self._account_locks.setdefault(alt["id"], asyncio.Lock())
+        async with alt_lock:
+            res: ReplyResult = await asyncio.wait_for(
+                alt_client.reply(prompt, session_id="", room_title=room["name"], attachments=attachments, on_delta=on_delta, cancel_event=cancel_ev),
+                timeout=WATCHDOG_SECONDS,
+            )
+        if res.ok and res.text:
+            res = ReplyResult(
+                ok=True,
+                text=f"[Auto-Failover Kuota → {alt['name']}]\n\n{res.text}",
+                session_id=res.session_id,
+                baseline_seq=res.baseline_seq,
+                media_refs=res.media_refs,
+            )
+        return alt, alt_client, res
+
+    def _record_reply_telemetry(
+        self, room: dict, member: dict, user_text: str, prompt: str, res: ReplyResult
+    ) -> None:
+        from app.muse_client import classify_error as _classify
+        with db.get_db() as conn:
+            db.record_usage(conn, member["id"], room["id"], len(prompt), len(res.text or ""), ok=res.ok)
+            db.note_account_result(conn, member["id"], res.ok, "" if res.ok else _classify(res.error))
+            if res.ok and room.get("kind") == "direct" and res.text.strip():
+                done_task = db.attach_delegation_result(conn, member["id"], res.text)
+                if done_task:
+                    bus.publish("tasks.changed", {"room_id": done_task["room_id"]})
+            if res.ok and QUOTA_MARKER in user_text and res.text.strip():
+                db.save_quota_snapshot(conn, member["id"], res.text)
+        bus.publish("usage.changed", {"room_id": room["id"], "account_id": member["id"]})
+
+    def _record_majelis_synthesis(self, room: dict, member: dict, text: str) -> None:
+        parsed = parse_synthesis(text)
+        title = parsed["keputusan"].splitlines()[0][:120] if parsed["keputusan"] else "Keputusan majelis"
+        with db.get_db() as conn:
+            decision = db.create_decision(
+                conn, room["id"], title=title, content=parsed["keputusan"],
+                open_questions=parsed["pertanyaan"], next_steps=parsed["langkah"],
+                dissent="" if parsed["disent"].strip().lower() in ("tidak ada", "tidak ada.") else parsed["disent"],
+                source_sender=member["name"],
+            )
+            if room.get("auto_allow"):
+                approved, _ = db.approve_decision_to_tasks(conn, room["id"], decision["id"])
+                if approved:
+                    decision = approved
+                    bus.publish("tasks.changed", {"room_id": room["id"]})
+        bus.publish("decisions.changed", {"room_id": room["id"], "decision": decision})
+
+    async def _poll_one_approval(self, member_id: str, client: Any) -> None:
+        with db.get_db() as conn:
+            if db.kv_get(conn, "auto_allow_kill", "0") == "1":
+                return
+        records = await client.approve_pending()
+        if not isinstance(records, list) or not records:
+            return
+        with db.get_db() as conn:
+            for rec in records:
+                db.record_approval(conn, member_id, rec.get("host", ""), rec.get("path", ""),
+                                   rec.get("summary", ""), rec.get("decision", "allow_once"))
+
+    def _spawn_auto_allow(self, room: dict, member: dict, client: Any) -> asyncio.Task | None:
+        if not (room.get("auto_allow") and hasattr(client, "approve_pending")):
+            return None
+
+        async def _auto_allow() -> None:
+            while True:
+                try:
+                    await self._poll_one_approval(member["id"], client)
+                except Exception:
+                    log.debug("suppressed exception", exc_info=True)
+                await asyncio.sleep(5)
+
+        return asyncio.create_task(_auto_allow())
+
     async def _run_single_reply(
         self,
         room: dict,
@@ -740,25 +883,7 @@ class MuseHub:
             bus.publish("message.updated", {"room_id": room_id, "message": updated})
             return prev_relay_output
         acct_lock = self._account_locks.setdefault(member["id"], asyncio.Lock())
-        approve_task = None
-        if room.get("auto_allow") and hasattr(client, "approve_pending"):
-            async def _auto_allow() -> None:
-                while True:
-                    try:
-                        with db.get_db() as conn:
-                            killed = db.kv_get(conn, "auto_allow_kill", "0") == "1"
-                        if not killed:
-                            records = await client.approve_pending()
-                            if isinstance(records, list) and records:
-                                with db.get_db() as conn:
-                                    for rec in records:
-                                        db.record_approval(conn, member["id"], rec.get("host", ""),
-                                                           rec.get("path", ""), rec.get("summary", ""),
-                                                           rec.get("decision", "allow_once"))
-                    except Exception:
-                        log.debug('suppressed exception', exc_info=True)
-                    await asyncio.sleep(5)
-            approve_task = asyncio.create_task(_auto_allow())
+        approve_task = self._spawn_auto_allow(room, member, client)
         try:
             async with acct_lock:  # one in-flight turn per Muse account, across rooms
                 res: ReplyResult = await asyncio.wait_for(
@@ -773,41 +898,26 @@ class MuseHub:
             if approve_task is not None:
                 approve_task.cancel()
 
-        saved_media = await self._download_reply_media(room_id, placeholder["id"], client, res)
-        updated = self._finalize_reply_message(room_id, member, placeholder["id"], res, saved_media)
-        with db.get_db() as conn:
-            db.record_usage(conn, member["id"], room_id, len(prompt), len(res.text or ""), ok=res.ok)
-            from app.muse_client import classify_error as _classify
-            db.note_account_result(conn, member["id"], res.ok,
-                                   "" if res.ok else _classify(res.error))
-            if res.ok and room.get("kind") == "direct" and res.text.strip():
-                done_task = db.attach_delegation_result(conn, member["id"], res.text)
-                if done_task:
-                    bus.publish("tasks.changed", {"room_id": done_task["room_id"]})
-            if res.ok and QUOTA_MARKER in user_text and res.text.strip():
-                db.save_quota_snapshot(conn, member["id"], res.text)
-        bus.publish("usage.changed", {"room_id": room_id, "account_id": member["id"]})
-        if mode == "majelis" and round_idx == 3 and res.ok and res.text.strip():
-            parsed = parse_synthesis(res.text)
-            title = parsed["keputusan"].splitlines()[0][:120] if parsed["keputusan"] else "Keputusan majelis"
+        active_client, active_member = client, member
+        if detect_quota_or_video_limit(res.error if not res.ok else res.text) and not cancel_ev.is_set():
             with db.get_db() as conn:
-                decision = db.create_decision(
-                    conn, room_id, title=title, content=parsed["keputusan"],
-                    open_questions=parsed["pertanyaan"], next_steps=parsed["langkah"],
-                    dissent="" if parsed["disent"].strip().lower() in ("tidak ada", "tidak ada.") else parsed["disent"],
-                    source_sender=member["name"],
-                )
-            if room.get("auto_allow"):
-                with db.get_db() as conn:
-                    approved, tasks = db.approve_decision_to_tasks(conn, room_id, decision["id"])
-                if approved:
-                    decision = approved
-                    bus.publish("tasks.changed", {"room_id": room_id})
-            bus.publish("decisions.changed", {"room_id": room_id, "decision": decision})
+                db.note_account_result(conn, member["id"], False, "busy")
+            alt_pack = await self._try_quota_failover(room, member, prompt, attachments, on_delta, cancel_ev)
+            if alt_pack is not None:
+                alt_acct, active_client, res = alt_pack
+                active_member = {**member, "id": alt_acct["id"], "name": alt_acct["name"]}
+
+        saved_media = await self._download_reply_media(room_id, placeholder["id"], active_client, res)
+        updated = self._finalize_reply_message(room_id, active_member, placeholder["id"], res, saved_media)
+        self._record_reply_telemetry(room, active_member, user_text, prompt, res)
+        if mode == "majelis" and round_idx == 3 and res.ok and res.text.strip():
+            self._record_majelis_synthesis(room, active_member, res.text)
         bus.publish("message.updated", {"room_id": room_id, "message": updated})
-        bus.publish("agent.state", {"room_id": room_id, "account_id": member["id"], "name": member["name"], "state": "done" if res.ok else "error", "snippet": (res.text[:80] if res.ok else res.error[:60])})
+        bus.publish("agent.state", {"room_id": room_id, "account_id": active_member["id"], "name": active_member["name"], "state": "done" if res.ok else "error", "snippet": (res.text[:80] if res.ok else res.error[:60])})
         if res.ok and not saved_media:
-            self._spawn_late_media_watch(room_id, placeholder["id"], client, res)
+            self._spawn_late_media_watch(
+                room_id, placeholder["id"], active_client, res, is_video=is_video_intent(user_text, res.text)
+            )
         return res.text if res.ok else prev_relay_output
 
     async def aclose(self) -> None:

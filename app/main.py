@@ -1,4 +1,4 @@
-"""Majelis Muse Studio v6.6.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
+"""Majelis Muse Studio v6.7.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
 
 from __future__ import annotations
 
@@ -25,9 +25,10 @@ from app.keepalive import SessionKeepalive
 from app.muse_cookies import CookieParseError, mask_cookies, parse_cookies
 from app.muse_login import BrowserLoginError, BrowserLoginManager
 from app.proxy_utils import is_masked_proxy, mask_proxy_url, normalize_proxy_url
-from app.routes_workspace import bind_hub_getter
+from app.routes_workspace import bind_hub_getter, bind_wg_bridge, reload_wg_from_db
 from app.scheduler import DiscussionScheduler, ScheduleError, compute_next_run
 from app.security import StudioSecurityMiddleware
+from app.wireguard_bridge import WireGuardBridgeManager
 
 STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
 DATA_DIR: Final[Path] = Path(__file__).parent.parent / "data"
@@ -38,24 +39,27 @@ HUB = MuseHub(KEY_PATH, attachment_store=UPLOAD_STORE)
 LOGIN_MANAGER = BrowserLoginManager()
 SCHEDULER = DiscussionScheduler(HUB)
 KEEPALIVE = SessionKeepalive(HUB)
+WG_BRIDGE = WireGuardBridgeManager(Path(__file__).parent.parent, DATA_DIR)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    reload_wg_from_db()
     LOGIN_MANAGER.start_sweeper()
     SCHEDULER.start()
     KEEPALIVE.start()
     try:
         yield
     finally:
+        WG_BRIDGE.stop()
         await KEEPALIVE.aclose()
         await SCHEDULER.aclose()
         await LOGIN_MANAGER.aclose()
         await HUB.aclose()
 
 
-app = FastAPI(title="Majelis Muse Studio", version="6.5.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Majelis Muse Studio", version="6.7.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -63,6 +67,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 def service_worker() -> FileResponse:
     return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript",
                         headers={"Service-Worker-Allowed": "/"})
+bind_wg_bridge(lambda: WG_BRIDGE)
 app.include_router(bind_hub_getter(lambda: HUB))
 
 
@@ -163,7 +168,7 @@ def index() -> FileResponse:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "mode": "pure-muse", "version": "6.6.0"}
+    return {"status": "ok", "mode": "pure-muse", "version": "6.7.0"}
 
 
 @app.get("/api/events")

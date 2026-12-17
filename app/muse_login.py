@@ -18,6 +18,7 @@ from typing import Any, Iterable, Sequence
 
 from app.proxy_utils import (
     Socks5AuthBridge,
+    detect_region_lock_text,
     normalize_proxy_url,
     parse_playwright_proxy,
     region_to_browser_profile,
@@ -297,6 +298,29 @@ class BrowserLoginManager:
             ctx_kw.update(timezone_id=tz, locale=loc)
         sess.context = await sess.browser.new_context(**ctx_kw)
 
+    async def _advance_to_code_step(self, page: Any, identifier: str) -> str:
+        field_sel = await _wait_visible(page, IDENTIFIER_SELECTORS, 25_000)
+        if not field_sel:
+            hint = await _page_hint(page)
+            reg_err = detect_region_lock_text(hint)
+            if reg_err:
+                raise BrowserLoginError(reg_err)
+            raise BrowserLoginError(f"Kolom login muse.ai tidak muncul ({hint[:90] or 'timeout'}). Gunakan tab Tempel Cookie.")
+        if not await _fill_stable(page, field_sel, identifier):
+            raise BrowserLoginError("Gagal mengisi email di halaman muse.ai.")
+        if not await _click_any(page, CONTINUE_SELECTORS, 10_000):
+            await page.locator(field_sel).first.press("Enter")
+
+        step = await _detect_step(page, 4_000)
+        if step is None:
+            await _click_any(page, CONTINUE_SELECTORS, 3_000)
+            wait_ms = 15_000 if await _click_any(page, CODE_CHOICE_SELECTORS, 3_000) else 20_000
+            step = await _detect_step(page, wait_ms)
+        if step is None:
+            hint = await _page_hint(page)
+            raise BrowserLoginError(f"muse.ai belum pindah ke layar kode ({hint[:100]}). Coba ulangi atau pakai Tempel Cookie.")
+        return step
+
     async def start(self, email: str, *, proxy_url: str = "", region: str = "") -> dict[str, Any]:
         identifier = email.strip()
         if not identifier:
@@ -322,27 +346,7 @@ class BrowserLoginManager:
             except Exception:
                 log.debug('suppressed exception', exc_info=True)
             await asyncio.sleep(0.6)
-
-            field_sel = await _wait_visible(sess.page, IDENTIFIER_SELECTORS, 25_000)
-            if not field_sel:
-                hint = await _page_hint(sess.page)
-                raise BrowserLoginError(f"Kolom login muse.ai tidak muncul ({hint[:90] or 'timeout'}). Gunakan tab Tempel Cookie.")
-            if not await _fill_stable(sess.page, field_sel, identifier):
-                raise BrowserLoginError("Gagal mengisi email di halaman muse.ai.")
-            if not await _click_any(sess.page, CONTINUE_SELECTORS, 10_000):
-                await sess.page.locator(field_sel).first.press("Enter")
-
-            step = await _detect_step(sess.page, 4_000)
-            if step is None:
-                await _click_any(sess.page, CONTINUE_SELECTORS, 3_000)
-                if await _click_any(sess.page, CODE_CHOICE_SELECTORS, 3_000):
-                    step = await _detect_step(sess.page, 15_000)
-                else:
-                    step = await _detect_step(sess.page, 20_000)
-            if step is None:
-                hint = await _page_hint(sess.page)
-                raise BrowserLoginError(f"muse.ai belum pindah ke layar kode ({hint[:100]}). Coba ulangi atau pakai Tempel Cookie.")
-
+            step = await self._advance_to_code_step(sess.page, identifier)
             sess.stage = step
             self._sessions[sid] = sess
             return {"session_id": sid, "stage": step, "ttl_seconds": int(self.ttl_seconds)}

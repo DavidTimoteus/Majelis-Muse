@@ -2,6 +2,17 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
+## [6.7.0] - 2026-12-18
+
+### Core Resilience, Video Generation & Region-Lock Engine + Multi-WireGuard Bridge (Opsi 2)
+- **Native Multi-WireGuard `sing-box` Bridge (No Docker):** New `app/wireguard_bridge.py` & `/api/wireguard` endpoints (`GET`, `POST /import`, `POST /reload`, `DELETE`) let owners paste WireGuard `.conf` profiles (ProtonVPN, Windscribe, Mullvad, Cloudflare WARP) to map 1 loopback SOCKS5 port (`127.0.0.1:10810+`) per account with **fail-closed routing (`final: "block"`)**, encrypted storage (`wg_tunnels`, included in atomic key rotation), automatic `proxy_pool` registration, and clean headless shutdown (zero zombie processes).
+- **Region-Lock & Datacenter IP Intelligence:** Added `classify_ip_risk()` (detects datacenter/VPN ASNs vs residential ISPs + US/CA rollout region), `detect_region_lock_text()` (distinguishes IP vs account-level region lock on login and `/api/session`), and region-matched `Accept-Language` headers.
+- **Hotfix Encrypted Proxy Resolution in Keepalive & Usage Sync:** `app/keepalive.py` and `MuseHub.sync_usage()` now use `hub.resolve_proxy(acct)` instead of masked `proxy_url`.
+- **Automatic `Set-Cookie` Session Refresh (`hatch_vml` / `hatch_sess`):** Captures rotated `Set-Cookie` headers from `/api/session` and `/api/auth/check`, merges via `merge_cookie_updates()`, and persists re-encrypted cookies automatically.
+- **Long-Running Video Generation & 150 MB Media Store:** Adaptive `poll_late_media` extends up to **300 seconds** when video intent is detected, raises `download_media` timeout to **120s**, allows up to **150 MB** for downloaded VM videos while keeping user uploads capped at 25 MB, and adds a 1-click **"Tarik Media"** button (`POST /api/rooms/{room_id}/messages/{msg_id}/pull-media`) to fetch delayed videos without spending tokens.
+- **Smart Quota & Video-Limit Auto-Failover + Anti False-429:** Adaptive chat history polling (`1.5s → 4.0s`), `429` `Retry-After` exponential backoff, and automatic failover to the healthiest alternate account with highest remaining quota when an account hits quota/video limits.
+- Bumped Service Worker cache to `majelis-shell-v6`.
+
 ## [6.6.0] - 2026-12-17
 
 ### Security & Networking (Proxy/VPN Hardening — Paket A)

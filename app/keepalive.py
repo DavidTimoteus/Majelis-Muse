@@ -9,6 +9,7 @@ import time
 from app import db
 from app.events import bus
 from app.muse_client import classify_error, fetch_session_info
+from app.proxy_utils import sanitize_error_text
 
 log = logging.getLogger("majelis.keepalive")
 
@@ -43,35 +44,40 @@ class SessionKeepalive:
         except asyncio.CancelledError:
             return
 
+    async def _ping_one(self, acct: dict, sem: asyncio.Semaphore) -> bool:
+        aid = acct["id"]
+        async with sem:
+            try:
+                cookies = self.hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
+                real_proxy = self.hub.resolve_proxy(acct)
+                _t0 = time.monotonic()
+                info = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        fetch_session_info,
+                        cookies,
+                        proxy_url=real_proxy,
+                        on_cookie_refresh=self.hub._make_cookie_saver(aid),
+                    ),
+                    timeout=40,
+                )
+                vm_id = str(info.get("vm_id") or acct.get("vm_id") or "")
+                with db.get_db() as conn:
+                    db.set_account_status(conn, aid, "online", error="", vm_id=vm_id or None)
+                    db.set_latency(conn, aid, (time.monotonic() - _t0) * 1000)
+                await self.hub.sync_usage(aid)
+                return True
+            except Exception as exc:
+                clean = sanitize_error_text(str(exc))
+                log.debug("keepalive failed for %s: %s", aid, clean)
+                with db.get_db() as conn:
+                    db.set_account_status(conn, aid, "error", error=f"[{classify_error(clean)}] {clean}"[:240])
+                return False
+            finally:
+                bus.publish("accounts.changed", {"account_id": aid})
+
     async def ping_all_once(self) -> int:
         with db.get_db() as conn:
             accounts = [a for a in db.list_accounts(conn, include_secret=True) if a.get("enabled", 1)]
         sem = asyncio.Semaphore(4)
-
-        async def _one(acct: dict) -> bool:
-            aid = acct["id"]
-            async with sem:
-                try:
-                    cookies = self.hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
-                    _t0 = time.monotonic()
-                    info = await asyncio.wait_for(
-                        asyncio.to_thread(fetch_session_info, cookies, proxy_url=acct.get("proxy_url") or ""),
-                        timeout=40,
-                    )
-                    vm_id = str(info.get("vm_id") or acct.get("vm_id") or "")
-                    with db.get_db() as conn:
-                        db.set_account_status(conn, aid, "online", error="", vm_id=vm_id or None)
-                        db.set_latency(conn, aid, (time.monotonic() - _t0) * 1000)
-                    await self.hub.sync_usage(aid)
-                    return True
-                except Exception as exc:
-                    log.debug("keepalive failed for %s: %s", aid, exc)
-                    with db.get_db() as conn:
-                        db.set_account_status(conn, aid, "error",
-                                              error=f"[{classify_error(str(exc))}] {exc}"[:240])
-                    return False
-                finally:
-                    bus.publish("accounts.changed", {"account_id": aid})
-
-        results = await asyncio.gather(*(_one(a) for a in accounts))
+        results = await asyncio.gather(*(self._ping_one(a, sem) for a in accounts))
         return sum(1 for ok in results if ok)

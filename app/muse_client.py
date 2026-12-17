@@ -29,10 +29,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from app.muse_cookies import parse_cookies
+from app.muse_cookies import merge_cookie_updates, parse_cookies
 from app.muse_noise import NoiseXXSession
 from app.muse_proto import get_proto_classes
-from app.proxy_utils import build_curl_proxies, build_ws_curl_options, sanitize_error_text
+from app.proxy_utils import (
+    accept_language_for_region,
+    build_curl_proxies,
+    build_ws_curl_options,
+    detect_region_lock_text,
+    sanitize_error_text,
+)
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +50,7 @@ GATEWAY_HOST = "hatch.metaaivm.com"
 HATCH_APP_ID = "hatch-web"
 IDLE_CLOSE_SECONDS = 200.0
 INLINE_IMAGE_MAX_BYTES = 3_500_000
-RETRYABLE_HTTP = (502, 503, 504)
+RETRYABLE_HTTP = (429, 502, 503, 504)
 _SANDBOX_RE = re.compile(r"sandbox://([^\s\"'<>)\]]+)")
 _MEDIA_RAW_RE = re.compile(r"/media/raw/([^\s\"'<>)\]]+)")
 
@@ -132,9 +138,10 @@ class ReplyResult:
     media_refs: tuple[str, ...] = field(default_factory=tuple)
 
 
-def _headers(cookies: str, access_token: str | None = None) -> dict[str, str]:
+def _headers(cookies: str, access_token: str | None = None, *, region: str = "US") -> dict[str, str]:
     h = {
         "User-Agent": UA,
+        "Accept-Language": accept_language_for_region(region),
         "Referer": "https://muse.ai/",
         "Origin": "https://muse.ai",
         "Sec-Fetch-Site": "same-origin",
@@ -161,36 +168,103 @@ def _rq():
     return rq
 
 
+def _extract_set_cookies(resp: Any) -> list[str]:
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return []
+    if hasattr(headers, "get_list"):
+        return list(headers.get_list("set-cookie"))
+    raw = headers.get("set-cookie") if hasattr(headers, "get") else None
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    return [str(raw)] if raw else []
+
+
+def _retry_sleep(resp: Any, attempt: int) -> None:
+    headers = getattr(resp, "headers", None)
+    ra = headers.get("retry-after") if hasattr(headers, "get") else None
+    try:
+        delay = min(15.0, max(1.0, float(ra))) if ra else min(8.0, 1.5 * (2**attempt))
+    except (TypeError, ValueError):
+        delay = min(8.0, 1.5 * (2**attempt))
+    time.sleep(delay)
+
+
 def _request_with_retry(method: str, url: str, **kwargs: Any):
     rq = _rq()
     fn = rq.get if method == "GET" else rq.post
     last_resp = None
-    for attempt in range(2):
+    for attempt in range(3):
         resp = fn(url, impersonate="chrome", **kwargs)
-        if resp.status_code not in RETRYABLE_HTTP or attempt == 1:
+        if resp.status_code not in RETRYABLE_HTTP or attempt == 2:
             return resp
         last_resp = resp
-        time.sleep(1.5)
+        _retry_sleep(resp, attempt)
     return last_resp
 
 
-def fetch_session_info(cookies: str, *, proxy_url: str = "") -> dict[str, Any]:
-    r = _request_with_retry("GET", "https://muse.ai/api/session", headers=_headers(cookies), proxies=_proxies(proxy_url), timeout=25)
-    if r.status_code in (401, 403):
-        raise MuseError(f"Cookie Muse kedaluwarsa/ditolak (HTTP {r.status_code}). Login ulang atau perbarui Cookie.")
+def _apply_cookie_refresh(cookies: str, resp: Any, on_cookie_refresh: Callable[[str], None] | None) -> None:
+    if on_cookie_refresh is None:
+        return
+    sc = _extract_set_cookies(resp)
+    if not sc:
+        return
+    merged, changed = merge_cookie_updates(cookies, sc)
+    if changed:
+        try:
+            on_cookie_refresh(merged)
+        except Exception:
+            log.debug("cookie refresh callback ignored", exc_info=True)
+
+
+def _raise_session_error(resp: Any, info: Any = None) -> None:
+    region_msg = detect_region_lock_text(getattr(resp, "text", "")[:400])
+    if region_msg:
+        raise MuseError(region_msg)
+    if resp.status_code in (401, 403):
+        raise MuseError(f"Cookie Muse kedaluwarsa/ditolak (HTTP {resp.status_code}). Login ulang atau perbarui Cookie.")
+    if resp.status_code != 200:
+        raise MuseError(f"muse.ai /api/session HTTP {resp.status_code}.")
+    issue = (info or {}).get("vm_resolution_issue") if isinstance(info, dict) else None
+    reg_issue = detect_region_lock_text(str(issue or ""))
+    if reg_issue:
+        raise MuseError(reg_issue)
+    raise MuseError(f"VM Muse sedang tidur/belum siap ({issue or 'no vm_id'}). Coba Wake VM.")
+
+
+def fetch_session_info(
+    cookies: str,
+    *,
+    proxy_url: str = "",
+    region: str = "US",
+    on_cookie_refresh: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    r = _request_with_retry(
+        "GET", "https://muse.ai/api/session",
+        headers=_headers(cookies, region=region), proxies=_proxies(proxy_url), timeout=25,
+    )
     if r.status_code != 200:
-        raise MuseError(f"muse.ai /api/session HTTP {r.status_code}.")
+        _raise_session_error(r)
+    _apply_cookie_refresh(cookies, r, on_cookie_refresh)
     info = r.json()
     if not isinstance(info, dict) or not info.get("vm_id"):
-        issue = (info or {}).get("vm_resolution_issue") if isinstance(info, dict) else None
-        raise MuseError(f"VM Muse sedang tidur/belum siap ({issue or 'no vm_id'}). Coba Wake VM.")
+        _raise_session_error(r, info)
     return info
 
 
-def fetch_access_token(cookies: str, *, proxy_url: str = "") -> str:
+def fetch_access_token(
+    cookies: str,
+    *,
+    proxy_url: str = "",
+    region: str = "US",
+    on_cookie_refresh: Callable[[str], None] | None = None,
+) -> str:
     r = _request_with_retry(
-        "POST", "https://muse.ai/api/auth/check", headers=_headers(cookies), proxies=_proxies(proxy_url), data=b"", timeout=25
+        "POST", "https://muse.ai/api/auth/check",
+        headers=_headers(cookies, region=region), proxies=_proxies(proxy_url), data=b"", timeout=25,
     )
+    if r.status_code == 200:
+        _apply_cookie_refresh(cookies, r, on_cookie_refresh)
     if r.status_code in (401, 403):
         raise MuseError(f"Sesi Muse kedaluwarsa (/api/auth/check HTTP {r.status_code}).")
     if r.status_code != 200:
@@ -629,8 +703,8 @@ class MuseGateway:
             },
         )
 
-    def download_media(self, ref: str, *, timeout: float = 45.0) -> tuple[bytes, str]:
-        """Download a Muse-generated file from the VM via GET /media/raw/<rel>."""
+    def download_media(self, ref: str, *, timeout: float = 120.0) -> tuple[bytes, str]:
+        """Download a Muse-generated file (image/video/doc) from the VM via GET /media/raw/<rel>."""
         rel = normalize_media_rel(ref)
         encoded = urllib.parse.quote(rel, safe="/")
         status, data = self.call_raw("GET", f"/media/raw/{encoded}", timeout=timeout)
@@ -649,13 +723,26 @@ class MuseGateway:
 class MuseAccountClient:
     """Async per-account client for one muse.ai account with reconnect retry & media fetch."""
 
-    def __init__(self, cookies: str, *, vm_id: str = "", proxy_url: str = "") -> None:
+    def __init__(
+        self,
+        cookies: str,
+        *,
+        vm_id: str = "",
+        proxy_url: str = "",
+        on_cookie_refresh: Callable[[str], None] | None = None,
+    ) -> None:
         self.cookies = parse_cookies(cookies)
         self.vm_id = vm_id
         self.proxy_url = proxy_url
+        self._on_cookie_refresh = on_cookie_refresh
         self._lock = asyncio.Lock()
         self._gw: MuseGateway | None = None
         self._last_used = 0.0
+
+    def _handle_cookie_refresh(self, updated_cookies: str) -> None:
+        self.cookies = updated_cookies
+        if self._on_cookie_refresh is not None:
+            self._on_cookie_refresh(updated_cookies)
 
     async def _gw_live(self) -> MuseGateway:
         if self._gw is not None and (time.monotonic() - self._last_used) > IDLE_CLOSE_SECONDS:
@@ -674,9 +761,15 @@ class MuseAccountClient:
 
     async def test(self) -> tuple[bool, str, str]:
         try:
-            info = await asyncio.to_thread(fetch_session_info, self.cookies, proxy_url=self.proxy_url)
+            info = await asyncio.to_thread(
+                fetch_session_info, self.cookies, proxy_url=self.proxy_url,
+                on_cookie_refresh=self._handle_cookie_refresh,
+            )
             self.vm_id = str(info.get("vm_id") or "")
-            access = await asyncio.to_thread(fetch_access_token, self.cookies, proxy_url=self.proxy_url)
+            access = await asyncio.to_thread(
+                fetch_access_token, self.cookies, proxy_url=self.proxy_url,
+                on_cookie_refresh=self._handle_cookie_refresh,
+            )
             await asyncio.to_thread(fetch_hatch_token, self.cookies, access, self.vm_id, proxy_url=self.proxy_url)
             return True, f"Tersambung penuh · VM {self.vm_id}", self.vm_id
         except Exception as exc:
@@ -844,6 +937,11 @@ class MuseAccountClient:
                     refs.append(ref)
         return refs
 
+    def _snapshot_from_history(self, hist: Any, baseline: int) -> tuple[str, list[str]]:
+        newer = [e for e in extract_history_events(hist) if event_seq(e) > baseline and is_assistant_reply(e)]
+        current = "\n\n".join(t for t in (event_text(e) for e in newer) if t).strip()
+        return current, self._collect_refs(newer)
+
     async def _poll_history(
         self,
         gw: MuseGateway,
@@ -854,24 +952,24 @@ class MuseAccountClient:
         timeout: float,
     ) -> tuple[str, list[str]]:
         deadline = time.monotonic() + timeout
-        last_text = ""
-        last_refs: list[str] = []
-        last_change = time.monotonic()
+        last_text, last_refs, last_change = "", [], time.monotonic()
         query = {"session_id": sid, "limit": 30} if sid else {"limit": 30}
+        interval = 1.5
         while time.monotonic() < deadline:
             if cancel_event and cancel_event.is_set():
                 return last_text or "(Dihentikan)", last_refs
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(interval)
+            self._last_used = time.monotonic()
             hist = await asyncio.to_thread(gw.call_json, "chat.history", query=query)
-            newer = [e for e in extract_history_events(hist) if event_seq(e) > baseline and is_assistant_reply(e)]
-            current = "\n\n".join(t for t in (event_text(e) for e in newer) if t).strip()
-            refs = self._collect_refs(newer)
+            current, refs = self._snapshot_from_history(hist, baseline)
             if current != last_text or refs != last_refs:
                 if on_delta and current:
                     on_delta(current)
-                last_text, last_refs, last_change = current, refs, time.monotonic()
+                last_text, last_refs, last_change, interval = current, refs, time.monotonic(), 1.5
             elif (last_text or last_refs) and (time.monotonic() - last_change) >= 6.0:
                 break
+            else:
+                interval = min(4.0, interval + 0.5)
         return last_text, last_refs
 
     async def download_media(self, ref: str) -> tuple[bytes, str]:
@@ -879,39 +977,56 @@ class MuseAccountClient:
             gw = await self._gw_live()
             return await asyncio.to_thread(gw.download_media, ref)
 
+    async def _download_new_refs(self, gw: MuseGateway, refs: list[str], seen: set[str]) -> list[tuple[bytes, str]]:
+        out: list[tuple[bytes, str]] = []
+        for ref in refs:
+            if ref in seen:
+                continue
+            seen.add(ref)
+            try:
+                out.append(await asyncio.to_thread(gw.download_media, ref))
+            except Exception:
+                continue
+        return out
+
+    async def fetch_recent_media(self, sid: str = "", *, already_seen: set[str] | None = None) -> list[tuple[bytes, str]]:
+        """Pull recent generated images/videos directly from Muse VM history without sending a new prompt."""
+        seen = set(already_seen or ())
+        async with self._lock:
+            gw = await self._gw_live()
+            hist = await asyncio.to_thread(
+                gw.call_json, "chat.history", query={"session_id": sid, "limit": 25} if sid else {"limit": 25}
+            )
+            assistant_evs = [e for e in extract_history_events(hist) if is_assistant_reply(e)]
+            return await self._download_new_refs(gw, self._collect_refs(assistant_evs), seen)
+
     async def poll_late_media(
         self,
         sid: str,
         baseline: int,
         already_seen: set[str],
         *,
-        window_seconds: float = 35.0,
+        window_seconds: float = 45.0,
     ) -> list[tuple[bytes, str]]:
-        """Check for media artifacts generated by Muse ~10-35s after text settles."""
-        downloaded: list[tuple[bytes, str]] = []
+        """Poll for late-rendered images/videos (up to 300s for video jobs) with adaptive backoff."""
         deadline = time.monotonic() + window_seconds
         seen = set(already_seen)
+        step = 5.0
+        query = {"session_id": sid, "limit": 25} if sid else {"limit": 25}
         while time.monotonic() < deadline:
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(step)
+            step = min(12.0, step + 1.5)
             try:
                 async with self._lock:
                     gw = await self._gw_live()
-                    hist = await asyncio.to_thread(
-                        gw.call_json, "chat.history", query={"session_id": sid, "limit": 25} if sid else {"limit": 25}
-                    )
-                    newer = [e for e in extract_history_events(hist) if event_seq(e) > baseline and is_assistant_reply(e)]
-                    new_refs = [r for ev in newer for r in event_resources(ev) if r not in seen]
-                    for ref in new_refs:
-                        seen.add(ref)
-                        try:
-                            downloaded.append(await asyncio.to_thread(gw.download_media, ref))
-                        except Exception:
-                            continue
+                    hist = await asyncio.to_thread(gw.call_json, "chat.history", query=query)
+                    _, refs = self._snapshot_from_history(hist, baseline)
+                    downloaded = await self._download_new_refs(gw, refs, seen)
                 if downloaded:
                     return downloaded
             except Exception:
-                return downloaded
-        return downloaded
+                return []
+        return []
 
     async def close(self) -> None:
         self._drop_gw()

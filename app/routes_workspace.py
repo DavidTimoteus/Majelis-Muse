@@ -57,6 +57,38 @@ def bind_hub_getter(getter: Callable) -> APIRouter:
     return router
 
 
+_wg_getter: Callable | None = None
+
+
+def bind_wg_bridge(getter: Callable) -> None:
+    global _wg_getter
+    _wg_getter = getter
+
+
+def _decrypt_wg_tunnels() -> list[dict]:
+    if _hub_getter is None:
+        return []
+    import json as _json
+
+    hub = _hub_getter()
+    out: list[dict] = []
+    with db.get_db() as conn:
+        for row in db.list_wg_tunnels(conn, include_secret=True):
+            raw = hub.secrets.decrypt(bytes(row["encrypted_conf"]), f"wg:{row['id']}".encode("utf-8"))
+            parsed = _json.loads(raw)
+            parsed["id"] = row["id"]
+            parsed["local_port"] = row["local_port"]
+            out.append(parsed)
+    return out
+
+
+def reload_wg_from_db() -> dict:
+    if _wg_getter is None:
+        return {"ok": False, "running": False, "tunnel_count": 0}
+    bridge = _wg_getter()
+    return bridge.reload(_decrypt_wg_tunnels())
+
+
 class TaskIn(BaseModel):
     title: str = Field(min_length=1, max_length=240)
     assignee_id: str = Field(default="", max_length=64)
@@ -186,6 +218,19 @@ async def retry_room_message(room_id: str, msg_id: int) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"ok": True, "message": msg}
+
+
+@router.post("/api/rooms/{room_id}/messages/{msg_id}/pull-media")
+async def pull_room_message_media(room_id: str, msg_id: int) -> dict:
+    """Pull late-rendered videos/images from Muse VM for a message without spending tokens."""
+    assert _hub_getter is not None
+    try:
+        return await _hub_getter().pull_message_media(room_id, msg_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        from app.proxy_utils import sanitize_error_text
+        raise HTTPException(status_code=502, detail=sanitize_error_text(str(exc))[:240]) from exc
 
 
 @router.get("/api/rooms/{room_id}/tasks")
@@ -454,13 +499,29 @@ def _record_exit_and_shared(account_id: str, acct_name: str, exit_info: dict) ->
     return [n for n in collisions["shared"].get(exit_ip, []) if n != acct_name]
 
 
+def _proxy_base_info(exit_info: dict, real_proxy: str) -> dict:
+    from app.proxy_utils import dns_mode_label
+    return {
+        "proxy": True,
+        "exit_ip": exit_info.get("exit_ip") or "",
+        "country": exit_info.get("country") or "",
+        "isp": exit_info.get("isp") or "",
+        "ip_class": exit_info.get("ip_class") or "",
+        "is_datacenter": bool(exit_info.get("is_datacenter")),
+        "rollout_supported": bool(exit_info.get("rollout_supported", True)),
+        "region_advice": exit_info.get("region_advice") or "",
+        "latency_ms": exit_info.get("latency_ms") or 0,
+        "dns_mode": dns_mode_label(real_proxy),
+    }
+
+
 @router.post("/api/accounts/{account_id}/proxy-test")
 async def proxy_test(account_id: str) -> dict:
     """Test the account proxy/VPN route: Exit IP, remote DNS, muse.ai session, and Same-IP cap."""
     import asyncio as _asyncio
 
     from app.muse_client import classify_error, fetch_session_info
-    from app.proxy_utils import dns_mode_label, probe_proxy_exit_ip, sanitize_error_text
+    from app.proxy_utils import detect_region_lock_text, probe_proxy_exit_ip, sanitize_error_text
     assert _hub_getter is not None
     hub = _hub_getter()
     with db.get_db() as conn:
@@ -473,23 +534,18 @@ async def proxy_test(account_id: str) -> dict:
     exit_info = await _asyncio.wait_for(
         _asyncio.to_thread(probe_proxy_exit_ip, real_proxy, timeout=12.0), timeout=16
     )
-    base = {
-        "proxy": True,
-        "exit_ip": exit_info.get("exit_ip") or "",
-        "country": exit_info.get("country") or "",
-        "isp": exit_info.get("isp") or "",
-        "latency_ms": exit_info.get("latency_ms") or 0,
-        "dns_mode": dns_mode_label(real_proxy),
-    }
+    base = _proxy_base_info(exit_info, real_proxy)
     try:
         cookies = hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{account_id}".encode("utf-8"))
         info = await _asyncio.wait_for(_asyncio.to_thread(fetch_session_info, cookies, proxy_url=real_proxy), timeout=30)
         shared = _record_exit_and_shared(account_id, acct["name"], exit_info)
         return {**base, "ok": True, "vm_id": info.get("vm_id") or "", "wss_proxy_enforced": True,
-                "shared_with": shared, "same_ip_warning": bool(shared)}
+                "shared_with": shared, "same_ip_warning": bool(shared), "region_lock_detected": False}
     except Exception as exc:
         clean = sanitize_error_text(str(exc))
-        return {**base, "ok": False, "detail": f"[{classify_error(clean)}] {clean}"[:240]}
+        reg_lock = bool(detect_region_lock_text(clean)) or ("lock region" in clean.lower())
+        return {**base, "ok": False, "region_lock_detected": reg_lock,
+                "detail": f"[{classify_error(clean)}] {clean}"[:240]}
 
 
 @router.get("/api/dev/info")
@@ -505,7 +561,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "6.6.0", "gateway_routes": sorted(ROUTES),
+    return {"version": "6.7.0", "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -694,6 +750,9 @@ def _build_rotation_bundle(conn) -> tuple[list[tuple[str, bytes, bytes]], int, i
     pool_rows = conn.execute(
         "SELECT id, encrypted_url FROM proxy_pool WHERE encrypted_url IS NOT NULL"
     ).fetchall()
+    wg_rows = conn.execute(
+        "SELECT id, encrypted_conf FROM wg_tunnels WHERE encrypted_conf IS NOT NULL"
+    ).fetchall()
     bundle: list[tuple[str, bytes, bytes]] = []
     for r in acct_rows:
         bundle.append((f"secret:{r['id']}", bytes(r["encrypted_secret"]), f"acct:{r['id']}".encode()))
@@ -701,6 +760,8 @@ def _build_rotation_bundle(conn) -> tuple[list[tuple[str, bytes, bytes]], int, i
             bundle.append((f"acctproxy:{r['id']}", bytes(r["encrypted_proxy"]), f"acct-proxy:{r['id']}".encode()))
     for p in pool_rows:
         bundle.append((f"pool:{p['id']}", bytes(p["encrypted_url"]), f"proxy:{p['id']}".encode()))
+    for w in wg_rows:
+        bundle.append((f"wg:{w['id']}", bytes(w["encrypted_conf"]), f"wg:{w['id']}".encode()))
     return bundle, len(acct_rows), len(pool_rows)
 
 
@@ -709,6 +770,7 @@ def _apply_rotation_bundle(conn, rotated: list[tuple[str, bytes]]) -> None:
         "secret": "UPDATE accounts SET encrypted_secret=? WHERE id=?",
         "acctproxy": "UPDATE accounts SET encrypted_proxy=? WHERE id=?",
         "pool": "UPDATE proxy_pool SET encrypted_url=? WHERE id=?",
+        "wg": "UPDATE wg_tunnels SET encrypted_conf=? WHERE id=?",
     }
     for key_tag, ciphertext in rotated:
         kind, rid = key_tag.split(":", 1)
@@ -843,3 +905,72 @@ async def assign_proxy(account_id: str, payload: dict | None = None) -> dict:
     bus.publish("accounts.changed", {"account_id": account_id})
     return {"ok": True, "proxy_id": proxy["id"], "label": proxy["label"],
             "region": proxy["region"]}
+
+
+# --- Native Multi-WireGuard sing-box Bridge (no Docker) ---------------------
+
+
+class WireGuardIn(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    region: str = Field(default="US", max_length=16)
+    conf: str = Field(min_length=20, max_length=16_000)
+
+
+@router.get("/api/wireguard")
+def wireguard_list() -> dict:
+    with db.get_db() as conn:
+        tunnels = db.list_wg_tunnels(conn)
+    status = _wg_getter().status(len(tunnels)) if _wg_getter else {"binary_found": False, "running": False}
+    return {"tunnels": tunnels, "bridge": status}
+
+
+@router.post("/api/wireguard/import")
+def wireguard_import(payload: WireGuardIn) -> dict:
+    """Import a WireGuard .conf, allocate a local SOCKS5 port, register in proxy_pool, and reload sing-box."""
+    import json as _json
+    import uuid as _uuid
+
+    from app.wireguard_bridge import parse_wireguard_conf
+    assert _hub_getter is not None
+    try:
+        parsed = parse_wireguard_conf(payload.conf)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    hub = _hub_getter()
+    tid = "wg-" + _uuid.uuid4().hex[:8]
+    pid = "proxy-" + _uuid.uuid4().hex[:10]
+    endpoint = f"{parsed['server']}:{parsed['server_port']}"
+    enc_conf = hub.secrets.encrypt(_json.dumps(parsed), f"wg:{tid}".encode("utf-8"))
+    with db.get_db() as conn:
+        port = db.next_free_wg_port(conn)
+        socks_url = f"socks5h://127.0.0.1:{port}"
+        enc_proxy = hub.secrets.encrypt(socks_url, f"proxy:{pid}".encode("utf-8"))
+        db.add_proxy(conn, pid, f"WG: {payload.label.strip()}", payload.region.strip() or "US", enc_proxy)
+        db.add_wg_tunnel(conn, tid, payload.label.strip(), payload.region.strip() or "US", port, pid, endpoint, enc_conf)
+    bridge_res = reload_wg_from_db()
+    return {
+        "ok": True,
+        "id": tid,
+        "proxy_id": pid,
+        "local_port": port,
+        "socks_url": f"socks5h://127.0.0.1:{port}",
+        "bridge": bridge_res,
+    }
+
+
+@router.post("/api/wireguard/reload")
+def wireguard_reload() -> dict:
+    return reload_wg_from_db()
+
+
+@router.delete("/api/wireguard/{tunnel_id}")
+def wireguard_delete(tunnel_id: str) -> dict:
+    with db.get_db() as conn:
+        deleted = db.delete_wg_tunnel(conn, tunnel_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Tunnel WireGuard tidak ditemukan")
+        if deleted.get("proxy_id"):
+            db.delete_proxy(conn, deleted["proxy_id"])
+    bridge_res = reload_wg_from_db()
+    return {"ok": True, "bridge": bridge_res}

@@ -101,3 +101,37 @@ def parse_cookies(raw: str) -> str:
 def mask_cookies(cookies: str) -> str:
     names = [p.split("=", 1)[0].strip() for p in cookies.split(";") if "=" in p]
     return "cookie:" + ",".join(names[:4]) if names else "cookie"
+
+
+def _parse_cookie_jar(raw: str) -> dict[str, str]:
+    jar: dict[str, str] = {}
+    for chunk in (raw or "").split(";"):
+        if "=" in chunk:
+            k, v = chunk.split("=", 1)
+            k = k.strip()
+            if k:
+                jar[k] = v.strip()
+    return jar
+
+
+def _extract_valid_set_cookie(raw_hdr: str) -> tuple[str, str] | None:
+    text = str(raw_hdr or "")
+    first = text.split(";", 1)[0].strip()
+    if "=" not in first or "max-age=0" in text.lower():
+        return None
+    k, v = (s.strip() for s in first.split("=", 1))
+    return (k, v) if (k and v and _valid_pair(k, v)) else None
+
+
+def merge_cookie_updates(existing_cookies: str, set_cookie_headers: Iterable[str]) -> tuple[str, bool]:
+    """Merge refreshed Set-Cookie values (e.g. hatch_vml / hatch_sess) into existing cookie string."""
+    jar = _parse_cookie_jar(existing_cookies)
+    changed = False
+    for raw_hdr in set_cookie_headers or ():
+        pair = _extract_valid_set_cookie(raw_hdr)
+        if pair and jar.get(pair[0]) != pair[1]:
+            jar[pair[0]] = pair[1]
+            changed = True
+    if not changed:
+        return existing_cookies, False
+    return "; ".join(f"{k}={v}" for k, v in jar.items()), True

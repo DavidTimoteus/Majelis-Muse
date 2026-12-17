@@ -24,7 +24,7 @@
                 <div class="brand-badge" aria-hidden="true">M</div>
                 <div>
                     <strong>Majelis Muse</strong>
-                    <small class="mono">STUDIO v6.6</small>
+                    <small class="mono">STUDIO v6.7</small>
                 </div>
             </div>
             <div class="rail-actions">
@@ -310,6 +310,27 @@
             <button id="addProxyBtn" class="btn soft sm" type="button">Tambah ke Pool</button>
         </div>
         <div id="proxyPanel" class="agent-cards"></div>
+
+        <details class="security-box" id="wgBridgeBox">
+            <summary class="sub-heading" style="cursor:pointer;">Native WireGuard VPN Bridge (sing-box · tanpa Docker)</summary>
+            <p id="wgStatusLine" class="muted">Memeriksa status sing-box…</p>
+            <div class="row-gap">
+                <input id="wgLabel" type="text" placeholder="Label VPN (mis. Proton-US-1)" maxlength="80">
+                <select id="wgRegion" aria-label="Region WireGuard">
+                    <option value="US">US</option>
+                    <option value="CA">CA</option>
+                    <option value="SG">SG</option>
+                    <option value="JP">JP</option>
+                    <option value="DE">DE</option>
+                    <option value="NL">NL</option>
+                    <option value="UK">UK</option>
+                </select>
+                <button id="reloadWgBtn" class="btn soft sm" type="button">Reload</button>
+            </div>
+            <textarea id="wgConf" rows="3" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.2.0.2/32&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = host:51820"></textarea>
+            <button id="importWgBtn" class="btn soft sm block" type="button">Impor .conf WireGuard → Port SOCKS5 Lokal</button>
+            <div id="wgPanel" class="agent-cards"></div>
+        </details>
 
         <div class="drawer-divider"></div>
         <div class="row-between">

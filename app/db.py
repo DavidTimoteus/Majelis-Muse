@@ -284,6 +284,16 @@ def init_db() -> None:
                 assigned_account_id TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS wg_tunnels (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                region TEXT NOT NULL DEFAULT 'US',
+                local_port INTEGER NOT NULL UNIQUE,
+                proxy_id TEXT NOT NULL DEFAULT '',
+                endpoint TEXT NOT NULL DEFAULT '',
+                encrypted_conf BLOB NOT NULL,
+                created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS approval_records (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 account_id TEXT NOT NULL DEFAULT '',
@@ -421,6 +431,13 @@ def upsert_account(
         ),
     )
     return aid
+
+
+def update_account_secret(conn: sqlite3.Connection, account_id: str, ciphertext: bytes, hint: str) -> None:
+    conn.execute(
+        "UPDATE accounts SET encrypted_secret = ?, hint = ?, updated_at = ? WHERE id = ?",
+        (ciphertext, hint[:120], now_iso(), account_id),
+    )
 
 
 def set_account_status(
@@ -1365,3 +1382,38 @@ def free_proxy(conn):
         "SELECT * FROM proxy_pool WHERE assigned_account_id=''"
         " ORDER BY created_at LIMIT 1").fetchone()
     return dict(row) if row else None
+
+
+def list_wg_tunnels(conn, *, include_secret: bool = False):
+    cols = "*" if include_secret else "id, label, region, local_port, proxy_id, endpoint, created_at"
+    return [dict(r) for r in conn.execute(f"SELECT {cols} FROM wg_tunnels ORDER BY local_port").fetchall()]  # noqa: S608
+
+
+def get_wg_tunnel(conn, tunnel_id):
+    row = conn.execute("SELECT * FROM wg_tunnels WHERE id=?", (tunnel_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def next_free_wg_port(conn, start: int = 10810, end: int = 10899) -> int:
+    used = {int(r[0]) for r in conn.execute("SELECT local_port FROM wg_tunnels").fetchall()}
+    for port in range(start, end + 1):
+        if port not in used:
+            return port
+    raise RuntimeError("Slot port lokal WireGuard (10810-10899) penuh.")
+
+
+def add_wg_tunnel(conn, tunnel_id, label, region, local_port, proxy_id, endpoint, encrypted_conf):
+    conn.execute(
+        "INSERT INTO wg_tunnels (id, label, region, local_port, proxy_id, endpoint, encrypted_conf, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (tunnel_id, label[:80], (region or "US")[:16], int(local_port), proxy_id, endpoint[:120], encrypted_conf, now_iso()),
+    )
+    return tunnel_id
+
+
+def delete_wg_tunnel(conn, tunnel_id):
+    row = get_wg_tunnel(conn, tunnel_id)
+    if not row:
+        return None
+    conn.execute("DELETE FROM wg_tunnels WHERE id=?", (tunnel_id,))
+    return row

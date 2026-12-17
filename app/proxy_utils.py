@@ -20,6 +20,50 @@ from typing import Any
 
 VALID_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
 SAME_IP_WARN_CAP = 2
+ROLLOUT_COUNTRIES = frozenset({"US", "CA"})
+
+_DATACENTER_MARKERS = (
+    "amazon", "aws", "digitalocean", "google cloud", "gcp", "linode", "akamai",
+    "vultr", "hetzner", "ovh", "oracle", "m247", "datacamp", "choopa", "contabo",
+    "leaseweb", "cloudflare", "nordvpn", "expressvpn", "surfshark", "proton",
+    "hosting", "datacenter", "server", "vps",
+)
+
+_REGION_LOCK_MARKERS = (
+    "not available in your country",
+    "not available in your region",
+    "country is not supported",
+    "region is not supported",
+    "tidak tersedia di negara",
+    "tidak tersedia di wilayah",
+    "region_blocked",
+    "geo_blocked",
+    "ineligible_region",
+)
+
+_QUOTA_OR_VIDEO_LIMIT_MARKERS = (
+    "usage limit reached",
+    "subscription quota",
+    "quota exhausted",
+    "quota exceeded",
+    "video limit",
+    "generation limit",
+    "daily limit",
+    "weekly limit",
+    "tier_limit",
+    "rate limit",
+    "too many requests",
+    "429",
+    "kuota habis",
+    "batas video",
+    "limit video",
+)
+
+_VIDEO_INTENT_MARKERS = (
+    "video", ".mp4", ".webm", "animasi", "animate", "clip", "klip",
+    "movie", "film", "text-to-video", "image-to-video", "generate video",
+    "buatkan video", "bikin video", "sedang membuat video", "rendering",
+)
 
 _CRED_URL_RE = re.compile(r"((?:https?|socks5h?)://)([^:@/\s]+):([^@/\s]*)@")
 _USER_ONLY_URL_RE = re.compile(r"((?:https?|socks5h?)://)([^:@/\s]+)@")
@@ -129,6 +173,57 @@ def region_to_browser_profile(region: str | None) -> tuple[str, str]:
     return REGION_PROFILES.get(code, REGION_PROFILES["US"])
 
 
+def accept_language_for_region(region: str | None) -> str:
+    """Return an Accept-Language header matching the account's target region."""
+    _, locale = region_to_browser_profile(region)
+    lang = locale.split("-", 1)[0]
+    if lang == "en":
+        return f"{locale},en;q=0.9"
+    return f"{locale},{lang};q=0.9,en-US;q=0.8,en;q=0.7"
+
+
+def classify_ip_risk(isp: str | None, country: str | None) -> dict[str, Any]:
+    """Evaluate Exit IP suitability for Meta Muse (datacenter vs residential + rollout region)."""
+    isp_low = (isp or "").lower()
+    cc = (country or "").strip().upper()
+    is_dc = any(m in isp_low for m in _DATACENTER_MARKERS) if isp_low else False
+    rollout_ok = (not cc) or (cc in ROLLOUT_COUNTRIES)
+    advice = ""
+    if cc and not rollout_ok:
+        advice = f"Region keluar {cc} di luar wilayah rollout utama Muse (US/CA); disarankan pakai proxy US/CA."
+    elif is_dc:
+        advice = f"ISP '{isp}' terdeteksi datacenter/VPN publik — rawan verifikasi ekstra atau region block; residential/ISP US lebih stabil."
+    return {
+        "ip_class": "datacenter" if is_dc else "residential_or_isp",
+        "is_datacenter": is_dc,
+        "rollout_supported": rollout_ok,
+        "region_advice": advice,
+    }
+
+
+def detect_region_lock_text(text: str | None) -> str | None:
+    """Detect Meta Muse geo-restriction strings and explain network vs account lock clearly."""
+    low = (text or "").lower()
+    if any(m in low for m in _REGION_LOCK_MARKERS):
+        return (
+            "Lock Region Meta Muse terdeteksi! Jika proxy US/CA sudah aktif, kemungkinan profil akun Meta ini "
+            "terkunci di region non-rollout (account-level lock) — gunakan/buat akun baru dengan proxy residential US bersih."
+        )
+    return None
+
+
+def detect_quota_or_video_limit(text: str | None) -> bool:
+    """Detect whether an error or assistant reply signals quota/video generation exhaustion."""
+    low = (text or "").lower()
+    return any(m in low for m in _QUOTA_OR_VIDEO_LIMIT_MARKERS)
+
+
+def is_video_intent(prompt: str | None, reply: str | None = "") -> bool:
+    """Detect prompts/replies involving video rendering that need extended async media polling."""
+    combined = f"{prompt or ''} {reply or ''}".lower()
+    return any(m in combined for m in _VIDEO_INTENT_MARKERS)
+
+
 def dns_mode_label(proxy_url: str | None) -> str:
     p = (proxy_url or "").strip().lower()
     if not p:
@@ -138,65 +233,51 @@ def dns_mode_label(proxy_url: str | None) -> str:
     return "proxy-connect"
 
 
+def _probe_ipwho(rq: Any, proxies: dict[str, str] | None, proxy_url: str | None, timeout: float) -> tuple[dict[str, Any] | None, str]:
+    t0 = time.monotonic()
+    try:
+        r = rq.get("https://ipwho.is/", impersonate="chrome", proxies=proxies, timeout=timeout)
+        latency = int((time.monotonic() - t0) * 1000)
+        data = r.json() if r.status_code == 200 else {}
+        if data.get("ip"):
+            tz = data.get("timezone") if isinstance(data.get("timezone"), dict) else {}
+            conn = data.get("connection") if isinstance(data.get("connection"), dict) else {}
+            isp_name = str(conn.get("isp") or conn.get("org") or "")
+            cc = str(data.get("country_code") or "")
+            return {
+                "ok": True, "exit_ip": str(data["ip"]), "country": cc,
+                "country_name": str(data.get("country") or ""), "isp": isp_name,
+                "timezone": str(tz.get("id") or ""), "latency_ms": latency,
+                "dns_mode": dns_mode_label(proxy_url), **classify_ip_risk(isp_name, cc),
+            }, ""
+        return None, ""
+    except Exception as exc:
+        return None, sanitize_error_text(str(exc))
+
+
 def probe_proxy_exit_ip(proxy_url: str | None, *, timeout: float = 12.0) -> dict[str, Any]:
     """Check actual Exit IP, country, ISP, timezone, and latency through a proxy (or direct)."""
     from curl_cffi import requests as rq
 
     proxies = build_curl_proxies(proxy_url) if (proxy_url or "").strip() else None
     t0 = time.monotonic()
-    last_err = ""
-    # Primary: ipwho.is (returns IP + country + ISP + timezone without API key)
-    try:
-        r = rq.get("https://ipwho.is/", impersonate="chrome", proxies=proxies, timeout=timeout)
-        latency = int((time.monotonic() - t0) * 1000)
-        if r.status_code == 200:
-            data = r.json()
-            if data.get("ip"):
-                tz = data.get("timezone") if isinstance(data.get("timezone"), dict) else {}
-                conn = data.get("connection") if isinstance(data.get("connection"), dict) else {}
-                return {
-                    "ok": True,
-                    "exit_ip": str(data.get("ip") or ""),
-                    "country": str(data.get("country_code") or ""),
-                    "country_name": str(data.get("country") or ""),
-                    "isp": str(conn.get("isp") or conn.get("org") or ""),
-                    "timezone": str(tz.get("id") or ""),
-                    "latency_ms": latency,
-                    "dns_mode": dns_mode_label(proxy_url),
-                }
-    except Exception as exc:
-        last_err = sanitize_error_text(str(exc))
-
-    # Fallback: ipify
+    res, last_err = _probe_ipwho(rq, proxies, proxy_url, timeout)
+    if res is not None:
+        return res
     try:
         t1 = time.monotonic()
         r = rq.get("https://api.ipify.org?format=json", impersonate="chrome", proxies=proxies, timeout=timeout)
-        latency = int((time.monotonic() - t1) * 1000)
-        if r.status_code == 200:
-            data = r.json()
-            if data.get("ip"):
-                return {
-                    "ok": True,
-                    "exit_ip": str(data["ip"]),
-                    "country": "",
-                    "country_name": "",
-                    "isp": "",
-                    "timezone": "",
-                    "latency_ms": latency,
-                    "dns_mode": dns_mode_label(proxy_url),
-                }
+        if r.status_code == 200 and r.json().get("ip"):
+            return {
+                "ok": True, "exit_ip": str(r.json()["ip"]), "country": "", "country_name": "",
+                "isp": "", "timezone": "", "latency_ms": int((time.monotonic() - t1) * 1000),
+                "dns_mode": dns_mode_label(proxy_url),
+            }
     except Exception as exc:
         last_err = sanitize_error_text(str(exc))
-
     return {
-        "ok": False,
-        "exit_ip": "",
-        "country": "",
-        "country_name": "",
-        "isp": "",
-        "timezone": "",
-        "latency_ms": int((time.monotonic() - t0) * 1000),
-        "dns_mode": dns_mode_label(proxy_url),
+        "ok": False, "exit_ip": "", "country": "", "country_name": "", "isp": "", "timezone": "",
+        "latency_ms": int((time.monotonic() - t0) * 1000), "dns_mode": dns_mode_label(proxy_url),
         "error": last_err or "Tidak dapat mendeteksi Exit IP.",
     }
 
