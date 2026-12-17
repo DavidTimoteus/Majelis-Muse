@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import urllib.parse
 import uuid
@@ -30,7 +31,7 @@ from app.security import StudioSecurityMiddleware
 
 STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
 DATA_DIR: Final[Path] = Path(__file__).parent.parent / "data"
-KEY_PATH: Final[Path] = DATA_DIR / "secret.key"
+KEY_PATH: Final[Path] = Path(os.environ.get("MAJELIS_KEY_PATH") or (DATA_DIR / "secret.key"))
 
 UPLOAD_STORE = AttachmentStore(DATA_DIR / "uploads")
 HUB = MuseHub(KEY_PATH, attachment_store=UPLOAD_STORE)

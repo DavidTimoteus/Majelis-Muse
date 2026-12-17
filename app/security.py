@@ -1,4 +1,4 @@
-"""Security middleware & optional scrypt Studio Password lock for Majelis Muse Studio.
+"""Security middleware & scrypt Studio Password lock (required by default).
 
 - SecurityHeadersMiddleware: nosniff, DENY framing, no-referrer, COOP same-origin
 - OriginGuardMiddleware: blocks cross-site browser CSRF on mutating HTTP methods
@@ -28,7 +28,14 @@ AUTH_KV_KEY: Final[str] = "auth.password_hash"
 COOKIE_NAME: Final[str] = "muse_studio_auth"
 SESSION_TTL_SECONDS: Final[int] = 7 * 24 * 3600
 LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::1"})
-PUBLIC_API_PATHS: Final[frozenset[str]] = frozenset({"/api/auth/status", "/api/auth/login", "/api/auth/logout"})
+PUBLIC_API_PATHS: Final[frozenset[str]] = frozenset({"/api/auth/status", "/api/auth/login", "/api/auth/logout", "/api/auth/setup"})
+
+
+def setup_required() -> bool:
+    """P0: lock is required by default; opt out only via explicit env."""
+    if os.environ.get("MAJELIS_ALLOW_NO_LOCK") == "1":
+        return False
+    return not is_lock_enabled()
 _SIGNING_SECRET: bytes = secrets.token_bytes(32)
 SCRYPT_N: Final[int] = 2**17
 _lock_cache: tuple[tuple[int, int], bool] | None = None
@@ -179,6 +186,8 @@ class StudioSecurityMiddleware(BaseHTTPMiddleware):
                 return _guard_response("Origin tidak diizinkan (CSRF guard).", 403)
 
         path = request.url.path
+        if path.startswith("/api/") and path not in PUBLIC_API_PATHS and setup_required():
+            return _guard_response("Buat password studio dulu (lock wajib secara default).", 428)
         if path.startswith("/api/") and path not in PUBLIC_API_PATHS and is_lock_enabled():
             if not verify_session_cookie(request.cookies.get(COOKIE_NAME)):
                 return _guard_response("Studio terkunci. Masukkan password dulu.", 401)

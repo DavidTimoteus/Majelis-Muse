@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("MAJELIS_ALLOW_NO_LOCK", "1")
 import asyncio
 import base64
 import hashlib

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("MAJELIS_ALLOW_NO_LOCK", "1")
 import tempfile
 import unittest
 from pathlib import Path
@@ -311,3 +314,41 @@ class PaketFTests(unittest.TestCase):
                     self.assertEqual(client.get("/api/pool").json()["pool"]["total"], 2)
                     dash = client.get("/api/dashboard").json()
                     self.assertIn("pool", dash)
+
+
+class PaketGTests(unittest.TestCase):
+    def test_setup_required_blocks_api(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "g.db"), \
+                 patch.dict("os.environ", {}, clear=False):
+                import os
+                os.environ.pop("MAJELIS_ALLOW_NO_LOCK", None)
+                try:
+                    db.init_db()
+                    with TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                        status = client.get("/api/auth/status").json()
+                        self.assertTrue(status["setup_required"])
+                        self.assertEqual(client.get("/api/accounts").status_code, 428)
+                        setup = client.post("/api/auth/setup", json={"password": "password-kuat"})
+                        self.assertEqual(setup.status_code, 200, setup.text)
+                        self.assertEqual(client.get("/api/accounts").status_code, 200)
+                finally:
+                    os.environ["MAJELIS_ALLOW_NO_LOCK"] = "1"
+
+    def test_key_rotation_and_aad_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "g2.db"):
+                db.init_db()
+                hub = MuseHub(Path(td) / "k", client_factory=lambda row, _s: FakeClient(row["name"]))
+                main.app.state.hub = hub
+                cipher = hub.secrets.encrypt("hatch_sess=rahasia", b"acct:muse-a")
+                with self.assertRaises(Exception) as _aad:  # AAD akun lain tidak bisa membuka
+                    hub.secrets.decrypt(cipher, b"acct:muse-b")
+                with db.get_db() as conn:
+                    db.upsert_account(conn, account_id="muse-a", name="A", ciphertext=cipher)
+                with patch.object(main, "HUB", hub), TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                    self.assertEqual(client.post("/api/security/rotate-key").json()["accounts"], 1)
+                with db.get_db() as conn:
+                    row = conn.execute("SELECT encrypted_secret FROM accounts WHERE id='muse-a'").fetchone()
+                self.assertEqual(hub.secrets.decrypt(bytes(row[0]), b"acct:muse-a"),
+                                 "hatch_sess=rahasia")

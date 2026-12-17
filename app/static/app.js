@@ -65,7 +65,13 @@ class MuseStudioApp {
         this.bindEvents();
         const auth = await this.api("/api/auth/status").catch(() => ({ enabled: false, unlocked: true }));
         this.updateLockBadge(Boolean(auth.enabled));
-        if (auth.enabled && !auth.unlocked) {
+        if (auth.setup_required) {
+            const pw = window.prompt("Buat password studio (minimal 8 karakter). Lock wajib secara default:");
+            if (pw) {
+                await this.api("/api/auth/setup", { method: "POST", body: JSON.stringify({ password: pw }) });
+                this.updateLockBadge(true);
+            } else { return; }
+        } else if (auth.enabled && !auth.unlocked) {
             this.openModal("unlockModal");
             return;
         }

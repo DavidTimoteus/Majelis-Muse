@@ -2,6 +2,10 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
+## [Unreleased]
+### Security
+- Paket G (audit Astra P0): lock password wajib secara default (428 sampai setup; opt-out MAJELIS_ALLOW_NO_LOCK=1), kunci enkripsi dari MAJELIS_SECRET_KEY/MAJELIS_KEY_PATH, rotasi kunci atomik re-encrypt semua akun, tes isolasi AAD lintas akun.
+
 ## [6.1.0] - 2026-12-17
 ### Added
 - Paket F (sapuan Facebook): latensi per akun dari keepalive, ringkasan pool siap/abnormal/cooldown + kuota tertinggi, brief semalam + laporan pagi.
