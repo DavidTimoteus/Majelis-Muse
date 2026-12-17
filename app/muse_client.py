@@ -679,7 +679,7 @@ class MuseAccountClient:
         "hapus", "remove", "credential", "password", "secret", "webhook",
     )
 
-    async def approve_pending(self, *, skip_keywords: tuple[str, ...] | None = None) -> int:
+    async def approve_pending(self, *, skip_keywords: tuple[str, ...] | None = None) -> list[dict]:
         """Auto-allow: approve pending egress approvals once, skipping risky ones.
 
         Fail closed: an approval we cannot describe, or a non-GET request,
@@ -692,7 +692,7 @@ class MuseAccountClient:
         rows = []
         if isinstance(data, dict):
             rows = data.get("pending_approvals") or data.get("pending") or []
-        approved = 0
+        approved: list[dict] = []
         for row in rows if isinstance(rows, list) else []:
             if not isinstance(row, dict) or row.get("status") not in (None, "pending"):
                 continue
@@ -718,7 +718,8 @@ class MuseAccountClient:
             try:
                 await asyncio.to_thread(gw.call_json, "egress.approval.decide",
                                         path_params={"approval_id": aid}, body=body)
-                approved += 1
+                approved.append({"host": str(row.get("host") or ""), "path": str(row.get("path") or ""),
+                                 "summary": text[:200], "decision": decision})
             except Exception:
                 continue
         return approved

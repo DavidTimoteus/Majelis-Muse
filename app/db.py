@@ -18,7 +18,7 @@ from typing import Final, Iterator
 DB_FILE: Final[Path] = Path(__file__).parent.parent / "data" / "musehub.db"
 AUTO_MODES: Final[frozenset[str]] = frozenset({"none", "all", "discuss", "relay", "majelis"})
 DECISION_STATUSES: Final[frozenset[str]] = frozenset({"proposed", "approved", "rejected"})
-TASK_STATUSES: Final[frozenset[str]] = frozenset({"todo", "running", "done"})
+TASK_STATUSES: Final[frozenset[str]] = frozenset({"todo", "running", "done", "review", "stuck", "rejected"})
 AVATAR_STYLES: Final[tuple[str, ...]] = ("cat", "fox", "owl", "bot", "bear", "bunny")
 AVATAR_COLORS: Final[tuple[str, ...]] = (
     "#e06d53", "#3b9b7a", "#4f6ef7", "#d98a2b", "#a855c7", "#2b9eb3", "#d65d7a", "#5f8d4e",
@@ -61,7 +61,16 @@ def _ensure_columns(conn) -> None:
                   "majelis_budget": "INTEGER NOT NULL DEFAULT 0",
                   "auto_allow": "INTEGER NOT NULL DEFAULT 0"},
         "room_decisions": {"dissent": "TEXT NOT NULL DEFAULT ''"},
-        "accounts": {"org_role": "TEXT NOT NULL DEFAULT 'karyawan'"},
+        "accounts": {"org_role": "TEXT NOT NULL DEFAULT 'karyawan'",
+                     "fail_count": "INTEGER NOT NULL DEFAULT 0",
+                     "cooldown_until": "TEXT NOT NULL DEFAULT ''"},
+        "workspace_tasks": {"code": "TEXT NOT NULL DEFAULT ''",
+                            "expected_output": "TEXT NOT NULL DEFAULT ''",
+                            "result_full": "TEXT NOT NULL DEFAULT ''",
+                            "rework_count": "INTEGER NOT NULL DEFAULT 0",
+                            "delegated_by": "TEXT NOT NULL DEFAULT ''"},
+        "usage_events": {"duration_ms": "INTEGER NOT NULL DEFAULT 0",
+                         "mode": "TEXT NOT NULL DEFAULT ''"},
     }
     for table, cols in wanted.items():
         exists = conn.execute(
@@ -90,6 +99,8 @@ def init_db() -> None:
                 vm_id TEXT NOT NULL DEFAULT '',
                 proxy_url TEXT NOT NULL DEFAULT '',
                 org_role TEXT NOT NULL DEFAULT 'karyawan',
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                cooldown_until TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 encrypted_secret BLOB NOT NULL,
                 hint TEXT NOT NULL DEFAULT '',
@@ -180,6 +191,11 @@ def init_db() -> None:
                 assignee_id TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'todo',
                 result_snippet TEXT NOT NULL DEFAULT '',
+                code TEXT NOT NULL DEFAULT '',
+                expected_output TEXT NOT NULL DEFAULT '',
+                result_full TEXT NOT NULL DEFAULT '',
+                rework_count INTEGER NOT NULL DEFAULT 0,
+                delegated_by TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
@@ -239,6 +255,32 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS employee_profiles (
+                account_id TEXT PRIMARY KEY,
+                handle TEXT UNIQUE NOT NULL,
+                identity TEXT NOT NULL DEFAULT '',
+                soul TEXT NOT NULL DEFAULT '',
+                memory TEXT NOT NULL DEFAULT '',
+                skills TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS api_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                key_hash TEXT UNIQUE NOT NULL,
+                tier TEXT NOT NULL DEFAULT 'read',
+                created_at TEXT NOT NULL,
+                last_used_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS approval_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL DEFAULT '',
+                host TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                decision TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -1009,3 +1051,182 @@ def dashboard_summary(conn: sqlite3.Connection) -> dict:
         "decisions": {d["status"]: d["n"] for d in decisions},
         "usage": usage_summary(conn),
     }
+
+
+# --- Paket C/D/E -----------------------------------------------------------
+
+def create_delegation(conn, room_id, title, assignee_id, expected_output="", delegated_by=""):
+    task = create_task(conn, room_id, title, assignee_id)
+    code = f"T-{task['id']:04d}"
+    conn.execute(
+        "UPDATE workspace_tasks SET code=?, expected_output=?, delegated_by=?, status='running',"
+        " updated_at=? WHERE id=?",
+        (code, expected_output[:1000], delegated_by[:64], now_iso(), task["id"]))
+    return get_task(conn, task["id"]) or {}
+
+
+def attach_delegation_result(conn, assignee_id, result_text):
+    row = conn.execute(
+        "SELECT * FROM workspace_tasks WHERE assignee_id=? AND status='running' AND code!=''"
+        " ORDER BY id DESC LIMIT 1", (assignee_id,)).fetchone()
+    if not row:
+        return None
+    conn.execute(
+        "UPDATE workspace_tasks SET status='review', result_full=?, result_snippet=?, updated_at=?"
+        " WHERE id=?", (result_text[:8000], result_text[:500], now_iso(), row["id"]))
+    return get_task(conn, row["id"])
+
+
+def evaluate_delegation(conn, task_id, verdict, note=""):
+    task = get_task(conn, task_id)
+    if not task or task.get("status") != "review":
+        return None
+    if verdict == "accept":
+        conn.execute("UPDATE workspace_tasks SET status='done', updated_at=? WHERE id=?",
+                     (now_iso(), task_id))
+    elif verdict == "rework":
+        if int(task.get("rework_count") or 0) >= 2:
+            conn.execute("UPDATE workspace_tasks SET status='stuck', updated_at=? WHERE id=?",
+                         (now_iso(), task_id))
+        else:
+            conn.execute(
+                "UPDATE workspace_tasks SET status='running', rework_count=rework_count+1,"
+                " updated_at=? WHERE id=?", (now_iso(), task_id))
+    elif verdict == "reject":
+        conn.execute("UPDATE workspace_tasks SET status='rejected', updated_at=? WHERE id=?",
+                     (now_iso(), task_id))
+    else:
+        return None
+    return get_task(conn, task_id)
+
+
+def upsert_employee_profile(conn, account_id, handle, identity="", soul="", memory="", skills=""):
+    conn.execute(
+        "INSERT INTO employee_profiles (account_id, handle, identity, soul, memory, skills, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(account_id) DO UPDATE SET handle=excluded.handle,"
+        " identity=excluded.identity, soul=excluded.soul, memory=excluded.memory,"
+        " skills=excluded.skills, updated_at=excluded.updated_at",
+        (account_id, handle.strip().lstrip("@")[:48], identity[:4000], soul[:4000],
+         memory[:8000], skills[:4000], now_iso()))
+    return get_employee_profile(conn, account_id)
+
+
+def get_employee_profile(conn, account_id):
+    row = conn.execute("SELECT * FROM employee_profiles WHERE account_id=?", (account_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_employee_profiles(conn):
+    return [dict(r) for r in conn.execute(
+        "SELECT p.*, a.name AS account_name, a.org_role, a.desk_role, a.status"
+        " FROM employee_profiles p JOIN accounts a ON a.id=p.account_id ORDER BY p.handle").fetchall()]
+
+
+def switch_employee_account(conn, from_account_id, to_account_id):
+    """Move the persistent employee profile to another account; tasks/history stay."""
+    profile = get_employee_profile(conn, from_account_id)
+    if not profile or not get_account(conn, to_account_id):
+        return None
+    conn.execute("DELETE FROM employee_profiles WHERE account_id=?", (to_account_id,))
+    conn.execute("UPDATE employee_profiles SET account_id=?, updated_at=? WHERE account_id=?",
+                 (to_account_id, now_iso(), from_account_id))
+    return get_employee_profile(conn, to_account_id)
+
+
+def create_api_key(conn, name, tier):
+    import hashlib
+    import secrets as _secrets
+    raw = "msk_" + _secrets.token_urlsafe(24)
+    tier = tier if tier in ("read", "generate", "staff") else "read"
+    conn.execute("INSERT INTO api_keys (name, key_hash, tier, created_at) VALUES (?, ?, ?, ?)",
+                 (name.strip()[:64], hashlib.sha256(raw.encode()).hexdigest(), tier, now_iso()))
+    return {"name": name, "tier": tier, "key": raw}
+
+
+def verify_api_key(conn, raw, min_tier="read"):
+    import hashlib
+    order = {"read": 1, "generate": 2, "staff": 3}
+    row = conn.execute("SELECT * FROM api_keys WHERE key_hash=?",
+                       (hashlib.sha256((raw or "").encode()).hexdigest(),)).fetchone()
+    if not row or order.get(row["tier"], 0) < order.get(min_tier, 1):
+        return None
+    conn.execute("UPDATE api_keys SET last_used_at=? WHERE id=?", (now_iso(), row["id"]))
+    return dict(row)
+
+
+def record_approval(conn, account_id, host, path, summary, decision):
+    conn.execute(
+        "INSERT INTO approval_records (account_id, host, path, summary, decision, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (account_id[:64], host[:200], path[:300], summary[:500], decision[:32], now_iso()))
+
+
+def list_approvals(conn, limit=50):
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM approval_records ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+
+
+
+
+def note_account_result(conn, account_id, ok, category=""):
+    """Circuit breaker: 3 busy/network failures -> 10 minute cooldown."""
+    import datetime as _dt
+    acct = get_account(conn, account_id)
+    if not acct:
+        return
+    if ok:
+        conn.execute("UPDATE accounts SET fail_count=0, cooldown_until='' WHERE id=?", (account_id,))
+        return
+    if category not in ("busy", "network"):
+        return
+    fails = int(acct.get("fail_count") or 0) + 1
+    cooldown = ""
+    if fails >= 3:
+        cooldown = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(minutes=10)).isoformat()
+        fails = 0
+    conn.execute("UPDATE accounts SET fail_count=?, cooldown_until=? WHERE id=?",
+                 (fails, cooldown, account_id))
+
+
+def account_health(conn):
+    import datetime as _dt
+    now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    proxies: dict[str, int] = {}
+    accounts = list_accounts(conn)
+    for a in accounts:
+        if a.get("proxy_url"):
+            proxies[a["proxy_url"]] = proxies.get(a["proxy_url"], 0) + 1
+    out = []
+    usage = {u["account_id"]: u for u in usage_summary(conn)}
+    for a in accounts:
+        quota = (usage.get(a["id"]) or {}).get("quota") or {}
+        weekly = quota.get("weekly_used_pct")
+        score = 100
+        if a.get("status") == "error":
+            score -= 40
+        if weekly is not None and weekly >= 100:
+            score -= 30
+        elif weekly is not None and weekly >= 80:
+            score -= 15
+        shared_proxy = bool(a.get("proxy_url")) and proxies.get(a["proxy_url"], 0) > 1
+        if shared_proxy:
+            score -= 10
+        out.append({**{k: a.get(k) for k in ("id", "name", "org_role", "desk_role", "status")},
+                    "health_score": max(0, score), "weekly_used_pct": weekly,
+                    "quota_alert": ("habis" if weekly is not None and weekly >= 100
+                                    else "peringatan" if weekly is not None and weekly >= 80 else ""),
+                    "shared_proxy": shared_proxy,
+                    "cooldown": bool(a.get("cooldown_until")) and a["cooldown_until"] > now,
+                    "needs_login": "auth" in (a.get("last_error") or "")})
+    return out
+
+
+def best_karyawan(conn, exclude_id=""):
+    """Smart Switch: karyawan sehat, tidak cooldown, sisa kuota terbesar."""
+    candidates = [h for h in account_health(conn)
+                  if h["org_role"] != "mandor" and h["id"] != exclude_id
+                  and not h["cooldown"] and h["quota_alert"] != "habis"]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda h: (h["health_score"],
+                                          -(h["weekly_used_pct"] or 0)))

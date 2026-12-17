@@ -222,6 +222,8 @@ class MuseStudioApp {
         document.getElementById("skillCenterBtn").addEventListener("click", () => this.loadSkillCenter());
         document.getElementById("accountCreatorBtn").addEventListener("click", () => this.loadAccountCreator());
         document.getElementById("devToolsBtn").addEventListener("click", () => this.loadDevTools());
+        document.getElementById("employeesBtn").addEventListener("click", () => this.loadEmployees());
+        document.getElementById("approvalsBtn").addEventListener("click", () => this.loadApprovals());
         document.getElementById("agentsBackdrop").addEventListener("click", () => this.closeDrawer());
         document.getElementById("cancelEditAgentBtn").addEventListener("click", () => this.resetAgentForm());
 
@@ -1058,6 +1060,32 @@ class MuseStudioApp {
             `Gateway routes: ${d.gateway_routes.join(", ")}`,
             `Tabel: ${JSON.stringify(d.tables)}`,
         ]);
+    }
+
+    async loadEmployees() {
+        const d = await this.api("/api/employees");
+        const lines = d.health.map((h) =>
+            `${h.org_role === "mandor" ? "👑" : "🧑‍💼"} ${h.name} — health ${h.health_score}` +
+            `${h.quota_alert ? " · kuota " + h.quota_alert : ""}${h.cooldown ? " · cooldown" : ""}` +
+            `${h.shared_proxy ? " · proxy bersama ⚠" : ""}${h.needs_login ? " · perlu login ulang" : ""}`);
+        for (const e of d.employees) lines.push(`@${e.handle} → ${e.account_name} (${e.desk_role})`);
+        this.orgCard("Karyawan + Health Score", lines.length ? lines : ["Belum ada karyawan."]);
+    }
+
+    async loadApprovals() {
+        const d = await this.api("/api/approvals/history");
+        const info = this.orgCard("Riwayat Auto-Allow", [
+            `Kill switch: ${d.kill_switch ? "AKTIF (auto-allow mati)" : "mati"}`,
+            ...d.records.slice(0, 10).map((r) => `${r.created_at.slice(0, 16)} ${r.decision} ${r.host}${r.path}`),
+        ]);
+        const btn = this.el("button", "text-action", d.kill_switch ? "Nyalakan Auto-Allow" : "Matikan Auto-Allow (Kill Switch)");
+        btn.type = "button";
+        btn.addEventListener("click", async () => {
+            await this.api("/api/approvals/kill-switch", { method: "POST",
+                body: JSON.stringify({ org_role: d.kill_switch ? "off" : "on" }) });
+            this.loadApprovals();
+        });
+        info.append(btn);
     }
 
     async loadDecisions() {
