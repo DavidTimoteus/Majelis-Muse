@@ -32,6 +32,7 @@ from typing import Any, Callable
 from app.muse_cookies import parse_cookies
 from app.muse_noise import NoiseXXSession
 from app.muse_proto import get_proto_classes
+from app.proxy_utils import build_curl_proxies, build_ws_curl_options, sanitize_error_text
 
 log = logging.getLogger(__name__)
 
@@ -149,8 +150,7 @@ def _headers(cookies: str, access_token: str | None = None) -> dict[str, str]:
 
 
 def _proxies(proxy_url: str) -> dict[str, str] | None:
-    p = (proxy_url or "").strip()
-    return {"http": p, "https": p} if p else None
+    return build_curl_proxies(proxy_url)
 
 
 def _rq():
@@ -504,7 +504,16 @@ class MuseGateway:
         for attempt in range(3):
             try:
                 ws = WebSocket()
-                ws.connect(url, impersonate="chrome", timeout=timeout, verify=True, proxies=_proxies(self.proxy_url))
+                ws_kw: dict[str, Any] = {
+                    "impersonate": "chrome",
+                    "timeout": timeout,
+                    "verify": True,
+                    "proxies": _proxies(self.proxy_url),
+                }
+                c_opts = build_ws_curl_options(self.proxy_url)
+                if c_opts:
+                    ws_kw["curl_options"] = c_opts
+                ws.connect(url, **ws_kw)
                 return ws
             except Exception as exc:
                 last_exc = exc
@@ -671,7 +680,7 @@ class MuseAccountClient:
             await asyncio.to_thread(fetch_hatch_token, self.cookies, access, self.vm_id, proxy_url=self.proxy_url)
             return True, f"Tersambung penuh · VM {self.vm_id}", self.vm_id
         except Exception as exc:
-            return False, str(exc), self.vm_id
+            return False, sanitize_error_text(str(exc)), self.vm_id
 
     # Bilingual on purpose: Majelis prompts and approval summaries mix EN/ID,
     # so an English-only denylist lets "bayar/kirim/hapus" straight through.
@@ -752,7 +761,7 @@ class MuseAccountClient:
             ok = await asyncio.to_thread(wake_vm, self.cookies, access, self.vm_id, proxy_url=self.proxy_url)
             return ok, (f"Wake terkirim ke VM {self.vm_id}" if ok else "Gagal mengirim wake")
         except Exception as exc:
-            return False, str(exc)
+            return False, sanitize_error_text(str(exc))
 
     async def _reply_once(
         self,
@@ -824,7 +833,7 @@ class MuseAccountClient:
                         await self.wake()
                         await asyncio.sleep(1.5)
                         continue
-                    return ReplyResult(ok=False, error=str(exc)[:300])
+                    return ReplyResult(ok=False, error=sanitize_error_text(str(exc))[:300])
         return ReplyResult(ok=False, error="Gagal menghubungi VM Muse.")
 
     def _collect_refs(self, events: list[dict[str, Any]]) -> list[str]:

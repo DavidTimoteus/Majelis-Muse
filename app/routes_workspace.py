@@ -432,30 +432,64 @@ async def delegate(room_id: str, payload: DelegateIn) -> dict:
         raise HTTPException(status_code=404, detail="Ruang atau akun tidak ditemukan") from None
 
 
+def _collect_ip_collisions(conn) -> dict:
+    from app.proxy_utils import find_ip_collisions
+
+    ip_map: dict[str, str] = {}
+    for a in db.list_accounts(conn):
+        if a.get("last_exit_ip"):
+            ip_map[a["name"]] = a["last_exit_ip"]
+    for p in db.list_proxies(conn):
+        if p.get("last_ip") and not p.get("assigned_account_id"):
+            ip_map[f"pool:{p['label']}"] = p["last_ip"]
+    return find_ip_collisions(ip_map)
+
+
+def _record_exit_and_shared(account_id: str, acct_name: str, exit_info: dict) -> list[str]:
+    exit_ip = exit_info.get("exit_ip") or ""
+    with db.get_db() as conn:
+        if exit_ip:
+            db.set_account_exit_ip(conn, account_id, ip=exit_ip, country=exit_info.get("country") or "")
+        collisions = _collect_ip_collisions(conn)
+    return [n for n in collisions["shared"].get(exit_ip, []) if n != acct_name]
+
+
 @router.post("/api/accounts/{account_id}/proxy-test")
 async def proxy_test(account_id: str) -> dict:
-    """Test the account proxy/VPN route against muse.ai without an agent turn."""
+    """Test the account proxy/VPN route: Exit IP, remote DNS, muse.ai session, and Same-IP cap."""
     import asyncio as _asyncio
 
     from app.muse_client import classify_error, fetch_session_info
+    from app.proxy_utils import dns_mode_label, probe_proxy_exit_ip, sanitize_error_text
     assert _hub_getter is not None
     hub = _hub_getter()
     with db.get_db() as conn:
         acct = db.get_account(conn, account_id)
     if not acct:
         raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
-    if not acct.get("proxy_url"):
+    real_proxy = hub.resolve_proxy(acct)
+    if not real_proxy:
         return {"ok": False, "proxy": False, "detail": "Proxy belum diatur untuk akun ini"}
+    exit_info = await _asyncio.wait_for(
+        _asyncio.to_thread(probe_proxy_exit_ip, real_proxy, timeout=12.0), timeout=16
+    )
+    base = {
+        "proxy": True,
+        "exit_ip": exit_info.get("exit_ip") or "",
+        "country": exit_info.get("country") or "",
+        "isp": exit_info.get("isp") or "",
+        "latency_ms": exit_info.get("latency_ms") or 0,
+        "dns_mode": dns_mode_label(real_proxy),
+    }
     try:
-        cookies = hub.secrets.decrypt(bytes(acct["encrypted_secret"]),
-                                      f"acct:{account_id}".encode("utf-8"))
-        info = await _asyncio.wait_for(
-            _asyncio.to_thread(fetch_session_info, cookies, proxy_url=acct["proxy_url"]),
-            timeout=30)
-        return {"ok": True, "proxy": True, "vm_id": info.get("vm_id") or ""}
+        cookies = hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{account_id}".encode("utf-8"))
+        info = await _asyncio.wait_for(_asyncio.to_thread(fetch_session_info, cookies, proxy_url=real_proxy), timeout=30)
+        shared = _record_exit_and_shared(account_id, acct["name"], exit_info)
+        return {**base, "ok": True, "vm_id": info.get("vm_id") or "", "wss_proxy_enforced": True,
+                "shared_with": shared, "same_ip_warning": bool(shared)}
     except Exception as exc:
-        return {"ok": False, "proxy": True,
-                "detail": f"[{classify_error(str(exc))}] {exc}"[:240]}
+        clean = sanitize_error_text(str(exc))
+        return {**base, "ok": False, "detail": f"[{classify_error(clean)}] {clean}"[:240]}
 
 
 @router.get("/api/dev/info")
@@ -471,7 +505,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "6.5.0", "gateway_routes": sorted(ROUTES),
+    return {"version": "6.6.0", "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -653,26 +687,51 @@ def morning_report() -> dict:
         return report
 
 
+def _build_rotation_bundle(conn) -> tuple[list[tuple[str, bytes, bytes]], int, int]:
+    acct_rows = conn.execute(
+        "SELECT id, encrypted_secret, encrypted_proxy FROM accounts WHERE encrypted_secret IS NOT NULL"
+    ).fetchall()
+    pool_rows = conn.execute(
+        "SELECT id, encrypted_url FROM proxy_pool WHERE encrypted_url IS NOT NULL"
+    ).fetchall()
+    bundle: list[tuple[str, bytes, bytes]] = []
+    for r in acct_rows:
+        bundle.append((f"secret:{r['id']}", bytes(r["encrypted_secret"]), f"acct:{r['id']}".encode()))
+        if r["encrypted_proxy"]:
+            bundle.append((f"acctproxy:{r['id']}", bytes(r["encrypted_proxy"]), f"acct-proxy:{r['id']}".encode()))
+    for p in pool_rows:
+        bundle.append((f"pool:{p['id']}", bytes(p["encrypted_url"]), f"proxy:{p['id']}".encode()))
+    return bundle, len(acct_rows), len(pool_rows)
+
+
+def _apply_rotation_bundle(conn, rotated: list[tuple[str, bytes]]) -> None:
+    sql_map = {
+        "secret": "UPDATE accounts SET encrypted_secret=? WHERE id=?",
+        "acctproxy": "UPDATE accounts SET encrypted_proxy=? WHERE id=?",
+        "pool": "UPDATE proxy_pool SET encrypted_url=? WHERE id=?",
+    }
+    for key_tag, ciphertext in rotated:
+        kind, rid = key_tag.split(":", 1)
+        conn.execute(sql_map[kind], (ciphertext, rid))
+
+
 @router.post("/api/security/rotate-key")
 async def rotate_key() -> dict:
-    """Re-encrypt every account secret under a fresh key, atomically."""
+    """Re-encrypt every account secret, account proxy, and proxy_pool URL atomically."""
     assert _hub_getter is not None
     import os
     if os.environ.get("MAJELIS_SECRET_KEY"):
         raise HTTPException(status_code=409, detail="Kunci dari environment; rotasi lewat environment.")
     hub = _hub_getter()
     with db.get_db() as conn:
-        rows = [(r["id"], r["encrypted_secret"]) for r in conn.execute(
-            "SELECT id, encrypted_secret FROM accounts WHERE encrypted_secret IS NOT NULL").fetchall()]
-        rotated = hub.secrets.rotate(rows)
-        for account_id, ciphertext in rotated:
-            conn.execute("UPDATE accounts SET encrypted_secret=? WHERE id=?",
-                         (ciphertext, account_id))
+        bundle, n_acct, n_pool = _build_rotation_bundle(conn)
+        rotated = hub.secrets.rotate_items(bundle)
+        _apply_rotation_bundle(conn, rotated)
     hub.secrets.commit_rotation()
     for account_id in list(hub._clients.keys()):
         await hub.drop_client(account_id)
     log_event("security.rotate_key", status="ok")
-    return {"ok": True, "accounts": len(rotated)}
+    return {"ok": True, "accounts": n_acct, "proxies": n_pool}
 
 
 @router.post("/api/accounts/{account_id}/quota-sync")
@@ -695,24 +754,64 @@ class ProxyIn(BaseModel):
 @router.get("/api/proxies")
 def proxies_list() -> dict:
     with db.get_db() as conn:
-        return {"proxies": db.list_proxies(conn),
-                "guide": [
-                    "1. Daftar VPN gratis ber-server US (mis. Proton VPN / Windscribe) pakai akun Boss sendiri.",
-                    "2. Ambil alamat proxy/SOCKS dari penyedia, atau jalankan VPN itu sebagai proxy lokal.",
-                    "3. Tambahkan ke pool di sini; Majelis membagikan 1 IP untuk 1 akun.",
-                    "Jangan pakai proxy gratis publik tidak dikenal: cookie akun lewat server orang.",
-                ]}
+        return {
+            "proxies": db.list_proxies(conn),
+            "collisions": _collect_ip_collisions(conn),
+            "guide": [
+                "1. Pakai proxy/SOCKS5 per akun (maks. 2 akun per IP untuk aman). socks5:// otomatis di-upgrade ke socks5h:// (anti DNS leak) dan tunnel wss:// ikut ter-proxy.",
+                "2. Hindari menyalakan VPN desktop global Windows saat memakai banyak akun tanpa proxy: semua akun tanpa proxy akan berbagi 1 IP datacenter yang sama.",
+                "3. Gunakan tombol Tes pada setiap proxy untuk memeriksa Exit IP, negara, latensi, dan deteksi tabrakan IP.",
+                "4. Jangan pakai proxy gratis publik tidak dikenal: cookie & sesi akun lewat server orang.",
+            ],
+        }
 
 
 @router.post("/api/proxies")
 def proxies_add(payload: ProxyIn) -> dict:
     assert _hub_getter is not None
     import uuid as _uuid
+
+    from app.proxy_utils import normalize_proxy_url
+    try:
+        norm = normalize_proxy_url(payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     pid = "proxy-" + _uuid.uuid4().hex[:10]
-    cipher = _hub_getter().secrets.encrypt(payload.url.strip(), f"proxy:{pid}".encode())
+    cipher = _hub_getter().secrets.encrypt(norm, f"proxy:{pid}".encode())
     with db.get_db() as conn:
-        db.add_proxy(conn, pid, payload.label.strip(), payload.region.strip(), cipher)
+        db.add_proxy(conn, pid, payload.label.strip(), payload.region.strip() or "US", cipher)
     return {"ok": True, "id": pid}
+
+
+@router.post("/api/proxies/{proxy_id}/test")
+async def proxies_test(proxy_id: str) -> dict:
+    """Probe Exit IP, country, ISP, and latency for a pool proxy before assigning."""
+    import asyncio as _asyncio
+
+    from app.proxy_utils import probe_proxy_exit_ip
+    assert _hub_getter is not None
+    hub = _hub_getter()
+    with db.get_db() as conn:
+        proxy = db.get_proxy(conn, proxy_id)
+    if not proxy:
+        raise HTTPException(status_code=404, detail="Proxy tidak ditemukan")
+    url = hub.secrets.decrypt(bytes(proxy["encrypted_url"]), f"proxy:{proxy['id']}".encode())
+    res = await _asyncio.wait_for(
+        _asyncio.to_thread(probe_proxy_exit_ip, url, timeout=12.0),
+        timeout=16,
+    )
+    with db.get_db() as conn:
+        db.set_proxy_health(
+            conn,
+            proxy_id,
+            ip=res.get("exit_ip") or "",
+            country=res.get("country") or "",
+            latency_ms=res.get("latency_ms") or 0,
+            status="ok" if res.get("ok") else "error",
+        )
+        collisions = _collect_ip_collisions(conn)
+    res["collisions"] = collisions
+    return res
 
 
 @router.delete("/api/proxies/{proxy_id}")
@@ -724,9 +823,11 @@ def proxies_delete(proxy_id: str) -> dict:
 
 
 @router.post("/api/accounts/{account_id}/assign-proxy")
-def assign_proxy(account_id: str, payload: dict | None = None) -> dict:
-    """Assign a pool proxy (specific id or first free) to one account."""
+async def assign_proxy(account_id: str, payload: dict | None = None) -> dict:
+    """Assign a pool proxy (specific id or first free) to one account and reset active tunnel."""
+    from app.proxy_utils import normalize_proxy_url
     assert _hub_getter is not None
+    hub = _hub_getter()
     wanted = (payload or {}).get("proxy_id", "")
     with db.get_db() as conn:
         if not db.get_account(conn, account_id):
@@ -734,8 +835,11 @@ def assign_proxy(account_id: str, payload: dict | None = None) -> dict:
         proxy = db.get_proxy(conn, wanted) if wanted else db.free_proxy(conn)
         if not proxy:
             raise HTTPException(status_code=409, detail="Tidak ada proxy bebas di pool")
-        url = _hub_getter().secrets.decrypt(bytes(proxy["encrypted_url"]),
-                                            f"proxy:{proxy['id']}".encode())
-        db.assign_proxy(conn, proxy["id"], account_id, url)
+        raw_url = hub.secrets.decrypt(bytes(proxy["encrypted_url"]), f"proxy:{proxy['id']}".encode())
+        norm_url = normalize_proxy_url(raw_url)
+        enc_acct = hub.secrets.encrypt(norm_url, f"acct-proxy:{account_id}".encode("utf-8"))
+        db.assign_proxy(conn, proxy["id"], account_id, norm_url, encrypted_proxy=enc_acct)
+    await hub.drop_client(account_id)
+    bus.publish("accounts.changed", {"account_id": account_id})
     return {"ok": True, "proxy_id": proxy["id"], "label": proxy["label"],
             "region": proxy["region"]}

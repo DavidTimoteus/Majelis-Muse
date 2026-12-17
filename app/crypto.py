@@ -60,19 +60,17 @@ class SecretStore:
         ciphertext = AESGCM(self._get_key()).encrypt(nonce, value.encode("utf-8"), associated_data)
         return nonce + ciphertext
 
-    def rotate(self, rows) -> list[tuple[str, bytes]]:
-        """Re-encrypt (account_id, ciphertext) rows under a fresh key file.
+    def rotate_items(self, items: list[tuple[str, bytes, bytes]]) -> list[tuple[str, bytes]]:
+        """Re-encrypt arbitrary (item_id, ciphertext, aad) rows under a fresh key file.
 
-        Caller persists returned rows in one transaction before swap()."""
+        Caller persists all returned rows in one transaction before commit_rotation()."""
         old = self._get_key()
         new_key = AESGCM.generate_key(bit_length=256)
-        out = []
-        for account_id, ciphertext in rows:
-            plain = AESGCM(old).decrypt(bytes(ciphertext)[:12], bytes(ciphertext)[12:],
-                                         f"acct:{account_id}".encode())
+        out: list[tuple[str, bytes]] = []
+        for item_id, ciphertext, aad in items:
+            plain = AESGCM(old).decrypt(bytes(ciphertext)[:12], bytes(ciphertext)[12:], aad)
             nonce = os.urandom(12)
-            out.append((account_id, nonce + AESGCM(new_key).encrypt(
-                nonce, plain, f"acct:{account_id}".encode())))
+            out.append((item_id, nonce + AESGCM(new_key).encrypt(nonce, plain, aad)))
         tmp = self.key_path.with_suffix(".key.new")
         tmp.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -82,6 +80,10 @@ class SecretStore:
             os.fsync(handle.fileno())
         self._pending_key = new_key
         return out
+
+    def rotate(self, rows) -> list[tuple[str, bytes]]:
+        """Re-encrypt (account_id, ciphertext) rows under a fresh key file."""
+        return self.rotate_items([(aid, ct, f"acct:{aid}".encode()) for aid, ct in rows])
 
     def commit_rotation(self) -> None:
         tmp = self.key_path.with_suffix(".key.new")

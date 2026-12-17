@@ -194,7 +194,7 @@ class OrgFeatureTests(unittest.TestCase):
                     delegated = client.post(f"/api/rooms/{rid}/delegate", json={
                         "title": "Buat klip", "assignee_id": aid}).json()
                     self.assertEqual(delegated["task"]["title"], "Buat klip")
-                    self.assertEqual(client.get("/api/dev/info").json()["version"], "6.5.0")
+                    self.assertEqual(client.get("/api/dev/info").json()["version"], "6.6.0")
                     self.assertEqual(len(client.get("/api/account-creator/plan").json()["steps"]), 4)
                     proxy = client.post(f"/api/accounts/{aid}/proxy-test").json()
                     self.assertFalse(proxy["proxy"])
@@ -447,9 +447,13 @@ class ProxyPoolTests(unittest.TestCase):
                     # pool habis untuk akun kedua
                     self.assertEqual(client.post("/api/accounts/muse-b/assign-proxy",
                                                  json={}).status_code, 409)
+                    # public API never leaks proxy password
+                    accts_api = client.get("/api/accounts").json()
+                    self.assertNotIn("pass", str(accts_api))
                 with db.get_db() as conn:
                     acct = db.get_account(conn, "muse-a")
-                self.assertEqual(acct["proxy_url"], "http://user:pass@us.example:8080")
+                self.assertEqual(acct["proxy_url"], "http://***@us.example:8080")
+                self.assertEqual(hub.resolve_proxy(acct), "http://user:pass@us.example:8080")
 
 
 class AuditFase12Tests(unittest.TestCase):

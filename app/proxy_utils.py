@@ -1,0 +1,340 @@
+"""Proxy & VPN hardening utilities for Majelis Muse Studio (v6.6).
+
+Covers:
+- Strict URL validation + automatic socks5:// -> socks5h:// remote-DNS upgrade (anti-DNS leak)
+- Full scheme proxy dict (http/https/ws/wss/all) so curl_cffi WebSocket never bypasses proxy
+- Credential masking & error scrubbing so passwords never leak to UI, DB plaintext, or logs
+- GeoIP / region -> Playwright timezone & locale matching
+- Real Exit-IP, Country, ISP, and latency diagnostics + Same-IP Warm Cap collision detector
+- Pure-Python local asyncio SOCKS5 auth bridge so Chromium supports authenticated SOCKS5
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+import time
+import urllib.parse
+from typing import Any
+
+VALID_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+SAME_IP_WARN_CAP = 2
+
+_CRED_URL_RE = re.compile(r"((?:https?|socks5h?)://)([^:@/\s]+):([^@/\s]*)@")
+_USER_ONLY_URL_RE = re.compile(r"((?:https?|socks5h?)://)([^:@/\s]+)@")
+
+REGION_PROFILES: dict[str, tuple[str, str]] = {
+    "US": ("America/New_York", "en-US"),
+    "US-E": ("America/New_York", "en-US"),
+    "US-W": ("America/Los_Angeles", "en-US"),
+    "CA": ("America/Toronto", "en-CA"),
+    "UK": ("Europe/London", "en-GB"),
+    "GB": ("Europe/London", "en-GB"),
+    "DE": ("Europe/Berlin", "de-DE"),
+    "NL": ("Europe/Amsterdam", "nl-NL"),
+    "FR": ("Europe/Paris", "fr-FR"),
+    "CH": ("Europe/Zurich", "de-CH"),
+    "SG": ("Asia/Singapore", "en-SG"),
+    "JP": ("Asia/Tokyo", "ja-JP"),
+    "AU": ("Australia/Sydney", "en-AU"),
+    "ID": ("Asia/Jakarta", "id-ID"),
+}
+
+
+def normalize_proxy_url(raw: str | None) -> str:
+    """Validate proxy URL and upgrade socks5:// -> socks5h:// for remote DNS resolution."""
+    p = (raw or "").strip()
+    if not p:
+        return ""
+    if any(c.isspace() or ord(c) < 32 for c in p):
+        raise ValueError("Proxy URL tidak boleh mengandung spasi atau karakter kontrol.")
+    parsed = urllib.parse.urlparse(p)
+    if parsed.scheme not in VALID_PROXY_SCHEMES or not parsed.hostname:
+        raise ValueError("Proxy URL tidak valid (gunakan http/https/socks5/socks5h://host:port).")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("Port proxy tidak valid.") from exc
+    if parsed.scheme == "socks5":
+        return "socks5h://" + p[len("socks5://") :]
+    return p
+
+
+def mask_proxy_url(raw: str | None) -> str:
+    """Return display-safe proxy URL with username/password replaced by ***."""
+    p = (raw or "").strip()
+    if not p:
+        return ""
+    parsed = urllib.parse.urlparse(p)
+    if not parsed.hostname:
+        return "***"
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = ""
+    try:
+        if parsed.port is not None:
+            port = f":{parsed.port}"
+    except ValueError:
+        port = ""
+    auth = "***@" if (parsed.username is not None or parsed.password is not None) else ""
+    return f"{parsed.scheme}://{auth}{host}{port}"
+
+
+def is_masked_proxy(raw: str | None) -> bool:
+    """Detect whether a submitted proxy URL is the UI's masked placeholder."""
+    p = (raw or "").strip()
+    return "://***@" in p or "://***:***@" in p
+
+
+def sanitize_error_text(text: str) -> str:
+    """Scrub embedded proxy credentials from exception strings before logging or returning."""
+    if not text:
+        return ""
+    out = _CRED_URL_RE.sub(r"\1***@", text)
+    return _USER_ONLY_URL_RE.sub(r"\1***@", out)
+
+
+def build_curl_proxies(proxy_url: str | None) -> dict[str, str] | None:
+    """Build curl_cffi proxies dict covering HTTP, HTTPS, WS, WSS, and ALL schemes."""
+    raw = (proxy_url or "").strip()
+    if not raw:
+        return None
+    p = normalize_proxy_url(raw)
+    return {"http": p, "https": p, "ws": p, "wss": p, "all": p}
+
+
+def build_ws_curl_options(proxy_url: str | None) -> dict[Any, Any] | None:
+    """Force HTTP CONNECT tunneling on wss:// when using an HTTP/HTTPS proxy."""
+    raw = (proxy_url or "").strip()
+    if not raw:
+        return None
+    p = normalize_proxy_url(raw)
+    if p.startswith(("http://", "https://")):
+        try:
+            from curl_cffi import CurlOpt
+
+            opt = getattr(CurlOpt, "HTTPPROXYTUNNEL", None)
+            if opt is not None:
+                return {opt: 1}
+        except Exception:
+            return None
+    return None
+
+
+def region_to_browser_profile(region: str | None) -> tuple[str, str]:
+    """Return matching (timezone_id, locale) for a region code."""
+    code = (region or "US").strip().upper()
+    return REGION_PROFILES.get(code, REGION_PROFILES["US"])
+
+
+def dns_mode_label(proxy_url: str | None) -> str:
+    p = (proxy_url or "").strip().lower()
+    if not p:
+        return "direct"
+    if p.startswith(("socks5://", "socks5h://")):
+        return "remote (socks5h)"
+    return "proxy-connect"
+
+
+def probe_proxy_exit_ip(proxy_url: str | None, *, timeout: float = 12.0) -> dict[str, Any]:
+    """Check actual Exit IP, country, ISP, timezone, and latency through a proxy (or direct)."""
+    from curl_cffi import requests as rq
+
+    proxies = build_curl_proxies(proxy_url) if (proxy_url or "").strip() else None
+    t0 = time.monotonic()
+    last_err = ""
+    # Primary: ipwho.is (returns IP + country + ISP + timezone without API key)
+    try:
+        r = rq.get("https://ipwho.is/", impersonate="chrome", proxies=proxies, timeout=timeout)
+        latency = int((time.monotonic() - t0) * 1000)
+        if r.status_code == 200:
+            data = r.json()
+            if data.get("ip"):
+                tz = data.get("timezone") if isinstance(data.get("timezone"), dict) else {}
+                conn = data.get("connection") if isinstance(data.get("connection"), dict) else {}
+                return {
+                    "ok": True,
+                    "exit_ip": str(data.get("ip") or ""),
+                    "country": str(data.get("country_code") or ""),
+                    "country_name": str(data.get("country") or ""),
+                    "isp": str(conn.get("isp") or conn.get("org") or ""),
+                    "timezone": str(tz.get("id") or ""),
+                    "latency_ms": latency,
+                    "dns_mode": dns_mode_label(proxy_url),
+                }
+    except Exception as exc:
+        last_err = sanitize_error_text(str(exc))
+
+    # Fallback: ipify
+    try:
+        t1 = time.monotonic()
+        r = rq.get("https://api.ipify.org?format=json", impersonate="chrome", proxies=proxies, timeout=timeout)
+        latency = int((time.monotonic() - t1) * 1000)
+        if r.status_code == 200:
+            data = r.json()
+            if data.get("ip"):
+                return {
+                    "ok": True,
+                    "exit_ip": str(data["ip"]),
+                    "country": "",
+                    "country_name": "",
+                    "isp": "",
+                    "timezone": "",
+                    "latency_ms": latency,
+                    "dns_mode": dns_mode_label(proxy_url),
+                }
+    except Exception as exc:
+        last_err = sanitize_error_text(str(exc))
+
+    return {
+        "ok": False,
+        "exit_ip": "",
+        "country": "",
+        "country_name": "",
+        "isp": "",
+        "timezone": "",
+        "latency_ms": int((time.monotonic() - t0) * 1000),
+        "dns_mode": dns_mode_label(proxy_url),
+        "error": last_err or "Tidak dapat mendeteksi Exit IP.",
+    }
+
+
+def find_ip_collisions(ip_by_owner: dict[str, str], *, cap: int = SAME_IP_WARN_CAP) -> dict[str, Any]:
+    """Detect accounts/proxies sharing the same Exit IP (Same-IP Warm Cap)."""
+    groups: dict[str, list[str]] = {}
+    for owner, ip in ip_by_owner.items():
+        clean = (ip or "").strip()
+        if clean:
+            groups.setdefault(clean, []).append(owner)
+    shared = {ip: owners for ip, owners in groups.items() if len(owners) >= 2}
+    over_cap = {ip: owners for ip, owners in groups.items() if len(owners) > cap}
+    return {
+        "cap": cap,
+        "shared": shared,
+        "over_cap": over_cap,
+        "has_collision": bool(shared),
+        "exceeds_cap": bool(over_cap),
+    }
+
+
+def parse_playwright_proxy(proxy_url: str | None) -> tuple[dict[str, str] | None, bool]:
+    """Return (playwright_proxy_dict, needs_socks5_auth_bridge).
+
+    Chromium natively supports HTTP/HTTPS proxy auth and unauthenticated SOCKS5,
+    but rejects username/password credentials on SOCKS5 proxies.
+    """
+    raw = (proxy_url or "").strip()
+    if not raw:
+        return None, False
+    norm = normalize_proxy_url(raw)
+    parsed = urllib.parse.urlparse(norm)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parsed.port}" if parsed.port else ""
+    is_socks = parsed.scheme in ("socks5", "socks5h")
+    scheme = "socks5" if is_socks else parsed.scheme
+    has_auth = bool(parsed.username or parsed.password)
+    if is_socks and has_auth:
+        return None, True
+    cfg: dict[str, str] = {"server": f"{scheme}://{host}{port}"}
+    if parsed.username:
+        cfg["username"] = urllib.parse.unquote(parsed.username)
+    if parsed.password:
+        cfg["password"] = urllib.parse.unquote(parsed.password)
+    return cfg, False
+
+
+class Socks5AuthBridge:
+    """Ephemeral 127.0.0.1 unauthenticated SOCKS5 -> upstream authenticated SOCKS5 bridge.
+
+    Allows Playwright Chromium (which lacks native SOCKS5 auth) to authenticate
+    transparently to an upstream SOCKS5 proxy while keeping remote DNS resolution intact.
+    """
+
+    def __init__(self, upstream_url: str) -> None:
+        parsed = urllib.parse.urlparse(normalize_proxy_url(upstream_url))
+        if not parsed.hostname or not parsed.port:
+            raise ValueError("Upstream SOCKS5 membutuhkan host dan port.")
+        self.up_host = parsed.hostname
+        self.up_port = int(parsed.port)
+        self.up_user = urllib.parse.unquote(parsed.username or "").encode("utf-8")
+        self.up_pass = urllib.parse.unquote(parsed.password or "").encode("utf-8")
+        self._server: asyncio.AbstractServer | None = None
+        self.local_port: int = 0
+
+    @property
+    def local_url(self) -> str:
+        return f"socks5://127.0.0.1:{self.local_port}"
+
+    async def start(self) -> str:
+        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
+        sock = self._server.sockets[0]
+        self.local_port = int(sock.getsockname()[1])
+        return self.local_url
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            with contextlib.suppress(Exception):
+                await self._server.wait_closed()
+            self._server = None
+
+    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                data = await reader.read(32_768)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
+
+    async def _upstream_connect(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        ur, uw = await asyncio.wait_for(asyncio.open_connection(self.up_host, self.up_port), timeout=15.0)
+        # RFC 1928 method negotiation: offer user/pass (0x02) and no-auth (0x00)
+        uw.write(b"\x05\x02\x00\x02")
+        await uw.drain()
+        ver_method = await asyncio.wait_for(ur.readexactly(2), timeout=10.0)
+        if ver_method[0] != 5 or ver_method[1] == 0xFF:
+            uw.close()
+            raise ConnectionError("Upstream SOCKS5 menolak metode autentikasi.")
+        if ver_method[1] == 0x02:
+            # RFC 1929 username/password subnegotiation
+            auth_pkt = bytes([1, len(self.up_user)]) + self.up_user + bytes([len(self.up_pass)]) + self.up_pass
+            uw.write(auth_pkt)
+            await uw.drain()
+            auth_resp = await asyncio.wait_for(ur.readexactly(2), timeout=10.0)
+            if auth_resp[1] != 0:
+                uw.close()
+                raise PermissionError("Autentikasi username/password SOCKS5 ditolak.")
+        return ur, uw
+
+    async def _handle_client(self, cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
+        uw: asyncio.StreamWriter | None = None
+        try:
+            head = await asyncio.wait_for(cr.readexactly(2), timeout=10.0)
+            if head[0] != 5:
+                return
+            await asyncio.wait_for(cr.readexactly(head[1]), timeout=10.0)
+            cw.write(b"\x05\x00")
+            await cw.drain()
+
+            ur, uw = await self._upstream_connect()
+            t1 = asyncio.create_task(self._pipe(cr, uw))
+            t2 = asyncio.create_task(self._pipe(ur, cw))
+            await asyncio.gather(t1, t2, return_exceptions=True)
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                cw.close()
+            if uw is not None:
+                with contextlib.suppress(Exception):
+                    uw.close()

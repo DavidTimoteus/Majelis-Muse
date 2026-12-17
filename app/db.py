@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final, Iterator
 
+from app.proxy_utils import mask_proxy_url
+
 DB_FILE: Final[Path] = Path(__file__).parent.parent / "data" / "musehub.db"
 AUTO_MODES: Final[frozenset[str]] = frozenset({"none", "all", "discuss", "relay", "majelis"})
 DECISION_STATUSES: Final[frozenset[str]] = frozenset({"proposed", "approved", "rejected"})
@@ -305,7 +307,15 @@ def init_db() -> None:
         )
         _ensure_column(conn, "accounts", "desk_role", "TEXT NOT NULL DEFAULT 'Agen Muse'")
         _ensure_column(conn, "accounts", "avatar_style", "TEXT NOT NULL DEFAULT 'cat'")
+        _ensure_column(conn, "accounts", "encrypted_proxy", "BLOB")
+        _ensure_column(conn, "accounts", "last_exit_ip", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "accounts", "last_exit_country", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "rooms", "brief", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "proxy_pool", "last_ip", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "proxy_pool", "last_country", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "proxy_pool", "last_latency_ms", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "proxy_pool", "last_status", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "proxy_pool", "last_checked_at", "TEXT NOT NULL DEFAULT ''")
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version < 2:
             # One-time v5 migration: drop pre-pure-muse accounts exactly once,
@@ -344,10 +354,15 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
         "*"
         if include_secret
         else "id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, "
+             "last_exit_ip, last_exit_country, "
              "enabled, hint, status, org_role, latency_ms, last_error, last_checked_at, color, created_at, updated_at"
     )
     rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
-    return [dict(r) for r in rows]
+    out = [dict(r) for r in rows]
+    if not include_secret:
+        for item in out:
+            item["proxy_url"] = mask_proxy_url(item.get("proxy_url"))
+    return out
 
 
 def get_account(conn: sqlite3.Connection, account_id: str) -> dict | None:
@@ -366,6 +381,7 @@ def upsert_account(
     avatar_style: str = "cat",
     vm_id: str = "",
     proxy_url: str = "",
+    encrypted_proxy: bytes | None = None,
     hint: str = "",
     enabled: bool = True,
     status: str = "idle",
@@ -376,12 +392,13 @@ def upsert_account(
     count = int(conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
     chosen_color = color or AVATAR_COLORS[count % len(AVATAR_COLORS)]
     chosen_avatar = avatar_style if avatar_style in AVATAR_STYLES else AVATAR_STYLES[count % len(AVATAR_STYLES)]
+    stored_proxy = mask_proxy_url(proxy_url) if encrypted_proxy is not None else proxy_url.strip()[:300]
     conn.execute(
         """
         INSERT INTO accounts
-            (id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url,
+            (id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, encrypted_proxy,
              enabled, encrypted_secret, hint, status, color, created_at, updated_at)
-        VALUES (?, ?, 'muse', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, 'muse', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             desk_role = excluded.desk_role,
@@ -389,6 +406,7 @@ def upsert_account(
             avatar_style = excluded.avatar_style,
             vm_id = CASE WHEN excluded.vm_id != '' THEN excluded.vm_id ELSE accounts.vm_id END,
             proxy_url = excluded.proxy_url,
+            encrypted_proxy = excluded.encrypted_proxy,
             enabled = excluded.enabled,
             encrypted_secret = excluded.encrypted_secret,
             hint = excluded.hint,
@@ -398,7 +416,7 @@ def upsert_account(
         (
             aid, name.strip()[:48], (desk_role or "Agen Muse").strip()[:48],
             role_prompt.strip()[:3000], chosen_avatar, vm_id.strip()[:120],
-            proxy_url.strip()[:300], int(bool(enabled)), ciphertext, hint[:120],
+            stored_proxy[:300], encrypted_proxy, int(bool(enabled)), ciphertext, hint[:120],
             status[:40], chosen_color, now, now,
         ),
     )
@@ -443,6 +461,7 @@ def list_rooms(conn: sqlite3.Connection) -> list[dict]:
         """
     ):
         d = dict(row)
+        d["proxy_url"] = mask_proxy_url(d.get("proxy_url"))
         members.setdefault(d.pop("room_id"), []).append(d)
     last_by_room: dict[str, dict] = {}
     for row in conn.execute(
@@ -1298,8 +1317,24 @@ def add_proxy(conn, proxy_id, label, region, encrypted_url):
 
 def list_proxies(conn):
     return [dict(r) for r in conn.execute(
-        "SELECT id, label, region, assigned_account_id, created_at"
+        "SELECT id, label, region, assigned_account_id, last_ip, last_country,"
+        " last_latency_ms, last_status, last_checked_at, created_at"
         " FROM proxy_pool ORDER BY created_at").fetchall()]
+
+
+def set_proxy_health(conn, proxy_id, *, ip="", country="", latency_ms=0, status=""):
+    conn.execute(
+        "UPDATE proxy_pool SET last_ip=?, last_country=?, last_latency_ms=?, last_status=?, last_checked_at=?"
+        " WHERE id=?",
+        (ip[:64], country[:16], max(0, int(latency_ms)), status[:24], now_iso(), proxy_id),
+    )
+
+
+def set_account_exit_ip(conn, account_id, *, ip="", country=""):
+    conn.execute(
+        "UPDATE accounts SET last_exit_ip=?, last_exit_country=?, updated_at=? WHERE id=?",
+        (ip[:64], country[:16], now_iso(), account_id),
+    )
 
 
 def get_proxy(conn, proxy_id):
@@ -1312,14 +1347,17 @@ def delete_proxy(conn, proxy_id):
     return cur.rowcount > 0
 
 
-def assign_proxy(conn, proxy_id, account_id, proxy_url):
+def assign_proxy(conn, proxy_id, account_id, proxy_url, *, encrypted_proxy: bytes | None = None):
     """1 akun 1 IP: proxy hanya untuk satu akun, akun hanya satu proxy pool."""
     conn.execute("UPDATE proxy_pool SET assigned_account_id=''"
                  " WHERE assigned_account_id=?", (account_id,))
     conn.execute("UPDATE proxy_pool SET assigned_account_id=? WHERE id=?",
                  (account_id, proxy_id))
-    conn.execute("UPDATE accounts SET proxy_url=?, updated_at=? WHERE id=?",
-                 (proxy_url, now_iso(), account_id))
+    display_url = mask_proxy_url(proxy_url) if encrypted_proxy is not None else proxy_url
+    conn.execute(
+        "UPDATE accounts SET proxy_url=?, encrypted_proxy=?, updated_at=? WHERE id=?",
+        (display_url[:300], encrypted_proxy, now_iso(), account_id),
+    )
 
 
 def free_proxy(conn):

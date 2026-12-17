@@ -1,4 +1,4 @@
-"""Majelis Muse Studio v6.5.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
+"""Majelis Muse Studio v6.6.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import sqlite3
-import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,6 +24,7 @@ from app.hub import MuseHub, QueueFullError
 from app.keepalive import SessionKeepalive
 from app.muse_cookies import CookieParseError, mask_cookies, parse_cookies
 from app.muse_login import BrowserLoginError, BrowserLoginManager
+from app.proxy_utils import is_masked_proxy, mask_proxy_url, normalize_proxy_url
 from app.routes_workspace import bind_hub_getter
 from app.scheduler import DiscussionScheduler, ScheduleError, compute_next_run
 from app.security import StudioSecurityMiddleware
@@ -107,6 +107,9 @@ class MessageIn(BaseModel):
 
 class LoginStartIn(BaseModel):
     email: str = Field(min_length=3, max_length=160)
+    proxy_url: str = Field(default="", max_length=300)
+    proxy_id: str = Field(default="", max_length=64)
+    region: str = Field(default="", max_length=20)
 
 
 class LoginCompleteIn(BaseModel):
@@ -129,13 +132,14 @@ class ScheduleIn(BaseModel):
     weekdays: str = Field(default="1,2,3,4,5", max_length=32)
 
 
-def _validate_proxy(proxy_url: str) -> None:
+def _validate_proxy(proxy_url: str) -> str:
     p = (proxy_url or "").strip()
     if not p:
-        return
-    parsed = urllib.parse.urlparse(p)
-    if parsed.scheme not in ("http", "https", "socks5", "socks5h") or not parsed.hostname or any(c.isspace() for c in p):
-        raise HTTPException(status_code=422, detail="Proxy URL tidak valid (http/https/socks5://host:port).")
+        return ""
+    try:
+        return normalize_proxy_url(p)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _validate_members(conn, member_ids: list[str]) -> None:
@@ -159,7 +163,7 @@ def index() -> FileResponse:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "mode": "pure-muse", "version": "6.5.0"}
+    return {"status": "ok", "mode": "pure-muse", "version": "6.6.0"}
 
 
 @app.get("/api/events")
@@ -199,9 +203,24 @@ def get_accounts() -> dict:
         return {"accounts": db.list_accounts(conn), "avatars": list(db.AVATAR_STYLES)}
 
 
+def _resolve_account_proxy(
+    raw_proxy: str, existing: dict | None, account_id: str
+) -> tuple[str, bytes | None]:
+    if is_masked_proxy(raw_proxy) and existing:
+        enc = bytes(existing["encrypted_proxy"]) if existing.get("encrypted_proxy") else None
+        return str(existing.get("proxy_url") or ""), enc
+    norm = _validate_proxy(raw_proxy)
+    if not norm:
+        return "", None
+    enc = HUB.secrets.encrypt(norm, f"acct-proxy:{account_id}".encode("utf-8"))
+    return mask_proxy_url(norm), enc
+
+
 @app.post("/api/accounts")
 async def save_account(payload: MuseAccountIn) -> dict:
-    _validate_proxy(payload.proxy_url)
+    raw_proxy = (payload.proxy_url or "").strip()
+    if not is_masked_proxy(raw_proxy):
+        _validate_proxy(raw_proxy)
     with db.get_db() as conn:
         existing = db.get_account(conn, payload.id) if payload.id else None
         secret = (payload.secret or "").strip()
@@ -219,6 +238,8 @@ async def save_account(payload: MuseAccountIn) -> dict:
             ciphertext = bytes(existing["encrypted_secret"])
         else:
             raise HTTPException(status_code=422, detail="Cookie muse.ai wajib diisi (harus ada hatch_sess).")
+
+        stored_proxy, enc_proxy = _resolve_account_proxy(raw_proxy, existing, aid_tmp)
         try:
             aid = db.upsert_account(
                 conn,
@@ -228,7 +249,8 @@ async def save_account(payload: MuseAccountIn) -> dict:
                 desk_role=payload.desk_role,
                 role_prompt=payload.role_prompt,
                 avatar_style=payload.avatar_style,
-                proxy_url=payload.proxy_url,
+                proxy_url=stored_proxy,
+                encrypted_proxy=enc_proxy,
                 hint=hint,
                 enabled=payload.enabled,
             )
@@ -268,8 +290,19 @@ async def wake_account(account_id: str) -> dict:
 
 @app.post("/api/muse/login/start")
 async def muse_login_start(payload: LoginStartIn) -> dict:
+    proxy_url = ""
+    region = payload.region.strip()
+    if payload.proxy_id.strip():
+        with db.get_db() as conn:
+            row = db.get_proxy(conn, payload.proxy_id.strip())
+        if not row:
+            raise HTTPException(status_code=404, detail="Proxy pool tidak ditemukan.")
+        proxy_url = HUB.secrets.decrypt(bytes(row["encrypted_url"]), f"proxy:{row['id']}".encode("utf-8"))
+        region = region or str(row.get("region") or "US")
+    elif payload.proxy_url.strip():
+        proxy_url = _validate_proxy(payload.proxy_url)
     try:
-        return await LOGIN_MANAGER.start(payload.email)
+        return await LOGIN_MANAGER.start(payload.email, proxy_url=proxy_url, region=region)
     except BrowserLoginError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -295,9 +328,11 @@ async def muse_login_complete(payload: LoginCompleteIn) -> dict:
     except CookieParseError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    _validate_proxy(payload.proxy_url)
+    chosen_proxy = (payload.proxy_url or "").strip() or str(res.get("proxy_url") or "")
+    norm_proxy = _validate_proxy(chosen_proxy)
     aid = f"muse-{uuid.uuid4().hex[:12]}"
     ciphertext = HUB.secrets.encrypt(cookies, f"acct:{aid}".encode("utf-8"))
+    enc_proxy = HUB.secrets.encrypt(norm_proxy, f"acct-proxy:{aid}".encode("utf-8")) if norm_proxy else None
     with db.get_db() as conn:
         try:
             aid = db.upsert_account(
@@ -308,7 +343,8 @@ async def muse_login_complete(payload: LoginCompleteIn) -> dict:
                 desk_role=payload.desk_role,
                 role_prompt=payload.role_prompt,
                 avatar_style=payload.avatar_style,
-                proxy_url=payload.proxy_url,
+                proxy_url=mask_proxy_url(norm_proxy) if norm_proxy else "",
+                encrypted_proxy=enc_proxy,
                 hint=mask_cookies(cookies),
                 enabled=True,
                 status="online",

@@ -2,6 +2,18 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
+## [6.6.0] - 2026-12-17
+
+### Security & Networking (Proxy/VPN Hardening — Paket A)
+- **Fixed WebSocket (`wss://`) Proxy Bypass:** `build_curl_proxies()` in `app/proxy_utils.py` now populates `http`, `https`, `ws`, `wss`, and `all` schemes plus `CurlOpt.HTTPPROXYTUNNEL` for HTTP proxies so `wss://hatch.metaaivm.com/v1/noise` never leaks out the host IP.
+- **Fixed SOCKS5 DNS Leak:** Automatic `socks5://` → `socks5h://` normalization enforces remote DNS resolution across HTTP, WebSocket, and Exit-IP probes.
+- **Encrypted Account Proxies & Credential Masking:** Account proxies are now stored in `accounts.encrypted_proxy` (AES-256-GCM with AAD `acct-proxy:<id>`) while `GET /api/accounts` and `GET /api/rooms` strictly emit masked URLs (`scheme://***@host:port`); editing an account preserves its encrypted proxy when the masked placeholder is unchanged.
+- **Atomic Key Rotation for Proxy Pool:** `POST /api/security/rotate-key` now atomically re-encrypts `accounts.encrypted_secret`, `accounts.encrypted_proxy`, and `proxy_pool.encrypted_url` together via `SecretStore.rotate_items()`.
+- **Immediate Tunnel Reset on Assign:** `POST /api/accounts/{id}/assign-proxy` now drops the cached `MuseAccountClient` immediately (`await hub.drop_client`) so traffic switches to the newly assigned proxy without restarting.
+- **Playwright Auto-Login Proxy, WebRTC Anti-Leak, Timezone Matching & SOCKS5 Auth Bridge:** `BrowserLoginManager.start()` accepts `proxy_url` / `proxy_id` / `region`, disables non-proxied WebRTC UDP, matches browser `timezone_id`/`locale` to the proxy region, and runs an ephemeral local `Socks5AuthBridge` (RFC 1928/1929) whenever Chromium needs authenticated SOCKS5.
+- **Exit-IP Diagnostics & Same-IP Warm Cap (`≤2` accounts/IP):** Added `POST /api/proxies/{id}/test` and upgraded `POST /api/accounts/{id}/proxy-test` + Proxy Pool UI with real Exit IP, country, ISP, latency, `socks5h` DNS status, and Same-IP collision warnings.
+- Bumped Service Worker cache to `majelis-shell-v5`.
+
 ## [6.5.0] - 2026-12-17
 ### Changed
 - **Button Placement & Spatial Ergonomics (Law of Proximity)**:

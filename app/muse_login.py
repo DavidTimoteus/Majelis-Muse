@@ -16,6 +16,14 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
+from app.proxy_utils import (
+    Socks5AuthBridge,
+    normalize_proxy_url,
+    parse_playwright_proxy,
+    region_to_browser_profile,
+    sanitize_error_text,
+)
+
 log = logging.getLogger("majelis.muse_login")
 
 LOGIN_URL = "https://muse.ai/"
@@ -98,11 +106,13 @@ class _LoginSession:
     session_id: str
     email: str
     stage: str = "code"
+    proxy_url: str = ""
     created_at: float = field(default_factory=time.monotonic)
     pw: Any = None
     browser: Any = None
     context: Any = None
     page: Any = None
+    bridge: Socks5AuthBridge | None = None
 
 
 def _extract_muse_cookies(cookies: Iterable[dict]) -> str:
@@ -249,33 +259,61 @@ class BrowserLoginManager:
             for sid in [k for k, s in self._sessions.items() if (now - s.created_at) > self.ttl_seconds]:
                 await self.cancel(sid)
 
-    async def _launch_browser(self, pw: Any) -> Any:
-        args = ["--disable-blink-features=AutomationControlled", "--no-first-run", "--no-default-browser-check"]
+    async def _launch_browser(self, pw: Any, *, proxy: dict[str, str] | None = None) -> Any:
+        args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        if proxy:
+            args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+            args.append("--disable-features=WebRtcHideLocalIpsWithMdns")
         for channel in ("msedge", "chrome", None):
             try:
                 kw: dict[str, Any] = {"headless": True, "args": args}
                 if channel:
                     kw["channel"] = channel
+                if proxy:
+                    kw["proxy"] = proxy
                 return await pw.chromium.launch(**kw)
             except Exception:
                 continue
         raise BrowserLoginError("Tidak ada browser Edge/Chrome/Chromium headless yang tersedia.")
 
-    async def start(self, email: str) -> dict[str, Any]:
+    async def _prepare_context(
+        self, sess: _LoginSession, norm_proxy: str, region: str
+    ) -> None:
+        from playwright.async_api import async_playwright
+
+        proxy_cfg, needs_bridge = parse_playwright_proxy(norm_proxy)
+        if needs_bridge:
+            sess.bridge = Socks5AuthBridge(norm_proxy)
+            proxy_cfg = {"server": await sess.bridge.start()}
+        sess.pw = await async_playwright().start()
+        sess.browser = await self._launch_browser(sess.pw, proxy=proxy_cfg)
+        ctx_kw: dict[str, Any] = {"viewport": {"width": 1280, "height": 800}}
+        if norm_proxy:
+            tz, loc = region_to_browser_profile(region or "US")
+            ctx_kw.update(timezone_id=tz, locale=loc)
+        sess.context = await sess.browser.new_context(**ctx_kw)
+
+    async def start(self, email: str, *, proxy_url: str = "", region: str = "") -> dict[str, Any]:
         identifier = email.strip()
         if not identifier:
             raise BrowserLoginError("Masukkan email atau nomor HP akun muse.ai.")
         try:
-            from playwright.async_api import async_playwright
+            norm_proxy = normalize_proxy_url(proxy_url) if (proxy_url or "").strip() else ""
+        except ValueError as exc:
+            raise BrowserLoginError(str(exc)) from exc
+        try:
+            import playwright.async_api  # noqa: F401
         except ImportError as exc:
             raise BrowserLoginError("Playwright belum terpasang; gunakan tab Tempel Cookie.") from exc
 
         sid = uuid.uuid4().hex[:16]
-        sess = _LoginSession(session_id=sid, email=identifier)
+        sess = _LoginSession(session_id=sid, email=identifier, proxy_url=norm_proxy)
         try:
-            sess.pw = await async_playwright().start()
-            sess.browser = await self._launch_browser(sess.pw)
-            sess.context = await sess.browser.new_context(viewport={"width": 1280, "height": 800})
+            await self._prepare_context(sess, norm_proxy, region)
             await sess.context.add_init_script(WEBDRIVER_INIT)
             sess.page = await sess.context.new_page()
             await sess.page.goto(LOGIN_URL, wait_until="load", timeout=45_000)
@@ -313,7 +351,7 @@ class BrowserLoginManager:
             raise
         except Exception as exc:
             await self._close_session(sess)
-            raise BrowserLoginError(f"Gagal memulai login Muse: {exc}") from exc
+            raise BrowserLoginError(f"Gagal memulai login Muse: {sanitize_error_text(str(exc))}") from exc
 
     async def _fill_stage_secret(self, sess: _LoginSession, secret: str) -> bool:
         if sess.stage in ("code", "totp"):
@@ -330,8 +368,9 @@ class BrowserLoginManager:
         while time.monotonic() < deadline:
             raw = _extract_muse_cookies(await sess.context.cookies())
             if "hatch_sess=" in raw:
+                used_proxy = sess.proxy_url
                 await self.cancel(session_id)
-                return {"done": True, "cookies": raw}
+                return {"done": True, "cookies": raw, "proxy_url": used_proxy}
             elapsed = time.monotonic() - start_wait
             if elapsed >= 2.5:
                 hint = await _page_hint(sess.page)
@@ -385,7 +424,12 @@ class BrowserLoginManager:
 
     @staticmethod
     async def _close_session(sess: _LoginSession) -> None:
-        for obj, method in ((sess.context, "close"), (sess.browser, "close"), (sess.pw, "stop")):
+        for obj, method in (
+            (sess.context, "close"),
+            (sess.browser, "close"),
+            (sess.pw, "stop"),
+            (sess.bridge, "close"),
+        ):
             if obj is not None:
                 try:
                     await getattr(obj, method)()

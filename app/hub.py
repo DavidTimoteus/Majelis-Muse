@@ -306,16 +306,25 @@ class MuseHub:
         self._stop_gen: dict[str, int] = {}
         self._account_locks: dict[str, asyncio.Lock] = {}
 
+    def resolve_proxy(self, account_row: dict) -> str:
+        """Return decrypted per-account proxy URL (with legacy plaintext fallback)."""
+        aid = account_row["id"]
+        enc = account_row.get("encrypted_proxy")
+        if enc:
+            return self.secrets.decrypt(bytes(enc), f"acct-proxy:{aid}".encode("utf-8"))
+        return str(account_row.get("proxy_url") or "")
+
     def _get_client(self, account_row: dict) -> Any:
         aid = account_row["id"]
         if aid in self._clients:
             return self._clients[aid]
         secret = self.secrets.decrypt(bytes(account_row["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
+        proxy_url = self.resolve_proxy(account_row)
         if self._client_factory is not None:
             client = self._client_factory(account_row, secret)
         else:
             client = MuseAccountClient(
-                secret, vm_id=account_row.get("vm_id") or "", proxy_url=account_row.get("proxy_url") or ""
+                secret, vm_id=account_row.get("vm_id") or "", proxy_url=proxy_url
             )
         self._clients[aid] = client
         return client

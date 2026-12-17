@@ -24,7 +24,7 @@
                 <div class="brand-badge" aria-hidden="true">M</div>
                 <div>
                     <strong>Majelis Muse</strong>
-                    <small class="mono">STUDIO v6.5</small>
+                    <small class="mono">STUDIO v6.6</small>
                 </div>
             </div>
             <div class="rail-actions">
@@ -291,11 +291,22 @@
         <div id="orgPanel" class="agent-cards"></div>
 
         <div class="drawer-divider"></div>
-        <h3 class="sub-heading">Pool Proxy / VPN (utama US)</h3>
-        <p class="muted">VPN gratis US pakai akun Boss sendiri (Proton/Windscribe). Tambahkan proxy-nya ke pool, 1 IP per akun. Jangan proxy publik tidak dikenal.</p>
+        <h3 class="sub-heading">Pool Proxy / VPN (1 Akun 1 IP)</h3>
+        <p class="muted">Mendukung HTTP/HTTPS &amp; SOCKS5 (otomatis upgrade <code>socks5h://</code> anti-DNS leak + tunnel <code>wss://</code>). Hindari menyalakan VPN desktop global Windows saat memakai banyak akun tanpa proxy.</p>
         <div class="row-gap">
             <input id="proxyLabel" type="text" placeholder="Label (mis. US-1)" maxlength="80">
-            <input id="proxyUrl" type="text" placeholder="http://user:pass@host:port">
+            <select id="proxyRegion" aria-label="Region Proxy">
+                <option value="US">US</option>
+                <option value="SG">SG</option>
+                <option value="JP">JP</option>
+                <option value="DE">DE</option>
+                <option value="NL">NL</option>
+                <option value="UK">UK</option>
+                <option value="CA">CA</option>
+                <option value="AU">AU</option>
+                <option value="ID">ID</option>
+            </select>
+            <input id="proxyUrl" type="text" placeholder="socks5://user:pass@host:port atau http://…">
             <button id="addProxyBtn" class="btn soft sm" type="button">Tambah ke Pool</button>
         </div>
         <div id="proxyPanel" class="agent-cards"></div>
@@ -334,6 +345,19 @@
             <input id="eName" type="text" placeholder="Mis. Muse-2" maxlength="48">
             <label for="eDeskRole">Jabatan di Workspace</label>
             <input id="eDeskRole" type="text" placeholder="Mis. Reviewer &amp; Strategis" maxlength="48">
+            <label for="eProxy">Proxy Login &amp; Akun (opsional — anti IP-jump &amp; cocokkan timezone)</label>
+            <div class="row-gap">
+                <input id="eProxy" type="text" placeholder="socks5://user:pass@host:port atau kosongkan">
+                <select id="eProxyRegion" aria-label="Region Timezone Login">
+                    <option value="US">US</option>
+                    <option value="SG">SG</option>
+                    <option value="JP">JP</option>
+                    <option value="DE">DE</option>
+                    <option value="NL">NL</option>
+                    <option value="UK">UK</option>
+                    <option value="ID">ID</option>
+                </select>
+            </div>
             <label for="eEmail">Email / Nomor HP muse.ai</label>
             <div class="row-gap">
                 <input id="eEmail" type="email" placeholder="nama@email.com">
