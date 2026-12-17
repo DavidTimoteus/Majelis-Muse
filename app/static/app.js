@@ -305,6 +305,7 @@ class MuseStudioApp {
         document.getElementById("createRoomBtn").addEventListener("click", () => this.createRoom());
         document.getElementById("saveRoomBtn").addEventListener("click", () => this.saveRoomSettings());
         document.getElementById("deleteRoomBtn").addEventListener("click", () => this.deleteRoom());
+        document.getElementById("deleteRoomTopBtn").addEventListener("click", () => this.deleteRoom());
         document.getElementById("saveBriefBtn").addEventListener("click", () => this.saveBrief());
         document.getElementById("addTaskBtn").addEventListener("click", () => this.addTask());
         document.getElementById("saveSchedBtn").addEventListener("click", () => this.saveSchedule());
