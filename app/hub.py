@@ -140,6 +140,16 @@ def build_prompt(
         )
 
     hist = list(history[-30:])
+    # Delta prompt: the muse.ai session is persistent per room member, so
+    # the agent already holds everything up to its own last reply. Resending
+    # full history every turn wastes tokens and latency; send only what is
+    # new since then. First turn (no session) still gets full context.
+    if member.get("muse_session_id"):
+        own = [i for i, m in enumerate(hist)
+               if m.get("sender_id") == member.get("id")
+               and m.get("sender_kind") == "agent"]
+        if own:
+            hist = hist[own[-1] + 1:]
     # The newest user message is repeated as [Arahan terbaru]; drop its copy.
     if hist and hist[-1].get("sender_kind") == "user" and (hist[-1].get("content") or "").strip() == user_text.strip():
         hist.pop()

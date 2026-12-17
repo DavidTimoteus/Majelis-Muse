@@ -240,6 +240,7 @@ class MuseStudioApp {
         document.getElementById("railBackdrop").addEventListener("click", () => this.toggleMobileRail(false));
 
         document.getElementById("newRoomBtn").addEventListener("click", () => this.openNewRoom());
+        document.getElementById("diskusiBtn").addEventListener("click", () => this.openDiskusiRoom());
         document.getElementById("heroNewRoomBtn").addEventListener("click", () => this.openNewRoom());
         document.getElementById("roomSettingsBtn").addEventListener("click", () => this.openRoomSettings());
         document.getElementById("exportRoomBtn").addEventListener("click", () => this.exportRoomMarkdown());
@@ -925,6 +926,20 @@ class MuseStudioApp {
             }
         }
         this.openModal("newRoomModal");
+    }
+
+    async openDiskusiRoom() {
+        const existing = this.rooms.find((r) => r.name === "Diskusi Antar Agent");
+        if (existing) { await this.selectRoom(existing.id); return; }
+        const ids = this.accounts.filter((a) => a.enabled).map((a) => a.id);
+        if (!ids.length) return;
+        const res = await this.api("/api/rooms", { method: "POST", body: JSON.stringify({
+            name: "Diskusi Antar Agent", kind: "group", member_ids: ids,
+            auto_mode: "majelis",
+            brief: "Ruang khusus antar agent bertukar pesan dan berbagi ide. Usulan, kritik, sintesis. Bukan ruang eksekusi.",
+        }) });
+        await this.loadRooms();
+        await this.selectRoom(res.room.id);
     }
 
     async createRoom() {
