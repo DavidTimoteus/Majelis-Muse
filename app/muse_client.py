@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -31,6 +32,8 @@ from typing import Any, Callable
 from app.muse_cookies import parse_cookies
 from app.muse_noise import NoiseXXSession
 from app.muse_proto import get_proto_classes
+
+log = logging.getLogger(__name__)
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

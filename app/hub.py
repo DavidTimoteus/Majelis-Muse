@@ -8,6 +8,7 @@ round progress tracking, task execution, and Markdown room export.
 from __future__ import annotations
 
 import asyncio
+import logging
 import mimetypes
 import re
 from pathlib import Path
@@ -18,6 +19,8 @@ from app.attachments import AttachmentStore
 from app.crypto import SecretStore
 from app.events import bus
 from app.muse_client import MuseAccountClient, ReplyResult
+
+log = logging.getLogger(__name__)
 
 ALL_TOKENS = ("@all", "@semua", "@everyone", "@diskusi")
 MAX_QUEUED_TURNS_PER_ROOM = 5
@@ -437,6 +440,13 @@ class MuseHub:
         results = await asyncio.gather(*(self.sync_usage(i) for i in ids), return_exceptions=True)
         return sum(1 for r in results if isinstance(r, dict))
 
+    def cleanup_room(self, room_id: str) -> None:
+        self._room_locks.pop(room_id, None)
+        self._cancel_events.pop(room_id, None)
+
+    def cleanup_account(self, account_id: str) -> None:
+        self._account_locks.pop(account_id, None)
+
     def stop_room(self, room_id: str) -> bool:
         # Bump the generation so queued (not yet running) turns also stop.
         self._stop_gen[room_id] = self._stop_gen.get(room_id, 0) + 1
@@ -498,7 +508,7 @@ class MuseHub:
                 if late:
                     self._save_generated_files(room_id, msg_id, late)
             except Exception:
-                pass
+                log.debug('suppressed exception', exc_info=True)
 
         task = asyncio.create_task(_watch())
         self._bg_tasks.add(task)
@@ -637,7 +647,7 @@ class MuseHub:
                     try:
                         on_complete(last_output)
                     except Exception:
-                        pass
+                        log.debug('suppressed exception', exc_info=True)
 
     async def _download_reply_media(self, room_id: str, msg_id: int, client: Any, res: ReplyResult) -> list[dict]:
         if not res.ok or not res.media_refs or not hasattr(client, "download_media"):
@@ -726,7 +736,7 @@ class MuseHub:
                                                            rec.get("path", ""), rec.get("summary", ""),
                                                            rec.get("decision", "allow_once"))
                     except Exception:
-                        pass
+                        log.debug('suppressed exception', exc_info=True)
                     await asyncio.sleep(5)
             approve_task = asyncio.create_task(_auto_allow())
         try:

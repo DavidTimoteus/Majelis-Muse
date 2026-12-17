@@ -30,6 +30,22 @@ from app.security import (
 
 router = APIRouter()
 _login_failures: list[float] = []
+
+
+def _load_login_failures() -> list[float]:
+    import json as _json
+    with db.get_db() as conn:
+        raw = db.kv_get(conn, "auth.login_failures", "")
+    try:
+        return [float(t) for t in _json.loads(raw or "[]")]
+    except Exception:
+        return []
+
+
+def _save_login_failures(failures: list[float]) -> None:
+    import json as _json
+    with db.get_db() as conn:
+        db.kv_set(conn, "auth.login_failures", _json.dumps(failures))
 LOGIN_MAX_FAILURES = 5
 LOGIN_WINDOW_SECONDS = 300.0
 _hub_getter: Callable | None = None
@@ -99,15 +115,19 @@ def auth_login(payload: AuthPasswordIn, response: Response) -> dict:
         stored = db.kv_get(conn, AUTH_KV_KEY)
     if not stored:
         return {"ok": True, "unlocked": True}
-    now = time.monotonic()
-    _login_failures[:] = [t for t in _login_failures if now - t < LOGIN_WINDOW_SECONDS]
+    now = time.time()
+    _login_failures[:] = [t for t in _load_login_failures()
+                          if now - t < LOGIN_WINDOW_SECONDS]
     if len(_login_failures) >= LOGIN_MAX_FAILURES:
+        log_event("auth.rate_limited", status="429")
         raise HTTPException(status_code=429, detail="Terlalu banyak percobaan. Tunggu 5 menit.")
     if not verify_password(payload.password, stored):
         _login_failures.append(now)
+        _save_login_failures(_login_failures)
         log_event("auth.login_failed", status="401")
         raise HTTPException(status_code=401, detail="Password studio salah.")
     _login_failures.clear()
+    _save_login_failures([])
     if password_needs_rehash(stored):
         with db.get_db() as conn:
             db.kv_set(conn, AUTH_KV_KEY, hash_password(payload.password))

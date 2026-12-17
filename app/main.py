@@ -161,7 +161,11 @@ def health() -> dict[str, str]:
 async def sse_events(request: Request) -> StreamingResponse:
     async def _gen():
         yield 'event: connected\ndata: {"ok":true}\n\n'
-        gen = bus.subscribe()
+        try:
+            last_id = int(request.headers.get("last-event-id") or 0)
+        except ValueError:
+            last_id = 0
+        gen = bus.subscribe(last_id)
         try:
             while True:
                 if await request.is_disconnected():
@@ -236,6 +240,7 @@ async def remove_account(account_id: str) -> dict:
     with db.get_db() as conn:
         if not db.delete_account(conn, account_id):
             raise HTTPException(status_code=404, detail="Agen Muse tidak ditemukan.")
+    HUB.cleanup_account(account_id)
     log_event("account.deleted", account_id=account_id)
     bus.publish("accounts.changed", {"account_id": account_id})
     return {"ok": True}
@@ -364,6 +369,7 @@ def remove_room(room_id: str) -> dict:
     with db.get_db() as conn:
         if not db.delete_room(conn, room_id):
             raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
+    HUB.cleanup_room(room_id)
     log_event("room.deleted", room_id=room_id)
     bus.publish("rooms.changed", {"room_id": room_id})
     return {"ok": True}

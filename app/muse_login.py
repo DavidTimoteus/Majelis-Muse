@@ -282,7 +282,7 @@ class BrowserLoginManager:
             try:
                 await sess.page.wait_for_load_state("networkidle", timeout=5_000)
             except Exception:
-                pass
+                log.debug('suppressed exception', exc_info=True)
             await asyncio.sleep(0.6)
 
             field_sel = await _wait_visible(sess.page, IDENTIFIER_SELECTORS, 25_000)
