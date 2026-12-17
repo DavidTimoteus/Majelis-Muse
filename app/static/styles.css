@@ -608,3 +608,12 @@ label { font-size: 13px; font-weight: 600; }
     .drawer-tabs .tab-pill { flex: 1 1 30%; }
     .msg-bubble { max-width: 92vw; }
 }
+
+/* Design audit 17 Des: prioritas P1-P2 */
+.drawer-tabs .tab-pill { white-space: nowrap; }
+.agent-card small { overflow-wrap: anywhere; }
+.room-topbar-right { flex-wrap: wrap; justify-content: flex-end; }
+@media (max-width: 820px) {
+    .room-topbar-right .btn { flex: 1 1 auto; }
+    .agent-card-top { flex-wrap: wrap; }
+}
