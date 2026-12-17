@@ -59,6 +59,7 @@ class SessionKeepalive:
                     vm_id = str(info.get("vm_id") or acct.get("vm_id") or "")
                     with db.get_db() as conn:
                         db.set_account_status(conn, aid, "online", error="", vm_id=vm_id or None)
+                    await self.hub.sync_usage(aid)
                     return True
                 except Exception as exc:
                     log.debug("keepalive failed for %s: %s", aid, exc)

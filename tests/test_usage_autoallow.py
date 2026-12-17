@@ -105,6 +105,9 @@ class UsageApiTests(unittest.TestCase):
                     ok = client.post(f"/api/accounts/{aid}/feature", json={"action": "quota"})
                     self.assertEqual(ok.status_code, 200, ok.text)
                     self.assertTrue(ok.json()["room_id"])
+                    with patch("app.hub.MuseHub.sync_all_usage", return_value=1):
+                        synced = client.post("/api/usage/sync")
+                    self.assertEqual(synced.json()["synced"], 1)
                     html = client.get("/").text
                     self.assertIn("usagePanel", html)
                     self.assertIn("editAutoAllow", html)
@@ -115,3 +118,14 @@ class UsageApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DirectSyncParseTests(unittest.TestCase):
+    def test_parse_usage_payload_shapes(self):
+        from app.muse_client import parse_usage_payload
+        p = parse_usage_payload({"plan": "Free plan", "weekly_used_pct": 1.0,
+                                 "weekly_reset": "Dec 21", "additional_used_pct": 7,
+                                 "tokens_left": "28B"})
+        self.assertEqual(p["weekly_used_pct"], 100.0)
+        self.assertEqual(p["additional_left"], "28B")
+        self.assertIsNone(parse_usage_payload({"vm_id": "x"}))

@@ -304,3 +304,12 @@ async def run_account_feature(account_id: str, payload: FeatureIn) -> dict:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     log_event("account.feature", account_id=account_id, status=payload.action)
     return {"ok": True, "room_id": room["id"], "message_id": msg["id"], "action": payload.action}
+
+
+@router.post("/api/usage/sync")
+async def sync_usage() -> dict:
+    """Direct automatic quota sync for every account; costs no agent tokens."""
+    assert _hub_getter is not None
+    synced = await _hub_getter().sync_all_usage()
+    with db.get_db() as conn:
+        return {"ok": True, "synced": synced, "accounts": db.usage_summary(conn)}

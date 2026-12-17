@@ -995,7 +995,7 @@ class MuseStudioApp {
     async loadUsage() {
         const box = document.getElementById("usagePanel");
         if (!box) return;
-        const data = await this.api("/api/usage");
+        const data = await this.api("/api/usage/sync", { method: "POST" }).catch(() => this.api("/api/usage"));
         box.replaceChildren();
         if (!data.accounts.length) { box.append(this.el("p", "muted", "Belum ada akun.")); return; }
         for (const a of data.accounts) {

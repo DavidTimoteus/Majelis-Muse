@@ -324,6 +324,41 @@ class MuseHub:
         ok, detail = await client.wake()
         return {"ok": ok, "detail": detail}
 
+    async def sync_usage(self, account_id: str) -> dict | None:
+        """Direct quota sync from muse.ai; no agent message, no token cost."""
+        from app.muse_client import fetch_usage_direct
+        with db.get_db() as conn:
+            acct = db.get_account(conn, account_id)
+        if not acct:
+            return None
+        try:
+            cookies = self.secrets.decrypt(bytes(acct["encrypted_secret"]),
+                                           f"acct:{account_id}".encode("utf-8"))
+            quota = await asyncio.to_thread(fetch_usage_direct, cookies,
+                                            proxy_url=acct.get("proxy_url") or "")
+        except Exception:
+            return None
+        if not quota:
+            return None
+        report = "\n".join([
+            f"PLAN: {quota.get('plan') or '-'}",
+            f"WEEKLY_USED_PCT: {quota.get('weekly_used_pct') if quota.get('weekly_used_pct') is not None else '-'}",
+            f"WEEKLY_RESET: {quota.get('weekly_reset') or '-'}",
+            f"ADDITIONAL_USED_PCT: {quota.get('additional_used_pct') if quota.get('additional_used_pct') is not None else '-'}",
+            f"ADDITIONAL_LEFT: {quota.get('additional_left') or '-'}",
+            f"ADDITIONAL_EXPIRY: {quota.get('additional_expiry') or '-'}",
+        ])
+        with db.get_db() as conn:
+            db.save_quota_snapshot(conn, account_id, report)
+        bus.publish("usage.changed", {"account_id": account_id})
+        return quota
+
+    async def sync_all_usage(self) -> int:
+        with db.get_db() as conn:
+            ids = [a["id"] for a in db.list_accounts(conn) if a.get("enabled", 1)]
+        results = await asyncio.gather(*(self.sync_usage(i) for i in ids), return_exceptions=True)
+        return sum(1 for r in results if isinstance(r, dict))
+
     def stop_room(self, room_id: str) -> bool:
         # Bump the generation so queued (not yet running) turns also stop.
         self._stop_gen[room_id] = self._stop_gen.get(room_id, 0) + 1
@@ -597,6 +632,16 @@ class MuseHub:
             bus.publish("message.updated", {"room_id": room_id, "message": updated})
             return prev_relay_output
         acct_lock = self._account_locks.setdefault(member["id"], asyncio.Lock())
+        approve_task = None
+        if room.get("auto_allow") and hasattr(client, "approve_pending"):
+            async def _auto_allow() -> None:
+                while True:
+                    try:
+                        await client.approve_pending()
+                    except Exception:
+                        pass
+                    await asyncio.sleep(5)
+            approve_task = asyncio.create_task(_auto_allow())
         try:
             async with acct_lock:  # one in-flight turn per Muse account, across rooms
                 res: ReplyResult = await asyncio.wait_for(
@@ -607,6 +652,9 @@ class MuseHub:
             res = ReplyResult(ok=False, error="Timeout menunggu balasan VM Muse (240 detik).")
         except Exception as exc:
             res = ReplyResult(ok=False, error=str(exc)[:300])
+        finally:
+            if approve_task is not None:
+                approve_task.cancel()
 
         saved_media = await self._download_reply_media(room_id, placeholder["id"], client, res)
         updated = self._finalize_reply_message(room_id, member, placeholder["id"], res, saved_media)

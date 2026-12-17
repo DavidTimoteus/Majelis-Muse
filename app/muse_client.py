@@ -51,6 +51,8 @@ ROUTES: dict[str, dict[str, str]] = {
     "session.start": {"http": "POST", "path": "/session/start"},
     "vm.health": {"http": "GET", "path": "/health"},
     "fs.write": {"http": "POST", "path": "/fs/write"},
+    "egress.approvals": {"http": "GET", "path": "/approvals"},
+    "egress.approval.decide": {"http": "POST", "path": "/approvals/{approval_id}/decide"},
 }
 
 
@@ -154,6 +156,92 @@ def fetch_hatch_token(cookies: str, access_token: str, vm_id: str, *, proxy_url:
     if not token:
         raise MuseError("Hatch token kosong.")
     return str(token)
+
+
+USAGE_CANDIDATE_PATHS = (
+    "/api/session",
+    "/api/subscription",
+    "/api/usage",
+    "/api/account/usage",
+    "/api/billing/usage",
+    "/api/plan",
+)
+
+
+def _find_key(obj: Any, names: tuple[str, ...]) -> Any:
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            if key.lower() in names and val not in (None, ""):
+                return val
+        for val in obj.values():
+            found = _find_key(val, names)
+            if found not in (None, ""):
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _find_key(item, names)
+            if found not in (None, ""):
+                return found
+    return None
+
+
+def parse_usage_payload(payload: Any) -> dict | None:
+    """Extract plan/weekly/additional quota from any muse.ai payload shape."""
+    if not isinstance(payload, (dict, list)):
+        return None
+    plan = _find_key(payload, ("plan_name", "plan", "tier", "subscription_plan"))
+    weekly_pct = _find_key(payload, ("weekly_used_pct", "weekly_usage_percent",
+                                     "weekly_percent_used", "usage_percent", "percent_used"))
+    weekly_reset = _find_key(payload, ("weekly_reset", "weekly_resets_at", "reset_at",
+                                       "resets_at", "limit_resets_at", "reset_date"))
+    add_pct = _find_key(payload, ("additional_used_pct", "additional_usage_percent",
+                                  "additional_percent_used"))
+    add_left = _find_key(payload, ("additional_left", "additional_tokens_left",
+                                   "tokens_left", "remaining_tokens"))
+    add_expiry = _find_key(payload, ("additional_expiry", "additional_expires_at",
+                                     "expires_at", "expiry"))
+    if plan is None and weekly_pct is None and add_left is None:
+        return None
+
+    def pct(v):
+        try:
+            f = float(str(v).rstrip("%"))
+        except (TypeError, ValueError):
+            return None
+        return round(f * 100, 1) if 0 < f <= 1 else max(0.0, min(100.0, f))
+
+    return {
+        "plan": str(plan) if plan else None,
+        "weekly_used_pct": pct(weekly_pct),
+        "weekly_reset": str(weekly_reset) if weekly_reset else None,
+        "additional_used_pct": pct(add_pct),
+        "additional_left": str(add_left) if add_left is not None else None,
+        "additional_expiry": str(add_expiry) if add_expiry else None,
+    }
+
+
+def fetch_usage_direct(cookies: str, *, proxy_url: str = "") -> dict | None:
+    """Sync quota straight from muse.ai with the account cookie.
+
+    Tries the known session endpoint first, then candidate usage endpoints;
+    returns the first payload that carries plan/weekly/additional fields.
+    No agent message is sent, so syncing costs no tokens.
+    """
+    for path in USAGE_CANDIDATE_PATHS:
+        try:
+            r = _request_with_retry("GET", f"https://muse.ai{path}",
+                                    headers=_headers(cookies), proxies=_proxies(proxy_url), timeout=20)
+        except Exception:
+            continue
+        if r.status_code != 200:
+            continue
+        try:
+            parsed = parse_usage_payload(r.json())
+        except Exception:
+            parsed = None
+        if parsed:
+            return parsed
+    return None
 
 
 def wake_vm(cookies: str, access_token: str, vm_id: str, *, proxy_url: str = "") -> bool:
@@ -522,6 +610,41 @@ class MuseAccountClient:
             return True, f"Tersambung penuh · VM {self.vm_id}", self.vm_id
         except Exception as exc:
             return False, str(exc), self.vm_id
+
+    async def approve_pending(self, *, skip_keywords: tuple[str, ...] = ("pay", "payment", "delete", "send", "transfer")) -> int:
+        """Auto-allow: approve pending egress approvals once, skipping risky ones."""
+        gw = await self._gw_live()
+        data = await asyncio.to_thread(gw.call_json, "egress.approvals", body={}, timeout=10)
+        rows = []
+        if isinstance(data, dict):
+            rows = data.get("pending_approvals") or data.get("pending") or []
+        approved = 0
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or row.get("status") not in (None, "pending"):
+                continue
+            aid = str(row.get("approval_id") or "")
+            if not aid:
+                continue
+            text = " ".join(str(row.get(k) or "") for k in
+                            ("host", "path", "purpose_summary", "short_explanation", "action_description")).lower()
+            if any(k in text for k in skip_keywords):
+                continue
+            opts = row.get("decision_options") or []
+            kinds = [str(o.get("kind")) for o in opts if isinstance(o, dict)]
+            decision = "allow_once" if (not kinds or "allow_once" in kinds) else None
+            if not decision:
+                continue
+            body = {"approval_id": aid, "decision": decision, "notification_channel": "ui"}
+            rev = row.get("message_revision")
+            if isinstance(rev, (int, float)) and rev >= 0:
+                body["expected_message_revision"] = rev
+            try:
+                await asyncio.to_thread(gw.call_json, "egress.approval.decide",
+                                        path_params={"approval_id": aid}, body=body)
+                approved += 1
+            except Exception:
+                continue
+        return approved
 
     async def wake(self) -> tuple[bool, str]:
         try:
