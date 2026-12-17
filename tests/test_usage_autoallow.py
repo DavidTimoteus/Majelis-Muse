@@ -163,3 +163,35 @@ class DirectFeatureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result["ok"])
                 self.assertIn("goals: langsung", result["lines"])
                 await hub.aclose()
+
+
+class OrgFeatureTests(unittest.TestCase):
+    def test_org_skills_dashboard_dev(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "o.db"):
+                db.init_db()
+                hub = MuseHub(Path(td) / "k", client_factory=lambda row, _s: FakeClient(row["name"]))
+                main.app.state.hub = hub
+                with db.get_db() as conn:
+                    cipher = hub.secrets.encrypt("hatch_sess=s", b"acct:muse-a")
+                    aid = db.upsert_account(conn, account_id="muse-a", name="A", ciphertext=cipher)
+                    rid = db.create_room(conn, "Grup", "group", [aid])
+                with TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                    self.assertEqual(client.post(f"/api/accounts/{aid}/org-role",
+                                                 json={"org_role": "mandor"}).status_code, 200)
+                    dash = client.get("/api/dashboard").json()
+                    self.assertEqual(dash["mandor"], 1)
+                    templates = client.get("/api/skills/templates").json()["templates"]
+                    self.assertGreaterEqual(len(templates), 6)
+                    created = client.post("/api/skills/templates", json={
+                        "name": "Klip", "category": "video", "desk_role": "Clipper",
+                        "role_prompt": "Hook kuat."}).json()["template"]
+                    applied = client.post(f"/api/accounts/{aid}/apply-skill/{created['id']}")
+                    self.assertEqual(applied.status_code, 200)
+                    delegated = client.post(f"/api/rooms/{rid}/delegate", json={
+                        "title": "Buat klip", "assignee_id": aid}).json()
+                    self.assertEqual(delegated["task"]["title"], "Buat klip")
+                    self.assertEqual(client.get("/api/dev/info").json()["version"], "6.0.0")
+                    self.assertEqual(len(client.get("/api/account-creator/plan").json()["steps"]), 4)
+                    proxy = client.post(f"/api/accounts/{aid}/proxy-test").json()
+                    self.assertFalse(proxy["proxy"])
