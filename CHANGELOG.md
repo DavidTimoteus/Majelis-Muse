@@ -4,6 +4,11 @@ All notable changes to **Majelis Muse Studio** are documented here.
 
 ## [Unreleased]
 ### Added
+- Token usage per account: local chars/4 estimate ledger with today/7d/30d/total windows and 14-day bars in the agents drawer, plus official quota snapshots reported by the agent itself via subscription-status (Muse reports usage against allowance, not exact token balance).
+- Muse feature actions per agent (Kuota/Status/Goal/Jadwal/VM) sent to its direct room.
+- Auto-Allow per room (default off): routine reversible agent actions pre-approved in prompt, Majelis decisions auto-approved into tasks; payment/sending/deletion still require explicit owner approval.
+
+### Added
 - Majelis v6.1: per-room synthesizer choice, reply budget (full 2N+1 / lean N+1 / minimal 2) with visible estimate in composer and room settings, and a Disent section in synthesis recorded on the decision board and Markdown export. Additive DB migration for existing databases.
 
 ### Added

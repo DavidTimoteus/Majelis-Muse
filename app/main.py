@@ -91,6 +91,7 @@ class RoomUpdateIn(BaseModel):
     member_ids: list[str] | None = Field(default=None, min_length=1, max_length=20)
     synthesizer_id: str | None = Field(default=None, max_length=64)
     majelis_budget: int | None = Field(default=None, ge=0, le=100)
+    auto_allow: bool | None = None
 
 
 class MessageIn(BaseModel):
@@ -348,7 +349,7 @@ def edit_room(room_id: str, payload: RoomUpdateIn) -> dict:
         if not db.update_room(
             conn, room_id, name=payload.name, auto_mode=payload.auto_mode, brief=payload.brief,
             member_ids=payload.member_ids, synthesizer_id=payload.synthesizer_id,
-            majelis_budget=payload.majelis_budget,
+            majelis_budget=payload.majelis_budget, auto_allow=payload.auto_allow,
         ):
             raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
         room = db.get_room(conn, room_id)

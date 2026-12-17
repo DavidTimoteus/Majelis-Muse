@@ -58,7 +58,8 @@ def _ensure_columns(conn) -> None:
     """Additive column migration for existing databases (v6.1)."""
     wanted = {
         "rooms": {"synthesizer_id": "TEXT NOT NULL DEFAULT ''",
-                  "majelis_budget": "INTEGER NOT NULL DEFAULT 0"},
+                  "majelis_budget": "INTEGER NOT NULL DEFAULT 0",
+                  "auto_allow": "INTEGER NOT NULL DEFAULT 0"},
         "room_decisions": {"dissent": "TEXT NOT NULL DEFAULT ''"},
     }
     for table, cols in wanted.items():
@@ -106,6 +107,7 @@ def init_db() -> None:
                 brief TEXT NOT NULL DEFAULT '',
                 synthesizer_id TEXT NOT NULL DEFAULT '',
                 majelis_budget INTEGER NOT NULL DEFAULT 0,
+                auto_allow INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -205,6 +207,26 @@ def init_db() -> None:
                 decided_at TEXT,
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS usage_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL,
+                room_id TEXT NOT NULL DEFAULT '',
+                prompt_chars INTEGER NOT NULL DEFAULT 0,
+                reply_chars INTEGER NOT NULL DEFAULT 0,
+                est_tokens INTEGER NOT NULL DEFAULT 0,
+                ok INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_account_time ON usage_events(account_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS quota_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL,
+                report TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_quota_account ON quota_snapshots(account_id, id);
 
             CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
@@ -429,6 +451,7 @@ def update_room(
     member_ids: list[str] | None = None,
     synthesizer_id: str | None = None,
     majelis_budget: int | None = None,
+    auto_allow: bool | None = None,
 ) -> bool:
     room = get_room(conn, room_id)
     if not room:
@@ -438,9 +461,10 @@ def update_room(
     new_brief = room["brief"] if brief is None else brief.strip()[:4000]
     new_synth = room.get("synthesizer_id", "") if synthesizer_id is None else synthesizer_id.strip()[:64]
     new_budget = room.get("majelis_budget", 0) if majelis_budget is None else max(0, min(int(majelis_budget), 100))
+    new_auto = room.get("auto_allow", 0) if auto_allow is None else (1 if auto_allow else 0)
     conn.execute(
-        "UPDATE rooms SET name = ?, auto_mode = ?, brief = ?, synthesizer_id = ?, majelis_budget = ?, updated_at = ? WHERE id = ?",
-        (new_name, new_mode, new_brief, new_synth, new_budget, now_iso(), room_id),
+        "UPDATE rooms SET name = ?, auto_mode = ?, brief = ?, synthesizer_id = ?, majelis_budget = ?, auto_allow = ?, updated_at = ? WHERE id = ?",
+        (new_name, new_mode, new_brief, new_synth, new_budget, new_auto, now_iso(), room_id),
     )
     if member_ids is not None:
         old_sessions = {m["id"]: m.get("muse_session_id", "") for m in room["members"]}
@@ -792,3 +816,103 @@ def approve_decision_to_tasks(conn, room_id, decision_id):
         titles = [decision["title"]]
     tasks = [create_task(conn, room_id, title, assignee) for title in titles]
     return decision, tasks
+
+
+# ---------------------------------------------------------------------------
+# Token usage ledger (local estimate) + official quota snapshots
+# Muse reports usage against the subscription allowance, not an exact token
+# balance, so est_tokens is a chars/4 estimate of traffic Majelis sent and
+# received. Official allowance text comes from the agent itself
+# (subscription-status) and is stored as a quota snapshot.
+# ---------------------------------------------------------------------------
+
+
+def estimate_tokens(prompt_chars: int, reply_chars: int) -> int:
+    return max(0, (prompt_chars + reply_chars + 3) // 4)
+
+
+def record_usage(conn, account_id, room_id, prompt_chars, reply_chars, ok=True):
+    conn.execute(
+        "INSERT INTO usage_events (account_id, room_id, prompt_chars, reply_chars, est_tokens, ok, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (account_id, room_id, int(prompt_chars), int(reply_chars),
+         estimate_tokens(int(prompt_chars), int(reply_chars)), 1 if ok else 0, now_iso()),
+    )
+
+
+def usage_summary(conn) -> list[dict]:
+    """Per-account estimated tokens: today / 7d / 30d / total + replies."""
+    accounts = conn.execute(
+        "SELECT id, name, status FROM accounts WHERE kind = 'muse' ORDER BY name"
+    ).fetchall()
+    out = []
+    for acct in accounts:
+        row = {"account_id": acct["id"], "name": acct["name"], "status": acct["status"]}
+        agg = conn.execute(
+            """
+            SELECT
+              COALESCE(SUM(CASE WHEN date(created_at) = date('now') THEN est_tokens END),0) today_t,
+              SUM(CASE WHEN date(created_at) = date('now') THEN 1 ELSE 0 END) today_n,
+              COALESCE(SUM(CASE WHEN created_at >= datetime('now','-7 days') THEN est_tokens END),0) week_t,
+              SUM(CASE WHEN created_at >= datetime('now','-7 days') THEN 1 ELSE 0 END) week_n,
+              COALESCE(SUM(CASE WHEN created_at >= datetime('now','-30 days') THEN est_tokens END),0) month_t,
+              SUM(CASE WHEN created_at >= datetime('now','-30 days') THEN 1 ELSE 0 END) month_n,
+              COALESCE(SUM(est_tokens),0) total_t, COUNT(*) total_n
+            FROM usage_events WHERE account_id = ?
+            """,
+            (acct["id"],),
+        ).fetchone()
+        for label in ("today", "week", "month", "total"):
+            row[label] = {"est_tokens": int(agg[f"{label}_t"] or 0),
+                          "replies": int(agg[f"{label}_n"] or 0)}
+        daily = conn.execute(
+            "SELECT date(created_at) d, SUM(est_tokens) t FROM usage_events "
+            "WHERE account_id = ? AND created_at >= datetime('now', '-14 days') "
+            "GROUP BY d ORDER BY d",
+            (acct["id"],),
+        ).fetchall()
+        row["daily_14d"] = [{"date": r["d"], "est_tokens": int(r["t"] or 0)} for r in daily]
+        snap = conn.execute(
+            "SELECT report, created_at FROM quota_snapshots WHERE account_id = ? ORDER BY id DESC LIMIT 1",
+            (acct["id"],),
+        ).fetchone()
+        row["quota_snapshot"] = dict(snap) if snap else None
+        row["quota"] = parse_quota_report(snap["report"]) if snap else None
+        out.append(row)
+    return out
+
+
+def save_quota_snapshot(conn, account_id, report):
+    conn.execute(
+        "INSERT INTO quota_snapshots (account_id, report, created_at) VALUES (?, ?, ?)",
+        (account_id, report.strip()[:4000], now_iso()),
+    )
+
+
+def parse_quota_report(report: str) -> dict:
+    """Parse the structured quota report into plan/weekly/additional fields."""
+    fields = {}
+    for line in (report or "").splitlines():
+        if ":" in line:
+            key, _, val = line.partition(":")
+            fields[key.strip().upper()] = val.strip()
+
+    def pct(key):
+        raw = fields.get(key, "").rstrip("%").strip()
+        try:
+            return max(0.0, min(100.0, float(raw)))
+        except ValueError:
+            return None
+
+    def clean(key):
+        val = fields.get(key, "")
+        return val if val and val != "-" else None
+
+    return {
+        "plan": clean("PLAN"),
+        "weekly_used_pct": pct("WEEKLY_USED_PCT"),
+        "weekly_reset": clean("WEEKLY_RESET"),
+        "additional_used_pct": pct("ADDITIONAL_USED_PCT"),
+        "additional_left": clean("ADDITIONAL_LEFT"),
+        "additional_expiry": clean("ADDITIONAL_EXPIRY"),
+    }

@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from app import db
 from app.auditlog import log_event
 from app.events import bus
-from app.hub import format_room_markdown
+from app.hub import FEATURE_PROMPTS, QueueFullError, format_room_markdown
 from app.security import (
     AUTH_KV_KEY,
     COOKIE_NAME,
@@ -269,3 +269,47 @@ def _decide(room_id: str, decision_id: int, status: str) -> dict:
     log_event("decision." + status, room_id=room_id, status=status)
     bus.publish("decisions.changed", {"room_id": room_id, "decision": decision})
     return {"ok": True, "decision": decision}
+
+
+@router.get("/api/usage")
+def get_usage() -> dict:
+    with db.get_db() as conn:
+        return {"accounts": db.usage_summary(conn),
+                "note": "est_tokens = estimasi lokal chars/4 dari lalu lintas Majelis; kuota resmi Muse dilaporkan terhadap jatah langganan, lihat quota_snapshot."}
+
+
+class FeatureIn(BaseModel):
+    action: str = Field(min_length=1, max_length=32)
+
+
+@router.post("/api/accounts/{account_id}/feature")
+async def run_account_feature(account_id: str, payload: FeatureIn) -> dict:
+    """Maximize built-in Muse features via the agent itself: quota check,
+    status/memory recap, goals, schedules, VM health — sent to its direct room."""
+    prompt = FEATURE_PROMPTS.get(payload.action)
+    if not prompt:
+        raise HTTPException(status_code=422, detail="Aksi fitur tidak dikenal.")
+    assert _hub_getter is not None
+    with db.get_db() as conn:
+        acct = db.get_account(conn, account_id)
+        if not acct:
+            raise HTTPException(status_code=404, detail="Akun tidak ditemukan.")
+        room = db.find_direct_room(conn, account_id)
+        if not room:
+            rid = db.create_room(conn, acct["name"], "direct", [account_id], auto_mode="none")
+            room = db.get_room(conn, rid)
+    try:
+        msg = _hub_getter().submit_user_message(room["id"], prompt)
+    except QueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    log_event("account.feature", account_id=account_id, status=payload.action)
+    return {"ok": True, "room_id": room["id"], "message_id": msg["id"], "action": payload.action}
+
+
+@router.post("/api/usage/sync")
+async def sync_usage() -> dict:
+    """Direct automatic quota sync for every account; costs no agent tokens."""
+    assert _hub_getter is not None
+    synced = await _hub_getter().sync_all_usage()
+    with db.get_db() as conn:
+        return {"ok": True, "synced": synced, "accounts": db.usage_summary(conn)}
