@@ -385,7 +385,27 @@
     </div>
 </div>
 
-<!-- Optional Studio Unlock Modal -->
+<!-- Mandatory Initial Studio Password Setup Modal -->
+<div id="setupModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
+    <div class="modal-card glass">
+        <div class="modal-head">
+            <div><span class="mono drawer-eyebrow">KEAMANAN STUDIO</span><h2 id="setupTitle">Buat Password Studio</h2></div>
+        </div>
+        <div class="modal-body">
+            <p class="muted">Kunci password aktif secara default untuk melindungi cookie akun muse.ai lokal. Gunakan minimal 8 karakter.</p>
+            <label for="setupPwInput">Password Baru (min. 8 karakter)</label>
+            <input id="setupPwInput" type="password" autocomplete="new-password" placeholder="Masukkan password studio…">
+            <label for="setupPwConfirm">Ulangi Password</label>
+            <input id="setupPwConfirm" type="password" autocomplete="new-password" placeholder="Ketik ulang password…">
+            <p id="setupErr" class="error-line" role="alert"></p>
+        </div>
+        <div class="modal-foot">
+            <button id="setupBtn" class="btn primary" type="button">Aktifkan &amp; Masuk</button>
+        </div>
+    </div>
+</div>
+
+<!-- Studio Unlock Modal -->
 <div id="unlockModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="unlockTitle">
     <div class="modal-card glass">
         <div class="modal-head">

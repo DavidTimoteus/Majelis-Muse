@@ -2,9 +2,13 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
-## [Unreleased]
+## [6.1.1] - 2026-12-17
 ### Security
-- Paket G (audit Astra P0): lock password wajib secara default (428 sampai setup; opt-out MAJELIS_ALLOW_NO_LOCK=1), kunci enkripsi dari MAJELIS_SECRET_KEY/MAJELIS_KEY_PATH, rotasi kunci atomik re-encrypt semua akun, tes isolasi AAD lintas akun.
+- **Fix P0 Auth Bypass (`/api/auth/setup`)**: `/api/auth/setup` is now allowed unauthenticated ONLY during initial setup (`setup_required()`); once a studio password is active, changing or resetting it requires a valid authenticated session cookie (`401` otherwise).
+- **Crash-Safe Key Rotation (`SecretStore`)**: `decrypt()` automatically verifies and promotes a staged `.key.new` via AES-GCM+AAD if a crash occurred between SQLite commit and `os.replace`; `POST /api/security/rotate-key` also drops cached in-memory account clients after rotation.
+- Paket G (audit Astra P0): lock password wajib secara default (428 sampai setup; opt-out `MAJELIS_ALLOW_NO_LOCK=1`), kunci enkripsi dari `MAJELIS_SECRET_KEY`/`MAJELIS_KEY_PATH`, rotasi kunci atomik re-encrypt semua akun, tes isolasi AAD lintas akun.
+### Changed
+- **Setup Password Modal (`#setupModal`)**: Replaced plaintext `window.prompt(...)` with a masked frosted-glass password setup modal with confirmation & inline validation; preserved spaces in password inputs to match backend policy.
 
 ## [6.1.0] - 2026-12-17
 ### Added

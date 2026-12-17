@@ -28,7 +28,7 @@ AUTH_KV_KEY: Final[str] = "auth.password_hash"
 COOKIE_NAME: Final[str] = "muse_studio_auth"
 SESSION_TTL_SECONDS: Final[int] = 7 * 24 * 3600
 LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::1"})
-PUBLIC_API_PATHS: Final[frozenset[str]] = frozenset({"/api/auth/status", "/api/auth/login", "/api/auth/logout", "/api/auth/setup"})
+PUBLIC_API_PATHS: Final[frozenset[str]] = frozenset({"/api/auth/status", "/api/auth/login", "/api/auth/logout"})
 
 
 def setup_required() -> bool:
@@ -186,11 +186,13 @@ class StudioSecurityMiddleware(BaseHTTPMiddleware):
                 return _guard_response("Origin tidak diizinkan (CSRF guard).", 403)
 
         path = request.url.path
-        if path.startswith("/api/") and path not in PUBLIC_API_PATHS and setup_required():
-            return _guard_response("Buat password studio dulu (lock wajib secara default).", 428)
-        if path.startswith("/api/") and path not in PUBLIC_API_PATHS and is_lock_enabled():
-            if not verify_session_cookie(request.cookies.get(COOKIE_NAME)):
-                return _guard_response("Studio terkunci. Masukkan password dulu.", 401)
+        if path.startswith("/api/") and path not in PUBLIC_API_PATHS:
+            if setup_required():
+                if path != "/api/auth/setup":
+                    return _guard_response("Buat password studio dulu (lock wajib secara default).", 428)
+            elif is_lock_enabled():
+                if not verify_session_cookie(request.cookies.get(COOKIE_NAME)):
+                    return _guard_response("Studio terkunci. Masukkan password dulu.", 401)
 
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"

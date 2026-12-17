@@ -451,7 +451,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "6.1.0", "gateway_routes": sorted(ROUTES),
+    return {"version": "6.1.1", "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -634,7 +634,7 @@ def morning_report() -> dict:
 
 
 @router.post("/api/security/rotate-key")
-def rotate_key() -> dict:
+async def rotate_key() -> dict:
     """Re-encrypt every account secret under a fresh key, atomically."""
     assert _hub_getter is not None
     import os
@@ -649,5 +649,7 @@ def rotate_key() -> dict:
             conn.execute("UPDATE accounts SET encrypted_secret=? WHERE id=?",
                          (ciphertext, account_id))
     hub.secrets.commit_rotation()
+    for account_id in list(hub._clients.keys()):
+        await hub.drop_client(account_id)
     log_event("security.rotate_key", status="ok")
     return {"ok": True, "accounts": len(rotated)}

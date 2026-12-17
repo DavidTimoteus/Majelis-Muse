@@ -50,6 +50,10 @@ class MuseStudioApp {
         if (opts.body && !(opts.body instanceof FormData)) headers["Content-Type"] = "application/json";
         const res = await fetch(path, { ...opts, headers });
         const data = await res.json().catch(() => ({}));
+        if (res.status === 428 && path !== "/api/auth/setup") {
+            this.openModal("setupModal");
+            throw new Error(data.detail || "Buat password studio dulu.");
+        }
         if (res.status === 401 && path !== "/api/auth/login") {
             this.openModal("unlockModal");
             throw new Error(data.detail || "Studio terkunci.");
@@ -66,12 +70,10 @@ class MuseStudioApp {
         const auth = await this.api("/api/auth/status").catch(() => ({ enabled: false, unlocked: true }));
         this.updateLockBadge(Boolean(auth.enabled));
         if (auth.setup_required) {
-            const pw = window.prompt("Buat password studio (minimal 8 karakter). Lock wajib secara default:");
-            if (pw) {
-                await this.api("/api/auth/setup", { method: "POST", body: JSON.stringify({ password: pw }) });
-                this.updateLockBadge(true);
-            } else { return; }
-        } else if (auth.enabled && !auth.unlocked) {
+            this.openModal("setupModal");
+            return;
+        }
+        if (auth.enabled && !auth.unlocked) {
             this.openModal("unlockModal");
             return;
         }
@@ -254,7 +256,9 @@ class MuseStudioApp {
             btn.addEventListener("click", () => this.closeModal(btn.dataset.close));
         });
         document.querySelectorAll(".modal").forEach((m) => {
-            m.addEventListener("mousedown", (e) => { if (e.target === m && m.id !== "unlockModal") this.closeModal(m.id); });
+            m.addEventListener("mousedown", (e) => {
+                if (e.target === m && m.id !== "unlockModal" && m.id !== "setupModal") this.closeModal(m.id);
+            });
         });
         document.addEventListener("keydown", (e) => {
             if (e.key !== "Escape") return;
@@ -281,6 +285,8 @@ class MuseStudioApp {
         document.getElementById("startLoginBtn").addEventListener("click", () => this.startMuseLogin());
         document.getElementById("completeLoginBtn").addEventListener("click", () => this.completeMuseLogin());
         document.getElementById("saveLockBtn").addEventListener("click", () => this.saveStudioLock());
+        document.getElementById("setupBtn").addEventListener("click", () => this.setupStudioPassword());
+        document.getElementById("setupPwConfirm").addEventListener("keydown", (e) => { if (e.key === "Enter") this.setupStudioPassword(); });
         document.getElementById("unlockBtn").addEventListener("click", () => this.unlockStudio());
         document.getElementById("unlockPwInput").addEventListener("keydown", (e) => { if (e.key === "Enter") this.unlockStudio(); });
 
@@ -368,7 +374,7 @@ class MuseStudioApp {
     }
 
     async saveStudioLock() {
-        const pw = document.getElementById("studioLockPw").value.trim();
+        const pw = document.getElementById("studioLockPw").value;
         try {
             const r = await this.api("/api/auth/setup", { method: "POST", body: JSON.stringify({ password: pw }) });
             document.getElementById("studioLockPw").value = "";
@@ -379,8 +385,33 @@ class MuseStudioApp {
         }
     }
 
+    async setupStudioPassword() {
+        const pw = document.getElementById("setupPwInput").value;
+        const confirmPw = document.getElementById("setupPwConfirm").value;
+        const err = document.getElementById("setupErr");
+        err.textContent = "";
+        if (pw.length < 8) {
+            err.textContent = "Password minimal 8 karakter.";
+            return;
+        }
+        if (pw !== confirmPw) {
+            err.textContent = "Konfirmasi password tidak cocok.";
+            return;
+        }
+        try {
+            await this.api("/api/auth/setup", { method: "POST", body: JSON.stringify({ password: pw }) });
+            document.getElementById("setupPwInput").value = "";
+            document.getElementById("setupPwConfirm").value = "";
+            this.updateLockBadge(true);
+            this.closeModal("setupModal");
+            await this.bootWorkspace();
+        } catch (e) {
+            err.textContent = e.message;
+        }
+    }
+
     async unlockStudio() {
-        const pw = document.getElementById("unlockPwInput").value.trim();
+        const pw = document.getElementById("unlockPwInput").value;
         const err = document.getElementById("unlockErr");
         err.textContent = "";
         try {

@@ -194,7 +194,7 @@ class OrgFeatureTests(unittest.TestCase):
                     delegated = client.post(f"/api/rooms/{rid}/delegate", json={
                         "title": "Buat klip", "assignee_id": aid}).json()
                     self.assertEqual(delegated["task"]["title"], "Buat klip")
-                    self.assertEqual(client.get("/api/dev/info").json()["version"], "6.1.0")
+                    self.assertEqual(client.get("/api/dev/info").json()["version"], "6.1.1")
                     self.assertEqual(len(client.get("/api/account-creator/plan").json()["steps"]), 4)
                     proxy = client.post(f"/api/accounts/{aid}/proxy-test").json()
                     self.assertFalse(proxy["proxy"])
@@ -352,3 +352,39 @@ class PaketGTests(unittest.TestCase):
                     row = conn.execute("SELECT encrypted_secret FROM accounts WHERE id='muse-a'").fetchone()
                 self.assertEqual(hub.secrets.decrypt(bytes(row[0]), b"acct:muse-a"),
                                  "hatch_sess=rahasia")
+
+    def test_setup_cannot_bypass_existing_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "g3.db"), \
+                 patch.dict("os.environ", {}, clear=False):
+                import os
+                os.environ.pop("MAJELIS_ALLOW_NO_LOCK", None)
+                try:
+                    db.init_db()
+                    with TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                        # First-time setup succeeds
+                        self.assertEqual(client.post("/api/auth/setup", json={"password": "owner-secret-1"}).status_code, 200)
+                        # Unauthenticated caller MUST NOT overwrite password via /api/auth/setup
+                        client.cookies.clear()
+                        hijack = client.post("/api/auth/setup", json={"password": "attacker-pw-99"})
+                        self.assertEqual(hijack.status_code, 401)
+                        # Original owner password still works and attacker password fails
+                        self.assertEqual(client.post("/api/auth/login", json={"password": "attacker-pw-99"}).status_code, 401)
+                        self.assertEqual(client.post("/api/auth/login", json={"password": "owner-secret-1"}).status_code, 200)
+                        # Authenticated owner CAN change password
+                        self.assertEqual(client.post("/api/auth/setup", json={"password": "owner-secret-2"}).status_code, 200)
+                finally:
+                    os.environ["MAJELIS_ALLOW_NO_LOCK"] = "1"
+
+    def test_key_rotation_crash_recovery(self):
+        from app.crypto import SecretStore
+        with tempfile.TemporaryDirectory() as td:
+            key_path = Path(td) / "secret.key"
+            store = SecretStore(key_path)
+            orig = store.encrypt("hatch_sess=crash-proof", b"acct:muse-x")
+            # Simulate DB commit succeeded with rotated ciphertext, but process crashed before commit_rotation()
+            rotated = store.rotate([("muse-x", orig)])
+            self.assertTrue(key_path.with_suffix(".key.new").is_file())
+            restarted = SecretStore(key_path)
+            self.assertEqual(restarted.decrypt(rotated[0][1], b"acct:muse-x"), "hatch_sess=crash-proof")
+            self.assertFalse(key_path.with_suffix(".key.new").is_file())

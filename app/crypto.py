@@ -7,6 +7,7 @@ import os
 import time
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
@@ -59,7 +60,7 @@ class SecretStore:
         ciphertext = AESGCM(self._get_key()).encrypt(nonce, value.encode("utf-8"), associated_data)
         return nonce + ciphertext
 
-    def rotate(self, rows) -> int:
+    def rotate(self, rows) -> list[tuple[str, bytes]]:
         """Re-encrypt (account_id, ciphertext) rows under a fresh key file.
 
         Caller persists returned rows in one transaction before swap()."""
@@ -91,7 +92,30 @@ class SecretStore:
             pass
         self._key = getattr(self, "_pending_key", None)
 
+    def _try_recover_rotated_key(self, value: bytes, associated_data: bytes) -> str | None:
+        """Self-heal if a previous rotation committed DB rows but crashed before os.replace."""
+        staged = self.key_path.with_suffix(".key.new")
+        if os.environ.get("MAJELIS_SECRET_KEY") or not staged.is_file():
+            return None
+        new_key = staged.read_bytes()
+        if len(new_key) != 32:
+            return None
+        plain = AESGCM(new_key).decrypt(value[:12], value[12:], associated_data).decode("utf-8")
+        os.replace(staged, self.key_path)
+        try:
+            os.chmod(self.key_path, 0o600)
+        except OSError:
+            pass
+        self._key = new_key
+        return plain
+
     def decrypt(self, value: bytes, associated_data: bytes) -> str:
         if len(value) < 29:
             raise ValueError("Encrypted provider credential is invalid.")
-        return AESGCM(self._get_key()).decrypt(value[:12], value[12:], associated_data).decode("utf-8")
+        try:
+            return AESGCM(self._get_key()).decrypt(value[:12], value[12:], associated_data).decode("utf-8")
+        except InvalidTag:
+            recovered = self._try_recover_rotated_key(value, associated_data)
+            if recovered is not None:
+                return recovered
+            raise
