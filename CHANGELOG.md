@@ -2,6 +2,17 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
+## [6.2.0] - 2026-12-17
+### Added
+- **Proxy/VPN Pool (US-first) & Per-Account Proxy Testing** (#20, #21): Encrypted proxy pool with 1-IP-per-account assignment, per-account proxy visibility + live test button, and owner VPN setup guide.
+- **Paket H Security Governance & Media Dedup** (#13): `SECURITY.md`, GitHub CodeQL workflow, Dependabot config, and SHA-256 attachment deduplication (`by-hash/...`).
+- **UI & Markdown Upgrades** (#14, #24): Section tabs in Agents Drawer (`Agen / Kuota / Org / Keamanan`), keyboard Focus Trap (`Tab`/`Shift+Tab`) in Drawer & Modals, and safe DOM Markdown rendering for tables, blockquotes, and `https?://` links.
+- **Zero-Token Direct Quota Sync** (#12): Quota button queries Muse gateway directly without burning agent turns.
+### Fixed
+- **Audit Fase 1–2 Hardening** (#22): Explicit WAL lock-cache invalidation, `sec-fetch-site: cross-site` CSRF guard, SSE `Last-Event-ID` replay buffer, SQLite-persisted login rate-limit, and account/room memory cleanup.
+- **SSE Fresh-Connect Replay Guard**: Skip stale buffer replay when `last_event_id == 0` (fresh page loads) while preserving missed-event replay on reconnect (`last_event_id > 0`).
+- **Drawer Tab Consistency**: Apply initial active tab filter (`agen`) on drawer open, keep `#drawerStatus` visible across all tabs, and isolate inner Cookie/Email tab pills from drawer section tabs.
+
 ## [6.1.1] - 2026-12-17
 ### Security
 - **Fix P0 Auth Bypass (`/api/auth/setup`)**: `/api/auth/setup` is now allowed unauthenticated ONLY during initial setup (`setup_required()`); once a studio password is active, changing or resetting it requires a valid authenticated session cookie (`401` otherwise).

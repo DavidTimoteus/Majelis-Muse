@@ -194,7 +194,7 @@ class OrgFeatureTests(unittest.TestCase):
                     delegated = client.post(f"/api/rooms/{rid}/delegate", json={
                         "title": "Buat klip", "assignee_id": aid}).json()
                     self.assertEqual(delegated["task"]["title"], "Buat klip")
-                    self.assertEqual(client.get("/api/dev/info").json()["version"], "6.1.1")
+                    self.assertEqual(client.get("/api/dev/info").json()["version"], "6.2.0")
                     self.assertEqual(len(client.get("/api/account-creator/plan").json()["steps"]), 4)
                     proxy = client.post(f"/api/accounts/{aid}/proxy-test").json()
                     self.assertFalse(proxy["proxy"])
@@ -465,7 +465,17 @@ class AuditFase12Tests(unittest.TestCase):
             item = await gen.__anext__()
             await gen.aclose()
             return item
+        async def fresh_has_no_stale_replay():
+            gen = bus.subscribe(last_event_id=0)
+            try:
+                await _a.wait_for(gen.__anext__(), timeout=0.05)
+                return False
+            except _a.TimeoutError:
+                return True
+            finally:
+                await gen.aclose()
         self.assertEqual(_a.run(first())["data"], {"n": 2})
+        self.assertTrue(_a.run(fresh_has_no_stale_replay()))
         with tempfile.TemporaryDirectory() as td:
             with patch.object(db, "DB_FILE", Path(td) / "c.db"):
                 db.init_db()

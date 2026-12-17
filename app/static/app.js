@@ -340,19 +340,27 @@ class MuseStudioApp {
     }
 
     activateDrawerTab(tabId) {
-        document.querySelectorAll(".tab-pill, .tab-pane").forEach((el) => el.classList.remove("active"));
+        document.querySelectorAll(".tab-pill[data-tab], .tab-pane").forEach((el) => el.classList.remove("active"));
         document.querySelector(`.tab-pill[data-tab="${tabId}"]`)?.classList.add("active");
         document.getElementById(tabId)?.classList.add("active");
+    }
+
+    applyDrawerSectionTab(body, tab) {
+        body.querySelectorAll("[data-drawer-tab]").forEach((b) =>
+            b.classList.toggle("active", b.dataset.drawerTab === tab));
+        for (const child of body.children) {
+            if (!child.dataset.drawerSection) continue;
+            child.hidden = tab !== "semua" && child.dataset.drawerSection !== tab;
+        }
     }
 
     setupDrawerTabs() {
         const body = document.querySelector(".drawer-body");
         if (!body || body.dataset.tabsReady) return;
         body.dataset.tabsReady = "1";
-        // Assign each drawer section to a tab by its heading/id, in order.
         let current = "agen";
         for (const child of body.children) {
-            if (child.classList.contains("drawer-tabs")) continue;
+            if (child.classList.contains("drawer-tabs") || child.id === "drawerStatus") continue;
             const text = child.textContent || "";
             if (child.id === "usagePanel" || text.includes("Token per Akun")) current = "kuota";
             else if (child.id === "orgPanel" || text.startsWith("Organisasi AI")) current = "org";
@@ -361,16 +369,9 @@ class MuseStudioApp {
             child.dataset.drawerSection = current;
         }
         body.querySelectorAll("[data-drawer-tab]").forEach((btn) => {
-            btn.addEventListener("click", () => {
-                body.querySelectorAll("[data-drawer-tab]").forEach((b) =>
-                    b.classList.toggle("active", b === btn));
-                const tab = btn.dataset.drawerTab;
-                for (const child of body.children) {
-                    if (!child.dataset.drawerSection) continue;
-                    child.hidden = tab !== "semua" && child.dataset.drawerSection !== tab;
-                }
-            });
+            btn.addEventListener("click", () => this.applyDrawerSectionTab(body, btn.dataset.drawerTab));
         });
+        this.applyDrawerSectionTab(body, "agen");
     }
 
     trapFocus(container, event) {

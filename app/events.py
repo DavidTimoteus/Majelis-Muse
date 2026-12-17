@@ -50,9 +50,10 @@ class EventBus:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._max_queue_size)
         self._subs.add(queue)
         try:
-            for payload in list(self._buffer):
-                if payload["id"] > last_event_id:
-                    yield payload
+            if last_event_id > 0:
+                for payload in list(self._buffer):
+                    if payload["id"] > last_event_id:
+                        yield payload
             while True:
                 yield await queue.get()
         finally:
