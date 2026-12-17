@@ -4,6 +4,9 @@ All notable changes to **Majelis Muse Studio** are documented here.
 
 ## [Unreleased]
 ### Added
+- Majelis v6.1: per-room synthesizer choice, reply budget (full 2N+1 / lean N+1 / minimal 2) with visible estimate in composer and room settings, and a Disent section in synthesis recorded on the decision board and Markdown export. Additive DB migration for existing databases.
+
+### Added
 - Approving a Majelis decision materializes its next steps as board tasks (assignee: synthesizer), atomically and exactly once.
 ### Changed
 - CI: actions/checkout v7 + actions/setup-python v7 (Node 20 deprecation gone), pip-audit gate on runtime + login requirements.

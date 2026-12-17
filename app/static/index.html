@@ -118,6 +118,7 @@
                             <button type="button" class="mode-chip" data-mode="all" aria-pressed="false">Giliran 1x</button>
                             <button type="button" class="mode-chip" data-mode="none" aria-pressed="false">Manual @tag</button>
                         </div>
+                        <p id="composerEstimate" class="muted" hidden></p>
                         <div id="mentionMenu" class="mention-menu glass" hidden></div>
                         <div id="attachTray" class="attach-tray" hidden></div>
                         <div class="composer-box">
@@ -345,6 +346,11 @@
                 <option value="all">Giliran 1 Putaran</option>
                 <option value="none">Manual @tag</option>
             </select>
+            <label for="editSynthesizer">Penyintesis Majelis (fase 3)</label>
+            <select id="editSynthesizer"></select>
+            <label for="editMajelisBudget">Anggaran Majelis (maks balasan, 0 = penuh 2N+1)</label>
+            <input id="editMajelisBudget" type="number" min="0" max="100" step="1" value="0">
+            <p id="majelisEstimate" class="muted"></p>
             <label>Urutan &amp; Anggota Agen muse.ai (dipakai untuk Estafet Relay)</label>
             <div id="editMemberOrder" class="member-order-list"></div>
             <p id="editRoomErr" class="error-line" role="alert"></p>
