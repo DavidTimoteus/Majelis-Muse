@@ -31,7 +31,7 @@
   - Strictly bound to loopback (`127.0.0.1`).
   - Muse cookies encrypted at rest with **AES-GCM** (`data/secret.key`, AAD per account).
   - Security headers (CSP `default-src 'self'`, `nosniff`, `X-Frame-Options: DENY`, `no-referrer`, COOP/CORP) + loopback `Host` validation (DNS-rebinding guard) + same-port loopback `Origin` CSRF guard. No external fonts/CDN.
-  - Optional **Studio Password Lock** (parameterized `scrypt` n=2^17 with legacy rehash, min 8 chars, login rate-limit, session revocation on password change; `HttpOnly; SameSite=Strict` cookie, disabled by default for local testing).
+  - **Studio Password Lock (wajib secara default)** (parameterized `scrypt` n=2^17 with legacy rehash, min 8 chars, login rate-limit, session revocation on password change; `HttpOnly; SameSite=Strict` cookie, opt-out eksplisit `MAJELIS_ALLOW_NO_LOCK=1`; kunci enkripsi bisa dari `MAJELIS_SECRET_KEY`/`MAJELIS_KEY_PATH` dan dirotasi via `/api/security/rotate-key`).
 
 ---
 
@@ -99,7 +99,7 @@ Creates a consistent SQLite `VACUUM INTO` snapshot plus encryption key backup in
 Majelis-Muse/
 ├── app/
 │   ├── main.py              # FastAPI app, lifespan, SSE, accounts, rooms, schedules
-│   ├── routes_workspace.py  # Tasks, pinned artifacts, export .md, reset VM, optional lock
+│   ├── routes_workspace.py  # Tasks, pinned artifacts, export .md, reset VM, lock wajib
 │   ├── hub.py               # Multi-agent orchestration, media sync, prompt builder
 │   ├── muse_client.py       # Noise_XX gateway, curl_cffi TLS, /fs/write, /media/raw
 │   ├── muse_noise.py        # Pure-cryptography Noise_XX_25519_AESGCM_SHA256
@@ -108,7 +108,7 @@ Majelis-Muse/
 │   ├── muse_cookies.py      # Multi-format cookie parser & masker
 │   ├── keepalive.py         # Background session keepalive & vm_id backfill
 │   ├── scheduler.py         # Recurring workspace discussion runner
-│   ├── security.py          # Security headers, Origin CSRF guard, optional scrypt lock
+│   ├── security.py          # Security headers, Origin CSRF guard, scrypt lock wajib
 │   ├── db.py                # SQLite WAL persistence & idempotent migrations
 │   ├── crypto.py            # AES-GCM secret store
 │   ├── attachments.py       # Path-traversal safe local upload store

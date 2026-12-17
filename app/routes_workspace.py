@@ -23,6 +23,7 @@ from app.security import (
     make_session_cookie,
     password_needs_rehash,
     rotate_signing_secret,
+    setup_required,
     verify_password,
     verify_session_cookie,
 )
@@ -64,8 +65,9 @@ class AuthPasswordIn(BaseModel):
 @router.get("/api/auth/status")
 def auth_status(request: Request) -> dict:
     enabled = is_lock_enabled()
-    unlocked = (not enabled) or verify_session_cookie(request.cookies.get(COOKIE_NAME))
-    return {"enabled": enabled, "unlocked": unlocked}
+    need_setup = setup_required()
+    unlocked = (not enabled and not need_setup) or verify_session_cookie(request.cookies.get(COOKIE_NAME))
+    return {"enabled": enabled, "unlocked": unlocked, "setup_required": need_setup}
 
 
 @router.post("/api/auth/setup")
@@ -74,6 +76,9 @@ def auth_setup(payload: AuthPasswordIn, response: Response) -> dict:
     _login_failures.clear()
     with db.get_db() as conn:
         if not pw:
+            import os
+            if os.environ.get("MAJELIS_ALLOW_NO_LOCK") != "1":
+                raise HTTPException(status_code=422, detail="Lock wajib; nonaktifkan hanya dengan MAJELIS_ALLOW_NO_LOCK=1.")
             db.kv_set(conn, AUTH_KV_KEY, "")
             invalidate_lock_cache()
             rotate_signing_secret()
@@ -626,3 +631,23 @@ def morning_report() -> dict:
         report["since"] = since
         report["pool"] = db.pool_summary(conn)
         return report
+
+
+@router.post("/api/security/rotate-key")
+def rotate_key() -> dict:
+    """Re-encrypt every account secret under a fresh key, atomically."""
+    assert _hub_getter is not None
+    import os
+    if os.environ.get("MAJELIS_SECRET_KEY"):
+        raise HTTPException(status_code=409, detail="Kunci dari environment; rotasi lewat environment.")
+    hub = _hub_getter()
+    with db.get_db() as conn:
+        rows = [(r["id"], r["encrypted_secret"]) for r in conn.execute(
+            "SELECT id, encrypted_secret FROM accounts WHERE encrypted_secret IS NOT NULL").fetchall()]
+        rotated = hub.secrets.rotate(rows)
+        for account_id, ciphertext in rotated:
+            conn.execute("UPDATE accounts SET encrypted_secret=? WHERE id=?",
+                         (ciphertext, account_id))
+    hub.secrets.commit_rotation()
+    log_event("security.rotate_key", status="ok")
+    return {"ok": True, "accounts": len(rotated)}

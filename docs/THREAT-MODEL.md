@@ -5,8 +5,9 @@
 > historical. Current controls: loopback bind + Host validation +
 > same-port Origin guard + CSP, AES-GCM cookie store, optional scrypt
 > lock (n=2^17, rate-limited), bounded queues, extension-derived MIME.
-> Residual: lock is OFF by default, so any local process/user session can
-> use the studio; enable the password lock on shared machines.
+> Lock is REQUIRED by default (setup on first run; opt-out only via
+> MAJELIS_ALLOW_NO_LOCK=1). Residual: key file beside DB unless
+> MAJELIS_SECRET_KEY/MAJELIS_KEY_PATH separates it; rotate via API.
 
 ## Scope
 
