@@ -5,6 +5,7 @@ import { MASCOT_CATALOG, createMascotSVG } from "/static/mascots.js";
 import { renderMarkdownDOM } from "/static/markdown.js";
 
 const MODE_LABELS = {
+    majelis: "Majelis 3 Fase",
     discuss: "Diskusi 2x",
     relay: "Estafet",
     all: "Giliran 1x",
@@ -141,6 +142,7 @@ class MuseStudioApp {
         es.addEventListener("attachments.changed", () => { if (this.currentRoomId) this.loadSharedFiles(); });
         es.addEventListener("schedules.changed", () => { if (this.currentRoomId) this.loadSchedules(); });
         es.addEventListener("tasks.changed", () => { if (this.currentRoomId) this.loadTasks(); });
+        es.addEventListener("decisions.changed", () => { if (this.currentRoomId) this.loadDecisions(); });
         es.addEventListener("artifacts.changed", () => { if (this.currentRoomId) this.loadArtifacts(); });
 
         es.addEventListener("message.created", (ev) => {
@@ -647,7 +649,7 @@ class MuseStudioApp {
         document.getElementById("briefInput").value = room?.brief || "";
         this.messages = (await this.api(`/api/rooms/${encodeURIComponent(roomId)}/messages`)).messages || [];
         this.renderMessages(true);
-        await Promise.all([this.loadTasks(), this.loadArtifacts(), this.loadSharedFiles(), this.loadSchedules()]);
+        await Promise.all([this.loadTasks(), this.loadDecisions(), this.loadArtifacts(), this.loadSharedFiles(), this.loadSchedules()]);
     }
 
     renderRoomHeader() {
@@ -930,6 +932,47 @@ class MuseStudioApp {
             opt.value = a.id;
             opt.textContent = `@${a.name}`;
             sel.append(opt);
+        }
+    }
+
+    async loadDecisions() {
+        if (!this.currentRoomId) return;
+        const box = document.getElementById("decisionList");
+        if (!box) return;
+        const decisions = (await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/decisions`)).decisions || [];
+        box.replaceChildren();
+        if (!decisions.length) {
+            box.append(this.el("p", "muted", "Belum ada keputusan. Jalankan mode Majelis 3 Fase."));
+            return;
+        }
+        const labels = { proposed: "MENUNGGU PERSETUJUAN", approved: "DISETUJUI", rejected: "DITOLAK" };
+        for (const d of decisions) {
+            const card = this.el("div", `task-card${d.status === "approved" ? " done" : ""}`);
+            const top = this.el("div", "row-between");
+            top.append(this.el("strong", "task-title", d.title));
+            top.append(this.el("span", "room-mode-tag mono", labels[d.status] || d.status));
+            card.append(top);
+            card.append(this.el("div", "artifact-body", d.content));
+            if (d.open_questions) card.append(this.el("p", "muted", `Pertanyaan terbuka: ${d.open_questions}`));
+            if (d.next_steps) card.append(this.el("p", "muted", `Langkah berikutnya: ${d.next_steps}`));
+            if (d.status === "proposed") {
+                const acts = this.el("div", "row-gap");
+                const okBtn = this.el("button", "btn soft sm", "Setujui");
+                okBtn.type = "button";
+                okBtn.addEventListener("click", async () => {
+                    await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/decisions/${d.id}/approve`, { method: "POST" });
+                    await this.loadDecisions();
+                });
+                const noBtn = this.el("button", "btn danger sm", "Tolak");
+                noBtn.type = "button";
+                noBtn.addEventListener("click", async () => {
+                    await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/decisions/${d.id}/reject`, { method: "POST" });
+                    await this.loadDecisions();
+                });
+                acts.append(okBtn, noBtn);
+                card.append(acts);
+            }
+            box.append(card);
         }
     }
 

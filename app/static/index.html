@@ -112,6 +112,7 @@
                     <form id="composer" class="composer">
                         <div id="modeBar" class="mode-bar" hidden>
                             <span class="mode-caption mono">ALUR:</span>
+                            <button type="button" class="mode-chip" data-mode="majelis" aria-pressed="false">Majelis 3 Fase</button>
                             <button type="button" class="mode-chip" data-mode="discuss" aria-pressed="false">Rapat Diskusi 2x</button>
                             <button type="button" class="mode-chip" data-mode="relay" aria-pressed="false">Estafet Relay</button>
                             <button type="button" class="mode-chip" data-mode="all" aria-pressed="false">Giliran 1x</button>
@@ -152,6 +153,12 @@
                             </div>
                             <textarea id="briefInput" rows="3" maxlength="4000" placeholder="Tulis tujuan proyek atau aturan main tim agen muse.ai di ruang ini…"></textarea>
                             <p id="briefStatus" class="status-mini" role="status"></p>
+                        </div>
+
+                        <div class="desk-block">
+                            <h3>Keputusan Majelis</h3>
+                            <p class="muted">Hasil sintesis fase 3 menunggu persetujuanmu sebelum dieksekusi.</p>
+                            <div id="decisionList" class="task-list"></div>
                         </div>
 
                         <div class="desk-block">
@@ -300,6 +307,7 @@
             <div id="rModeWrap">
                 <label for="rMode">Alur Kolaborasi Default</label>
                 <select id="rMode">
+                    <option value="majelis">Majelis 3 Fase (Usulan → Kritik → Sintesis → Keputusan)</option>
                     <option value="discuss">Rapat Diskusi 2 Putaran (A → B → A → B)</option>
                     <option value="relay">Estafet Kerja / Relay (Hasil A diteruskan ke B → C)</option>
                     <option value="all">Giliran 1 Putaran</option>
@@ -331,6 +339,7 @@
             <input id="editRoomName" type="text" maxlength="64">
             <label for="editRoomMode">Alur Kolaborasi</label>
             <select id="editRoomMode">
+                <option value="majelis">Majelis 3 Fase (Usulan → Kritik → Sintesis)</option>
                 <option value="discuss">Rapat Diskusi 2 Putaran</option>
                 <option value="relay">Estafet Relay</option>
                 <option value="all">Giliran 1 Putaran</option>

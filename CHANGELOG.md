@@ -3,6 +3,9 @@
 All notable changes to **Majelis Muse Studio** are documented here.
 
 ## [Unreleased]
+### Added
+- Majelis v6 deliberation mode: Usulan -> Kritik -> Sintesis phases, structured synthesis parsed into a decision board, owner approve/reject gate (once only, 409 after), decisions in Markdown export, ADR-0008.
+
 ### Fixed
 - Audit hardening: loopback Host validation + same-port Origin + CSP/CORP, UUID account IDs (was per-process `hash()`), cookie-parser secret-echo removal and header-injection validation, extension-derived attachment MIME + `is_relative_to` path guard, streamed upload cap with room check first, parameterized scrypt n=2^17 + rehash + login rate-limit + session revocation, bounded room turn queue with stop-cancels-queued, per-account turn lock, placeholder finalization on decrypt failure, transactional SQLite unit-of-work with one-time versioned migration + pre-migration backup, scheduler parse errors as 422 with logged ticks, backup key warning + 0600, prompt head/tail budget with dedupe, cross-room attachment/artifact scoping, full-history export, member/proxy validation, no external fonts, optional Playwright dependency, pinned requirement ranges, CI permissions/concurrency/ruff.
 
