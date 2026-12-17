@@ -483,3 +483,22 @@ class AuditFase12Tests(unittest.TestCase):
                     r = client.post("/api/rooms", json={"name": "X", "member_ids": []},
                                     headers={"sec-fetch-site": "cross-site"})
                     self.assertEqual(r.status_code, 403)
+
+
+class DeltaPromptTests(unittest.TestCase):
+    def test_delta_only_new_since_own_reply(self):
+        room = {"name": "Riset", "kind": "group", "brief": "", "members": []}
+        member = {"id": "a1", "name": "Dr.Vro", "desk_role": "Strategis",
+                  "muse_session_id": "sess-1"}
+        history = [
+            {"sender_id": "u", "sender_kind": "user", "sender_name": "Kamu",
+             "content": "topik lama sekali", "status": "done"},
+            {"sender_id": "a1", "sender_kind": "agent", "sender_name": "Dr.Vro",
+             "content": "jawaban lama saya", "status": "done"},
+            {"sender_id": "a2", "sender_kind": "agent", "sender_name": "Juubi-kun",
+             "content": "ide baru dari Juubi", "status": "done"},
+        ]
+        prompt = build_prompt(room, member, history, "lanjut", mode="discuss", round_idx=2)
+        self.assertNotIn("topik lama sekali", prompt)
+        self.assertNotIn("jawaban lama saya", prompt)
+        self.assertIn("ide baru dari Juubi", prompt)
