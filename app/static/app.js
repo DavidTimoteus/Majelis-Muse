@@ -546,7 +546,22 @@ class MuseStudioApp {
                 await Promise.all([this.loadAccounts(), this.loadRooms()]);
             });
 
-            acts.append(editBtn, testBtn, wakeBtn, delBtn);
+            const proxyBtn = this.el("button", "btn soft sm", a.proxy_url ? "Tes Proxy" : "Proxy: -");
+            proxyBtn.type = "button";
+            proxyBtn.title = a.proxy_url ? "Tes rute proxy akun ini ke muse.ai" : "Proxy belum diatur; klik Edit untuk mengisi";
+            proxyBtn.addEventListener("click", async () => {
+                if (!a.proxy_url) { this.startEditAccount(a); return; }
+                proxyBtn.textContent = "…";
+                try {
+                    const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/proxy-test`, { method: "POST" });
+                    this.setDrawerStatus(`${a.name} proxy: ${r.ok ? "OK" : (r.detail || "gagal")}`, !r.ok);
+                    proxyBtn.textContent = r.ok ? "Proxy OK" : "Proxy Gagal";
+                } catch (err) {
+                    this.setDrawerStatus(`${a.name} proxy gagal: ${err.message}`, true);
+                    proxyBtn.textContent = "Proxy Gagal";
+                }
+            });
+            acts.append(editBtn, testBtn, wakeBtn, proxyBtn, delBtn);
             const featRow = this.el("div", "row-gap");
             for (const [action, label] of [["quota", "Kuota"], ["status", "Status"], ["goals", "Goal"], ["schedules", "Jadwal"], ["health", "VM"]]) {
                 const b = this.el("button", "btn soft sm", label);
