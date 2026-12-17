@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from typing import Any, AsyncIterator
 
 
@@ -14,6 +15,7 @@ class EventBus:
         self._subs: set[asyncio.Queue[dict[str, Any]]] = set()
         self._seq: int = 0
         self._max_queue_size = max_queue_size
+        self._buffer: deque[dict[str, Any]] = deque(maxlen=200)
 
     def publish(self, event: str, data: dict[str, Any]) -> dict[str, Any]:
         self._seq += 1
@@ -31,6 +33,7 @@ class EventBus:
         return payload
 
     def _deliver(self, payload: dict[str, Any]) -> None:
+        self._buffer.append(payload)
         for queue in list(self._subs):
             if queue.full():
                 try:
@@ -42,11 +45,14 @@ class EventBus:
             except asyncio.QueueFull:
                 pass
 
-    async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
+    async def subscribe(self, last_event_id: int = 0) -> AsyncIterator[dict[str, Any]]:
         self._loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._max_queue_size)
         self._subs.add(queue)
         try:
+            for payload in list(self._buffer):
+                if payload["id"] > last_event_id:
+                    yield payload
             while True:
                 yield await queue.get()
         finally:

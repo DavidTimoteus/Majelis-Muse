@@ -450,3 +450,26 @@ class ProxyPoolTests(unittest.TestCase):
                 with db.get_db() as conn:
                     acct = db.get_account(conn, "muse-a")
                 self.assertEqual(acct["proxy_url"], "http://user:pass@us.example:8080")
+
+
+class AuditFase12Tests(unittest.TestCase):
+    def test_sse_replay_and_csrf_cross_site(self):
+        import asyncio as _a
+
+        from app.events import EventBus
+        bus = EventBus()
+        bus.publish("x", {"n": 1})
+        bus.publish("x", {"n": 2})
+        async def first():
+            gen = bus.subscribe(last_event_id=1)
+            item = await gen.__anext__()
+            await gen.aclose()
+            return item
+        self.assertEqual(_a.run(first())["data"], {"n": 2})
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "c.db"):
+                db.init_db()
+                with TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                    r = client.post("/api/rooms", json={"name": "X", "member_ids": []},
+                                    headers={"sec-fetch-site": "cross-site"})
+                    self.assertEqual(r.status_code, 403)
