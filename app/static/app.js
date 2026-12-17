@@ -1698,3 +1698,7 @@ document.addEventListener("DOMContentLoaded", () => {
     window.museStudio = app;
     app.init();
 });
+
+if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+}

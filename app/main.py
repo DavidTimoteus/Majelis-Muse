@@ -58,6 +58,11 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Majelis Muse Studio", version="6.2.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+@app.get("/sw.js")
+def service_worker() -> FileResponse:
+    return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript",
+                        headers={"Service-Worker-Allowed": "/"})
 app.include_router(bind_hub_getter(lambda: HUB))
 
 
