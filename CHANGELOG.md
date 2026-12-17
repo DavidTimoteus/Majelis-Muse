@@ -2,7 +2,7 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
-## [Unreleased]
+## [6.1.0] - 2026-12-17
 ### Added
 - Paket F (sapuan Facebook): latensi per akun dari keepalive, ringkasan pool siap/abnormal/cooldown + kuota tertinggi, brief semalam + laporan pagi.
 - Paket C closed-loop delegation: task codes, expected-output contract, result returns to review, mandor accept/rework (max 2, then stuck)/reject.
