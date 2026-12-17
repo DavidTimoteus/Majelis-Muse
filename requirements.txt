@@ -1,4 +1,4 @@
-cryptography>=44.0.0,<52
+cryptography>=51.0.1,<52
 curl_cffi>=0.10.0,<0.18
 fastapi>=0.115.0,<1
 protobuf>=5.29.0,<8
