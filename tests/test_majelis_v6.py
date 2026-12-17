@@ -35,6 +35,28 @@ class PlanAndParseTests(unittest.TestCase):
             self.assertIn(marker, prompt)
             self.assertIn("Jangan mengeksekusi", prompt)
 
+    def test_synthesizer_choice_and_budget(self):
+        members = [{"id": "a", "name": "A", "enabled": 1},
+                   {"id": "b", "name": "B", "enabled": 1},
+                   {"id": "c", "name": "C", "enabled": 1}]
+        room = {"kind": "group", "auto_mode": "majelis", "synthesizer_id": "c", "majelis_budget": 0}
+        plan, _ = plan_responders(room, members, "x")
+        self.assertEqual(len(plan), 7)
+        self.assertEqual(plan[-1][0]["id"], "c")
+        lean, _ = plan_responders({**room, "majelis_budget": 4}, members, "x")
+        self.assertEqual([(m["id"], r) for m, r in lean],
+                         [("a", 1), ("b", 1), ("c", 1), ("c", 3)])
+        mini, _ = plan_responders({**room, "majelis_budget": 2}, members, "x")
+        self.assertEqual([(m["id"], r) for m, r in mini], [("a", 1), ("c", 3)])
+        from app.hub import majelis_estimate
+        self.assertEqual(majelis_estimate(room, members)["replies"], 7)
+        self.assertEqual(majelis_estimate({**room, "majelis_budget": 4}, members)["phases"],
+                         ["Usulan", "Sintesis"])
+
+    def test_dissent_parse(self):
+        parsed = parse_synthesis("## Keputusan\nB.\n## Disent\nA menolak: risiko X.")
+        self.assertEqual(parsed["disent"], "A menolak: risiko X.")
+
     def test_next_step_titles(self):
         self.assertEqual(decision_next_step_titles("- A\n* B\n3. C\nTidak ada\n"),
                          ["A", "B", "C"])
@@ -139,6 +161,9 @@ class DecisionApiTests(unittest.TestCase):
                     self.assertEqual([t["title"] for t in ok.json()["tasks_created"]], ["T"])
                     conflict = client.post(f"/api/rooms/{rid}/decisions/{d['id']}/reject")
                     self.assertEqual(conflict.status_code, 409)
+                    upd = client.put(f"/api/rooms/{rid}", json={"synthesizer_id": aid, "majelis_budget": 3})
+                    self.assertEqual(upd.json()["room"]["synthesizer_id"], aid)
+                    self.assertEqual(upd.json()["room"]["majelis_budget"], 3)
                     html = client.get("/").text
                     self.assertIn("Majelis 3 Fase", html)
                     self.assertIn("decisionList", html)

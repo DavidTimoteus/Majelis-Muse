@@ -54,8 +54,28 @@ def _ensure_column(conn: sqlite3.Connection, table: str, col: str, decl: str) ->
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
+def _ensure_columns(conn) -> None:
+    """Additive column migration for existing databases (v6.1)."""
+    wanted = {
+        "rooms": {"synthesizer_id": "TEXT NOT NULL DEFAULT ''",
+                  "majelis_budget": "INTEGER NOT NULL DEFAULT 0"},
+        "room_decisions": {"dissent": "TEXT NOT NULL DEFAULT ''"},
+    }
+    for table, cols in wanted.items():
+        exists = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        if not exists:
+            continue
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for col, decl in cols.items():
+            if col not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+
 def init_db() -> None:
     with get_db() as conn:
+        _ensure_columns(conn)
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS accounts (
@@ -84,6 +104,8 @@ def init_db() -> None:
                 kind TEXT NOT NULL DEFAULT 'group',
                 auto_mode TEXT NOT NULL DEFAULT 'discuss',
                 brief TEXT NOT NULL DEFAULT '',
+                synthesizer_id TEXT NOT NULL DEFAULT '',
+                majelis_budget INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -176,6 +198,7 @@ def init_db() -> None:
                 content TEXT NOT NULL,
                 open_questions TEXT NOT NULL DEFAULT '',
                 next_steps TEXT NOT NULL DEFAULT '',
+                dissent TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'proposed',
                 source_sender TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
@@ -404,6 +427,8 @@ def update_room(
     auto_mode: str | None = None,
     brief: str | None = None,
     member_ids: list[str] | None = None,
+    synthesizer_id: str | None = None,
+    majelis_budget: int | None = None,
 ) -> bool:
     room = get_room(conn, room_id)
     if not room:
@@ -411,9 +436,11 @@ def update_room(
     new_name = name.strip()[:64] if name else room["name"]
     new_mode = auto_mode if auto_mode in AUTO_MODES else room["auto_mode"]
     new_brief = room["brief"] if brief is None else brief.strip()[:4000]
+    new_synth = room.get("synthesizer_id", "") if synthesizer_id is None else synthesizer_id.strip()[:64]
+    new_budget = room.get("majelis_budget", 0) if majelis_budget is None else max(0, min(int(majelis_budget), 100))
     conn.execute(
-        "UPDATE rooms SET name = ?, auto_mode = ?, brief = ?, updated_at = ? WHERE id = ?",
-        (new_name, new_mode, new_brief, now_iso(), room_id),
+        "UPDATE rooms SET name = ?, auto_mode = ?, brief = ?, synthesizer_id = ?, majelis_budget = ?, updated_at = ? WHERE id = ?",
+        (new_name, new_mode, new_brief, new_synth, new_budget, now_iso(), room_id),
     )
     if member_ids is not None:
         old_sessions = {m["id"]: m.get("muse_session_id", "") for m in room["members"]}
@@ -694,12 +721,12 @@ def record_schedule_result(conn: sqlite3.Connection, sid: int, status: str, erro
 # ---------------------------------------------------------------------------
 
 
-def create_decision(conn, room_id, *, title, content, open_questions="", next_steps="", source_sender=""):
+def create_decision(conn, room_id, *, title, content, open_questions="", next_steps="", source_sender="", dissent=""):
     cur = conn.execute(
-        "INSERT INTO room_decisions (room_id, title, content, open_questions, next_steps, status, source_sender, created_at) "
-        "VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?)",
+        "INSERT INTO room_decisions (room_id, title, content, open_questions, next_steps, dissent, status, source_sender, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'proposed', ?, ?)",
         (room_id, title.strip()[:160], content.strip()[:8000], open_questions.strip()[:4000],
-         next_steps.strip()[:4000], source_sender.strip()[:64], now_iso()),
+         next_steps.strip()[:4000], dissent.strip()[:4000], source_sender.strip()[:64], now_iso()),
     )
     return get_decision(conn, int(cur.lastrowid or 0)) or {}
 

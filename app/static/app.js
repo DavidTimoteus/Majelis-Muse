@@ -666,6 +666,16 @@ class MuseStudioApp {
             c.classList.toggle("active", on);
             c.setAttribute("aria-pressed", String(on));
         });
+        const estEl = document.getElementById("composerEstimate");
+        if (estEl) {
+            const show = room.auto_mode === "majelis" && room.kind === "group";
+            estEl.hidden = !show;
+            if (show) {
+                const est = this.majelisEstimate(room);
+                const synth = room.members.find((m) => m.id === room.synthesizer_id) || room.members[0];
+                estEl.textContent = `Majelis: ≈${est.replies} balasan (${est.phases.join(" → ")}) · penyintesis ${synth ? synth.name : "-"}`;
+            }
+        }
     }
 
     resolveDeskMood(m, live, isLounge) {
@@ -825,6 +835,21 @@ class MuseStudioApp {
         document.getElementById("editRoomErr").textContent = "";
         document.getElementById("editRoomName").value = room.name;
         document.getElementById("editRoomMode").value = room.auto_mode;
+        const synthSel = document.getElementById("editSynthesizer");
+        synthSel.replaceChildren();
+        const auto = document.createElement("option");
+        auto.value = ""; auto.textContent = "Otomatis (member pertama)";
+        synthSel.append(auto);
+        for (const m of room.members) {
+            const opt = document.createElement("option");
+            opt.value = m.id; opt.textContent = m.name;
+            synthSel.append(opt);
+        }
+        synthSel.value = room.synthesizer_id || "";
+        document.getElementById("editMajelisBudget").value = room.majelis_budget || 0;
+        const est = this.majelisEstimate(room);
+        document.getElementById("majelisEstimate").textContent =
+            `Estimasi Majelis: ${est.replies} balasan (${est.phases.join(" → ")})`;
         const memberIds = room.members.map((m) => m.id);
         const activeSet = new Set(memberIds);
         const ordered = [
@@ -882,6 +907,8 @@ class MuseStudioApp {
                 name: document.getElementById("editRoomName").value.trim(),
                 auto_mode: document.getElementById("editRoomMode").value,
                 member_ids: memberIds,
+                synthesizer_id: document.getElementById("editSynthesizer").value,
+                majelis_budget: Number(document.getElementById("editMajelisBudget").value || 0),
             }),
         });
         this.closeModal("roomSettingsModal");
@@ -935,6 +962,16 @@ class MuseStudioApp {
         }
     }
 
+    majelisEstimate(room) {
+        const n = (room.members || []).filter((m) => m.enabled).length;
+        if (!n) return { replies: 0, phases: [] };
+        if (n === 1) return { replies: 2, phases: ["Usulan", "Sintesis"] };
+        const budget = Number(room.majelis_budget || 0);
+        if (!budget || budget >= 2 * n + 1) return { replies: 2 * n + 1, phases: ["Usulan", "Kritik", "Sintesis"] };
+        if (budget >= n + 1) return { replies: n + 1, phases: ["Usulan", "Sintesis"] };
+        return { replies: 2, phases: ["Usulan", "Sintesis"] };
+    }
+
     async loadDecisions() {
         if (!this.currentRoomId) return;
         const box = document.getElementById("decisionList");
@@ -955,6 +992,7 @@ class MuseStudioApp {
             card.append(this.el("div", "artifact-body", d.content));
             if (d.open_questions) card.append(this.el("p", "muted", `Pertanyaan terbuka: ${d.open_questions}`));
             if (d.next_steps) card.append(this.el("p", "muted", `Langkah berikutnya: ${d.next_steps}`));
+            if (d.dissent) card.append(this.el("p", "muted", `Disent: ${d.dissent}`));
             if (d.status === "proposed") {
                 const acts = this.el("div", "row-gap");
                 const okBtn = this.el("button", "btn soft sm", "Setujui");

@@ -70,11 +70,22 @@ def plan_responders(room: dict, members: list[dict], text: str) -> tuple[list[tu
 
     mode = room.get("auto_mode") or "none"
     if mode == "majelis":
-        # Deliberation: 1 usulan (all) -> 2 kritik (all) -> 3 sintesis (first member).
-        # Single-member rooms collapse to usulan -> sintesis.
+        # Deliberation: 1 usulan (all) -> 2 kritik (all) -> 3 sintesis (chosen
+        # synthesizer, default first member). Budget caps total replies:
+        # below 2N+1 the kritik phase drops; below N+1 only synthesizer +
+        # first other member propose. Single-member: usulan -> sintesis.
+        synth = next((m for m in enabled if m["id"] == room.get("synthesizer_id")), enabled[0])
         if len(enabled) == 1:
             return [(enabled[0], 1), (enabled[0], 3)], "majelis"
-        return ([(m, 1) for m in enabled] + [(m, 2) for m in enabled] + [(enabled[0], 3)]), "majelis"
+        budget = int(room.get("majelis_budget") or 0)
+        full = [(m, 1) for m in enabled] + [(m, 2) for m in enabled] + [(synth, 3)]
+        if not budget or budget >= len(full):
+            return full, "majelis"
+        lean = [(m, 1) for m in enabled] + [(synth, 3)]
+        if budget >= len(lean):
+            return lean, "majelis"
+        other = next(m for m in enabled if m["id"] != synth["id"])
+        return [(other, 1), (synth, 3)], "majelis"
     if mode == "discuss":
         rounds = 1 if len(enabled) == 1 else 2
         return [(m, r) for r in range(1, rounds + 1) for m in enabled], "discuss"
@@ -149,6 +160,12 @@ def build_prompt(
 MAJELIS_PHASES = {1: "Usulan", 2: "Kritik", 3: "Sintesis"}
 
 
+def majelis_estimate(room: dict, members: list[dict]) -> dict:
+    plan, _ = plan_responders({**room, "auto_mode": "majelis"}, members, "estimasi")
+    phases = sorted({r for _m, r in plan})
+    return {"replies": len(plan), "phases": [MAJELIS_PHASES[r] for r in phases]}
+
+
 def _majelis_phase_instruction(round_idx: int) -> str:
     if round_idx == 1:
         return ("[Fase 1/3 — USULAN]\nSampaikan usulanmu sendiri: solusi, alasan, dan bukti/risiko utama. "
@@ -158,12 +175,13 @@ def _majelis_phase_instruction(round_idx: int) -> str:
                 "dan alternatif yang lebih baik. Sebut nama agen yang kamu tanggapi. Jangan mengeksekusi apa pun.")
     return ("[Fase 3/3 — SINTESIS]\nKamu penyintesis. Rangkum musyawarah menjadi keputusan yang bisa disetujui pemilik, "
             "dengan format persis:\n## Keputusan\n<keputusan yang diusulkan>\n## Pertanyaan Terbuka\n<yang belum terjawab, atau 'Tidak ada'>\n"
-            "## Langkah Berikutnya\n<langkah konkret sesudah disetujui>\nJangan mengeksekusi langkah itu sebelum pemilik menyetujui.")
+            "## Langkah Berikutnya\n<langkah konkret sesudah disetujui>\n## Disent\n<ketidaksetujuan agen yang belum terjawab, sebut namanya, atau 'Tidak ada'>\n"
+            "Jangan mengeksekusi langkah itu sebelum pemilik menyetujui.")
 
 
 def parse_synthesis(text: str) -> dict:
     """Extract Keputusan/Pertanyaan Terbuka/Langkah Berikutnya from a synthesis reply."""
-    sections: dict[str, list[str]] = {"keputusan": [], "pertanyaan": [], "langkah": []}
+    sections: dict[str, list[str]] = {"keputusan": [], "pertanyaan": [], "langkah": [], "disent": []}
     current: str | None = None
     for line in (text or "").splitlines():
         low = line.strip().lstrip("#").strip().lower()
@@ -175,6 +193,9 @@ def parse_synthesis(text: str) -> dict:
             continue
         if low.startswith("langkah berikutnya"):
             current = "langkah"
+            continue
+        if low.startswith("disent"):
+            current = "disent"
             continue
         if current:
             sections[current].append(line)
@@ -208,6 +229,8 @@ def format_room_markdown(room: dict, messages: list[dict], tasks: list[dict], ar
                 lines += [f"Pertanyaan terbuka: {d['open_questions']}", ""]
             if d.get("next_steps"):
                 lines += [f"Langkah berikutnya: {d['next_steps']}", ""]
+            if d.get("dissent"):
+                lines += [f"Disent: {d['dissent']}", ""]
     lines.append("## Riwayat Kolaborasi")
     for m in messages:
         lines += [f"### {m['sender_name']} ({m['created_at']})", m["content"], ""]
@@ -570,6 +593,7 @@ class MuseHub:
                 decision = db.create_decision(
                     conn, room_id, title=title, content=parsed["keputusan"],
                     open_questions=parsed["pertanyaan"], next_steps=parsed["langkah"],
+                    dissent="" if parsed["disent"].strip().lower() in ("tidak ada", "tidak ada.") else parsed["disent"],
                     source_sender=member["name"],
                 )
             bus.publish("decisions.changed", {"room_id": room_id, "decision": decision})
