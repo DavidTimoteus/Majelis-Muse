@@ -23,7 +23,7 @@
                 <div class="brand-badge" aria-hidden="true">M</div>
                 <div>
                     <strong>Majelis Muse</strong>
-                    <small class="mono">STUDIO v6.2</small>
+                    <small class="mono">STUDIO v6.4</small>
                 </div>
             </div>
             <div class="rail-actions">
@@ -96,20 +96,13 @@
                 </div>
             </header>
 
-            <!-- SIGNATURE ELEMENT: Living Muse Studio Floor (2-Zone) -->
-            <section class="studio-floor glass" aria-label="Panggung Ruang Kerja Agen Muse">
-                <div class="floor-head">
-                    <div class="floor-title">
-                        <span class="floor-badge mono">STUDIO FLOOR</span>
-                        <span id="floorHint" class="floor-hint">Klik agen di meja untuk langsung @tag</span>
-                        <button id="floorSizeBtn" class="btn soft sm" type="button" title="Studio Floor kecil/besar">Floor: Besar</button>
-                    </div>
-                    <div class="floor-badges">
-                        <span id="roundPill" class="round-pill mono" hidden></span>
-                        <div id="relayBanner" class="relay-banner" hidden></div>
-                    </div>
+            <!-- Compact 1-line Room Member Strip (replaces bulky Studio Floor) -->
+            <section class="studio-floor member-strip glass" aria-label="Anggota Ruang Kerja">
+                <div id="deskStage" class="member-strip-row"></div>
+                <div class="floor-badges">
+                    <span id="roundPill" class="round-pill mono" hidden></span>
+                    <div id="relayBanner" class="relay-banner" hidden></div>
                 </div>
-                <div id="deskStage" class="desk-stage"></div>
             </section>
 
             <!-- Lower Split: Collaboration Stream + Collapsible Workspace Desk -->
@@ -149,9 +142,10 @@
                 <!-- Collapsible Workspace Desk (Brief, Tasks, Artifacts, Shared Files, Schedules) -->
                 <aside id="workspaceDesk" class="desk-panel glass" aria-label="Meja Workspace">
                     <div class="desk-tabs" role="tablist">
-                        <button type="button" class="desk-tab active" data-desk-tab="deskWork" role="tab" aria-selected="true">Brief &amp; Tugas</button>
+                        <button type="button" class="desk-tab active" data-desk-tab="deskWork" role="tab" aria-selected="true">Brief</button>
+                        <button type="button" class="desk-tab" data-desk-tab="deskQuota" role="tab" aria-selected="false">Kuota</button>
                         <button type="button" class="desk-tab" data-desk-tab="deskArtifacts" role="tab" aria-selected="false">Artefak</button>
-                        <button type="button" class="desk-tab" data-desk-tab="deskFiles" role="tab" aria-selected="false">File &amp; Rutin</button>
+                        <button type="button" class="desk-tab" data-desk-tab="deskFiles" role="tab" aria-selected="false">File</button>
                     </div>
 
                     <div id="deskWork" class="desk-tab-pane active">
@@ -180,6 +174,17 @@
                                     <button id="addTaskBtn" class="btn soft sm" type="button">Tambah</button>
                                 </div>
                             </div>
+                        </div>
+                    </div>
+
+                    <div id="deskQuota" class="desk-tab-pane">
+                        <div class="desk-block">
+                            <div class="desk-block-head">
+                                <h3>Kuota &amp; Pemakaian Agen</h3>
+                                <button id="deskRefreshUsageBtn" class="btn soft sm" type="button">Muat Ulang</button>
+                            </div>
+                            <p class="muted">Snapshot resmi terakhir + estimasi token lokal tiap akun muse.ai.</p>
+                            <div id="deskUsagePanel" class="agent-cards"></div>
                         </div>
                     </div>
 

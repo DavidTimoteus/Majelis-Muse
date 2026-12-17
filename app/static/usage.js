@@ -1,112 +1,189 @@
-// Usage/quota panel + direct feature actions (split from app.js, v6).
-// Methods run with the MuseStudioApp instance as `this`.
+// Usage/quota panel + direct feature actions (v6.4 — visible everywhere, zero hidden-tab bugs).
+// Methods run with the MuseStudioApp instance as `this`. Strictly DOM nodes (no HTML strings).
+
+function makeQuotaBar(el, pct) {
+    const track = el("div", "quota-track");
+    const fill = el("div", "quota-fill");
+    const safePct = Math.max(0, Math.min(100, Number(pct ?? 0)));
+    fill.style.width = `${safePct}%`;
+    track.append(fill);
+    return track;
+}
+
+function appendQuotaDetails(app, container, a) {
+    const q = a.quota;
+    if (q && (q.plan || q.weekly_used_pct !== null || q.additional_left)) {
+        if (q.plan || q.weekly_used_pct !== null) {
+            const reset = q.weekly_reset ? ` · reset ${q.weekly_reset}` : "";
+            container.append(app.el("small", "", `${q.plan || "Plan"} · ${q.weekly_used_pct ?? "-"}% terpakai${reset}`));
+            container.append(makeQuotaBar(app.el.bind(app), q.weekly_used_pct));
+        }
+        if (q.additional_used_pct !== null || q.additional_left) {
+            const left = q.additional_left ? ` (${q.additional_left} tersisa)` : "";
+            const exp = q.additional_expiry ? ` · ${q.additional_expiry}` : "";
+            container.append(app.el("small", "", `Tambahan · ${q.additional_used_pct ?? "-"}%${left}${exp}`));
+            container.append(makeQuotaBar(app.el.bind(app), q.additional_used_pct));
+        }
+        if (a.quota_snapshot?.created_at) {
+            container.append(app.el("small", "muted", `Snapshot resmi: ${a.quota_snapshot.created_at.slice(0, 16).replace("T", " ")}`));
+        }
+        return;
+    }
+    if (a.quota_snapshot?.report) {
+        const ts = (a.quota_snapshot.created_at || "").slice(0, 16).replace("T", " ");
+        container.append(app.el("small", "", `Snapshot (${ts}): ${a.quota_snapshot.report.slice(0, 220)}`));
+    } else {
+        container.append(app.el("small", "muted", "Belum ada snapshot kuota resmi. Klik Perbarui via Agent untuk cek."));
+    }
+}
 
 export function attachUsage(AppClass) {
     Object.assign(AppClass.prototype, {
-    fmtTokens(n) {
-        if (n >= 1e6) return `${(n / 1e6).toFixed(2)} jt`;
-        if (n >= 1e3) return `${(n / 1e3).toFixed(1)} rb`;
-        return String(n);
-    },
+        fmtTokens(n) {
+            if (n >= 1e6) return `${(n / 1e6).toFixed(2)} jt`;
+            if (n >= 1e3) return `${(n / 1e3).toFixed(1)} rb`;
+            return String(n);
+        },
 
-    async loadUsage() {
-        const box = document.getElementById("usagePanel");
-        if (!box) return;
-        const data = await this.api("/api/usage/sync", { method: "POST" }).catch(() => this.api("/api/usage"));
-        box.replaceChildren();
-        if (!data.accounts.length) { box.append(this.el("p", "muted", "Belum ada akun.")); return; }
-        for (const a of data.accounts) {
+        buildUsageCard(a, compact = false) {
             const card = this.el("div", "agent-card");
             const info = this.el("div");
-            info.append(this.el("strong", "", a.name));
-            info.append(this.el("small", "",
-                `Hari ini ≈${this.fmtTokens(a.today.est_tokens)} · 7 hari ≈${this.fmtTokens(a.week.est_tokens)} · ` +
-                `30 hari ≈${this.fmtTokens(a.month.est_tokens)} · Total ≈${this.fmtTokens(a.total.est_tokens)} token ` +
-                `(${a.total.replies} balasan)`));
-            if (a.daily_14d.length) {
+            info.style.width = "100%";
+
+            const head = this.el("div", "row-between");
+            head.append(this.el("strong", "", a.name));
+            const askBtn = this.el("button", "btn soft sm", "Cek via Agent");
+            askBtn.type = "button";
+            askBtn.title = `Minta ${a.name} melaporkan kuota resminya di chat 1-on-1`;
+            askBtn.addEventListener("click", () => this.askAgentForQuota(a));
+            head.append(askBtn);
+            info.append(head);
+
+            info.append(this.el(
+                "small",
+                "muted",
+                `Hari ini ≈${this.fmtTokens(a.today.est_tokens)} · 7h ≈${this.fmtTokens(a.week.est_tokens)} · Total ≈${this.fmtTokens(a.total.est_tokens)} (${a.total.replies} balasan)`,
+            ));
+
+            if (!compact && a.daily_14d && a.daily_14d.length) {
                 const max = Math.max(...a.daily_14d.map((d) => d.est_tokens), 1);
                 const bars = this.el("div", "row-gap");
                 for (const d of a.daily_14d) {
                     const bar = this.el("span", "usage-bar");
-                    bar.style.height = `${4 + Math.round(28 * d.est_tokens / max)}px`;
+                    bar.style.height = `${4 + Math.round(24 * d.est_tokens / max)}px`;
                     bar.title = `${d.date}: ≈${this.fmtTokens(d.est_tokens)}`;
                     bars.append(bar);
                 }
                 info.append(bars);
             }
-            if (a.quota && (a.quota.plan || a.quota.weekly_used_pct !== null)) {
-                const q = a.quota;
-                const bar = (pct) => {
-                    const track = this.el("div", "quota-track");
-                    const fill = this.el("div", "quota-fill");
-                    fill.style.width = `${pct ?? 0}%`;
-                    track.append(fill);
-                    return track;
-                };
-                if (q.plan || q.weekly_used_pct !== null) {
-                    info.append(this.el("small", "", `${q.plan || "Plan"} · ${q.weekly_used_pct ?? "-"}% used` +
-                        (q.weekly_reset ? ` · Weekly limit resets on ${q.weekly_reset}` : "")));
-                    info.append(bar(q.weekly_used_pct));
-                }
-                if (q.additional_used_pct !== null || q.additional_left) {
-                    info.append(this.el("small", "", `Additional tokens · ${q.additional_used_pct ?? "-"}% used` +
-                        (q.additional_left ? ` (${q.additional_left} tokens left)` : "") +
-                        (q.additional_expiry ? ` · ${q.additional_expiry}` : "")));
-                    info.append(bar(q.additional_used_pct));
-                }
-                info.append(this.el("small", "muted", `Snapshot resmi ${a.quota_snapshot.created_at.slice(0, 16).replace("T", " ")}`));
-            } else if (a.quota_snapshot) {
-                info.append(this.el("small", "", `Kuota resmi (${a.quota_snapshot.created_at.slice(0, 16).replace("T", " ")}): ${a.quota_snapshot.report.slice(0, 220)}`));
-            }
+            appendQuotaDetails(this, info, a);
             card.append(info);
-            box.append(card);
-        }
-    },
+            return card;
+        },
 
-    async runFeature(account, action) {
-        if (action !== "quota") {
-            const box = document.getElementById("usagePanel");
-            box.replaceChildren(this.el("p", "muted", "Membaca langsung dari Muse..."));
-            try {
-                const r = await this.api(
-                    `/api/accounts/${encodeURIComponent(account.id)}/direct/${action}`,
-                    { method: "POST" });
-                const card = this.el("div", "usage-card");
-                card.append(this.el("strong", "", `${account.name} — ${action} (langsung, tanpa token)`));
-                for (const line of r.lines || []) card.append(this.el("div", "usage-line", line));
-                for (const [m, e] of Object.entries(r.errors || {})) {
-                    card.append(this.el("small", "muted", `${m}: ${e}`));
-                }
-                box.replaceChildren(card);
-            } catch (err) {
-                box.replaceChildren(this.el("p", "muted", `Gagal langsung: ${err.message}`));
+        renderUsageInto(boxId, accounts, compact = false) {
+            const box = document.getElementById(boxId);
+            if (!box) return;
+            box.replaceChildren();
+            if (!accounts.length) {
+                box.append(this.el("p", "muted", "Belum ada akun muse.ai."));
+                return;
             }
-            return;
-        }
-        const box = document.getElementById("usagePanel");
-        box.replaceChildren(this.el("p", "muted", "Sinkron kuota langsung dari muse.ai (tanpa pesan ke agent)..."));
-        try {
-            await this.api(`/api/accounts/${encodeURIComponent(account.id)}/quota-sync`,
-                           { method: "POST" });
-            await this.loadUsage();
-        } catch (err) {
-            const card = this.el("div", "usage-card");
-            card.append(this.el("strong", "", `${account.name} — kuota langsung belum terbaca`));
-            card.append(this.el("p", "muted",
-                "Endpoint kuota muse.ai belum menjawab untuk akun ini. " +
-                "Tidak ada pesan yang dikirim ke agent dan tidak ada token terpakai."));
-            const btn = this.el("button", "btn btn-ghost", "Minta agent laporkan (pakai token)");
-            btn.addEventListener("click", async () => {
-                const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
-                    method: "POST", body: JSON.stringify({ action: "quota" }),
-                });
-                this.closeDrawer();
-                await this.loadRooms();
-                await this.selectRoom(r.room_id);
+            for (const a of accounts) box.append(this.buildUsageCard(a, compact));
+        },
+
+        async loadUsage(forceSync = false) {
+            try {
+                const data = forceSync
+                    ? await this.api("/api/usage/sync", { method: "POST" }).catch(() => this.api("/api/usage"))
+                    : await this.api("/api/usage");
+                const list = data.accounts || [];
+                this.usageById = Object.fromEntries(list.map((a) => [a.id, a]));
+                this.renderUsageInto("deskUsagePanel", list, true);
+                this.renderUsageInto("usagePanel", list, false);
+                this.renderSidebarAgents();
+                return list;
+            } catch {
+                return [];
+            }
+        },
+
+        async askAgentForQuota(account) {
+            const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
+                method: "POST",
+                body: JSON.stringify({ action: "quota" }),
             });
-            card.append(btn);
-            box.replaceChildren(card);
-        }
-    }
+            this.closeDrawer();
+            await this.loadRooms();
+            await this.selectRoom(r.room_id);
+        },
+
+        renderFeatureBoxHeader(box, title) {
+            const head = this.el("div", "agent-feature-head");
+            head.append(this.el("strong", "", title));
+            const close = this.el("button", "msg-act-btn", "✕");
+            close.type = "button";
+            close.setAttribute("aria-label", "Tutup hasil");
+            close.addEventListener("click", () => { box.hidden = true; });
+            head.append(close);
+            return head;
+        },
+
+        async runFeature(account, action, inlineBox) {
+            const box = inlineBox || document.getElementById("usagePanel");
+            if (!box) return;
+            const labels = { quota: "Kuota", status: "Status", goals: "Goal", schedules: "Jadwal", health: "VM" };
+            const label = labels[action] || action;
+            box.hidden = false;
+            box.replaceChildren(
+                this.renderFeatureBoxHeader(box, `${account.name} — ${label}`),
+                this.el("p", "muted", `Memuat ${label.toLowerCase()}…`),
+            );
+
+            if (action === "quota") {
+                const list = await this.loadUsage(false);
+                const found = list.find((item) => item.id === account.id);
+                box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Kuota & Pemakaian`));
+                if (found) {
+                    box.append(this.el("small", "muted", `Hari ini ≈${this.fmtTokens(found.today.est_tokens)} · Total ≈${this.fmtTokens(found.total.est_tokens)} token`));
+                    appendQuotaDetails(this, box, found);
+                } else {
+                    box.append(this.el("p", "muted", "Data kuota belum tersedia."));
+                }
+                const acts = this.el("div", "row-gap");
+                const directBtn = this.el("button", "btn soft sm", "Coba Sync Langsung");
+                directBtn.type = "button";
+                directBtn.addEventListener("click", async () => {
+                    directBtn.textContent = "Menyinkron…";
+                    try {
+                        await this.api(`/api/accounts/${encodeURIComponent(account.id)}/quota-sync`, { method: "POST" });
+                        await this.runFeature(account, "quota", box);
+                    } catch {
+                        directBtn.textContent = "Endpoint belum tersedia";
+                        directBtn.disabled = true;
+                    }
+                });
+                const agentBtn = this.el("button", "btn primary sm", "Perbarui via Agent");
+                agentBtn.type = "button";
+                agentBtn.addEventListener("click", () => this.askAgentForQuota(account));
+                acts.append(directBtn, agentBtn);
+                box.append(acts);
+                return;
+            }
+
+            try {
+                const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/direct/${action}`, { method: "POST" });
+                box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — ${label} (langsung, 0 token)`));
+                for (const line of r.lines || []) box.append(this.el("div", "agent-feature-line", line));
+                for (const [m, e] of Object.entries(r.errors || {})) {
+                    box.append(this.el("small", "error-line", `${m}: ${e}`));
+                }
+            } catch (err) {
+                box.replaceChildren(
+                    this.renderFeatureBoxHeader(box, `${account.name} — ${label}`),
+                    this.el("p", "error-line", `Gagal membaca langsung: ${err.message}`),
+                );
+            }
+        },
     });
 }

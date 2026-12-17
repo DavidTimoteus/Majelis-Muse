@@ -18,6 +18,7 @@ const AVATAR_TOKENS = ["--av-1", "--av-2", "--av-3", "--av-4", "--av-5", "--av-6
 class MuseStudioApp {
     constructor() {
         this.accounts = [];
+        this.usageById = {};
         this.rooms = [];
         this.currentRoomId = null;
         this.messages = [];
@@ -81,7 +82,7 @@ class MuseStudioApp {
     }
 
     async bootWorkspace() {
-        await Promise.all([this.loadAccounts(), this.loadRooms()]);
+        await Promise.all([this.loadAccounts(), this.loadRooms(), this.loadUsage(false)]);
         if (this.rooms.length) await this.selectRoom(this.rooms[0].id);
         this.connectSSE();
     }
@@ -237,16 +238,12 @@ class MuseStudioApp {
         document.getElementById("cancelEditAgentBtn").addEventListener("click", () => this.resetAgentForm());
 
         document.getElementById("mobileRailBtn").addEventListener("click", () => this.toggleMobileRail(true));
-        document.getElementById("sidebarToggleBtn").addEventListener("click", (e) => {
+        document.getElementById("sidebarToggleBtn")?.addEventListener("click", (e) => {
             const shell = document.querySelector(".studio-shell");
             const collapsed = shell.classList.toggle("rail-collapsed");
             e.currentTarget.textContent = collapsed ? "⇥" : "⇤";
         });
-        document.getElementById("floorSizeBtn").addEventListener("click", (e) => {
-            const floor = document.querySelector(".studio-floor");
-            const compact = floor.classList.toggle("floor-compact");
-            e.currentTarget.textContent = compact ? "Floor: Kecil" : "Floor: Besar";
-        });
+        document.getElementById("deskRefreshUsageBtn")?.addEventListener("click", () => this.loadUsage(false));
         document.getElementById("railBackdrop").addEventListener("click", () => this.toggleMobileRail(false));
 
         document.getElementById("newRoomBtn").addEventListener("click", () => this.openNewRoom());
@@ -523,11 +520,30 @@ class MuseStudioApp {
             btn.append(createMascotSVG(a.avatar_style || "cat", a.color || this.themeColor(idx), a.status === "error" ? "error" : "idle", 28));
             const meta = this.el("div", "mini-agent-meta");
             meta.append(this.el("strong", "", a.name), this.el("small", "", a.desk_role || "Agen Muse"));
+            const u = this.usageById?.[a.id];
+            if (u) meta.append(this.buildMiniQuotaEl(u));
             const dot = this.el("span", `status-dot${a.status === "online" ? " online" : ""}`);
             btn.append(meta, dot);
             btn.addEventListener("click", () => this.openDirectChat(a));
             holder.append(btn);
         });
+    }
+
+    buildMiniQuotaEl(u) {
+        const wrap = this.el("div", "mini-quota-wrap");
+        const q = u.quota;
+        if (q && (q.weekly_used_pct !== null || q.additional_left)) {
+            const pct = Math.max(0, Math.min(100, Number(q.weekly_used_pct ?? 0)));
+            const track = this.el("div", "mini-quota-track");
+            const fill = this.el("div", `mini-quota-fill${pct >= 85 ? " crit" : (pct >= 60 ? " warn" : "")}`);
+            fill.style.width = `${pct}%`;
+            track.append(fill);
+            const left = q.additional_left ? ` · ${q.additional_left}` : "";
+            wrap.append(track, this.el("span", "mini-quota-text mono", `Kuota ${pct}%${left}`));
+            return wrap;
+        }
+        wrap.append(this.el("span", "mini-quota-text mono", `Hari ini ≈${this.fmtTokens(u.today?.est_tokens || 0)}`));
+        return wrap;
     }
 
     startEditAccount(acct) {
@@ -627,17 +643,22 @@ class MuseStudioApp {
                 }
             });
             acts.append(editBtn, testBtn, wakeBtn, proxyBtn, delBtn);
+            const featOut = this.el("div", "agent-feature-out");
+            featOut.hidden = true;
             const featRow = this.el("div", "row-gap");
             for (const [action, label] of [["quota", "Kuota"], ["status", "Status"], ["goals", "Goal"], ["schedules", "Jadwal"], ["health", "VM"]]) {
                 const b = this.el("button", "btn soft sm", label);
                 b.type = "button";
-                b.title = `Minta ${a.name} melaporkan ${label.toLowerCase()} dari fitur Muse-nya`;
-                b.addEventListener("click", () => this.runFeature(a, action));
+                b.title = `Tampilkan ${label.toLowerCase()} ${a.name} langsung di bawah ini`;
+                b.addEventListener("click", () => {
+                    featRow.querySelectorAll("button").forEach((x) => x.classList.toggle("active-feat", x === b));
+                    this.runFeature(a, action, featOut);
+                });
                 featRow.append(b);
             }
             const topRow = this.el("div", "agent-card-top");
             topRow.append(left, acts);
-            card.append(topRow, featRow);
+            card.append(topRow, featRow, featOut);
             box.append(card);
         });
     }
@@ -824,79 +845,37 @@ class MuseStudioApp {
         return { mood: "idle", label: m.status === "online" ? "Siap di meja" : "Stanby" };
     }
 
-    buildDeskElement(m, idx, isLounge) {
-        const live = this.liveStates[m.id];
-        const { mood, label } = this.resolveDeskMood(m, live, isLounge);
-        const active = mood === "thinking" || mood === "typing";
-
-        const wrap = this.el("div", "agent-desk-wrap");
-        const cls = ["agent-desk", active ? "is-active" : "", mood === "error" ? "is-error" : "", m.status === "online" ? "is-online" : ""].filter(Boolean).join(" ");
-        const desk = this.el("button", cls);
-        desk.type = "button";
-        desk.setAttribute("aria-label", `Panggil agen ${m.name} (${m.desk_role || "Agen Muse"})`);
-        if (active && live?.snippet) desk.append(this.el("div", "speech-bubble", live.snippet));
-        desk.append(this.el("span", "desk-lamp"));
-        desk.append(createMascotSVG(m.avatar_style || "cat", m.color || this.themeColor(idx), mood, 62));
-        const surface = this.el("div", "desk-surface");
-        surface.append(
-            this.el("span", "desk-name", m.name),
-            this.el("span", "desk-role", m.desk_role || "Agen Muse"),
-            this.el("span", "desk-state-pill", label),
-        );
-        desk.append(surface);
-        desk.addEventListener("click", () => {
-            const input = document.getElementById("composerInput");
-            input.value = `@${m.name} ` + input.value;
-            input.focus();
-        });
-        wrap.append(desk);
-
-        if (isLounge) {
-            const wakeBtn = this.el("button", "btn soft sm", "Bangunkan VM");
-            wakeBtn.type = "button";
-            wakeBtn.addEventListener("click", async () => {
-                wakeBtn.textContent = "Membangunkan…";
-                await this.api(`/api/accounts/${encodeURIComponent(m.id)}/wake`, { method: "POST" });
-                await this.api(`/api/accounts/${encodeURIComponent(m.id)}/test`, { method: "POST" });
-                await Promise.all([this.loadAccounts(), this.loadRooms()]);
-            });
-            wrap.append(wakeBtn);
-        }
-        return wrap;
-    }
-
     renderStudioFloor() {
         const room = this.currentRoom();
         const stage = document.getElementById("deskStage");
+        if (!stage) return;
         stage.replaceChildren();
         if (!room || !room.members.length) {
-            stage.append(this.el("p", "muted", "Belum ada agen muse.ai di ruang ini."));
+            stage.append(this.el("span", "muted", "Belum ada agen muse.ai di ruang ini."));
             return;
         }
-        const activeMembers = [];
-        const loungeMembers = [];
         room.members.forEach((m, idx) => {
             const live = this.liveStates[m.id];
             const isWorking = live && (live.state === "thinking" || live.state === "typing");
-            if (!isWorking && m.status === "error") loungeMembers.push([m, idx]);
-            else activeMembers.push([m, idx]);
+            const isErr = (live && live.state === "error") || (!isWorking && m.status === "error");
+            const mood = isWorking ? live.state : (isErr ? "error" : "idle");
+            const stateText = isWorking ? (live.state === "typing" ? "Mengetik…" : "Berpikir…") : (isErr ? "Tidur" : "Siap");
+            const cls = ["member-chip", isWorking ? "is-active" : "", isErr ? "is-error" : "", m.status === "online" ? "is-online" : ""].filter(Boolean).join(" ");
+            const chip = this.el("button", cls);
+            chip.type = "button";
+            chip.title = `Klik untuk @${m.name} (${m.desk_role || "Agen Muse"})`;
+            chip.append(
+                createMascotSVG(m.avatar_style || "cat", m.color || this.themeColor(idx), mood, 22),
+                this.el("span", "", m.name),
+                this.el("span", "member-chip-state", stateText),
+            );
+            chip.addEventListener("click", () => {
+                const input = document.getElementById("composerInput");
+                input.value = `@${m.name} ` + input.value;
+                input.focus();
+            });
+            stage.append(chip);
         });
-
-        const workZone = this.el("div", "floor-zone");
-        if (loungeMembers.length) workZone.append(this.el("span", "zone-label mono", "ZONA MEJA KERJA"));
-        const workRow = this.el("div", "zone-row");
-        for (const [m, idx] of activeMembers) workRow.append(this.buildDeskElement(m, idx, false));
-        workZone.append(workRow);
-        stage.append(workZone);
-
-        if (loungeMembers.length) {
-            const lounge = this.el("div", "floor-zone lounge");
-            lounge.append(this.el("span", "zone-label mono", "POJOK SANTAI (Zzz)"));
-            const loungeRow = this.el("div", "zone-row");
-            for (const [m, idx] of loungeMembers) loungeRow.append(this.buildDeskElement(m, idx, true));
-            lounge.append(loungeRow);
-            stage.append(lounge);
-        }
     }
 
     async setQuickMode(mode) {

@@ -2,6 +2,15 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
+## [6.4.0] - 2026-12-17
+### Changed
+- **Compact Member Strip (Replaces Bulky Studio Floor)**: Replaced the tall Studio Floor card with a 1-line member roster strip (`member-strip`), freeing ~180px of vertical chat space while keeping 1-click `@tag`, live thinking/typing state, round badge, and relay banner.
+- **Always-Visible Quota Placement**: Added mini quota progress bars directly under each agent in the left sidebar (`AGEN MUSE.AI`) plus a dedicated **Kuota** tab (`#deskUsagePanel`) in the right Workspace Desk so quota is visible without opening the drawer.
+- **UI Polish (#28, #29)**: Custom slim scrollbars, horizontal scrollable drawer tabs, responsive inputs, and synced sidebar badge `STUDIO v6.4`.
+### Fixed
+- **Agent Feature Buttons (`Kuota / Status / Goal / Jadwal / VM`)**: Fixed bug where clicking any of the 5 buttons wrote output into the hidden `#usagePanel` in another tab; results now render immediately in an inline `.agent-feature-out` card right below the clicked agent's buttons.
+- **Instant Non-Blocking Quota Display**: `loadUsage()` reads `GET /api/usage` immediately (showing saved official snapshots + local estimates without blocking on 6 failing direct-sync HTTP probes), with explicit **Coba Sync Langsung** and **Perbarui via Agent** buttons.
+
 ## [6.3.0] - 2026-12-17
 ### Added
 - **Attachment Preview, Delete & 25 MB Guard** (#27): Image/video thumbnails in composer tray, `DELETE /api/rooms/{room_id}/attachments/{att_id}` with ref-counted SHA-256 file cleanup, topbar Delete Room action, collapsible sidebar, compact/large Studio Floor toggle, unified form design system, and PWA shell (`manifest.webmanifest`, `sw.js`, `icon.svg`).
