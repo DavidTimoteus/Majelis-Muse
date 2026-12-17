@@ -69,6 +69,12 @@ def plan_responders(room: dict, members: list[dict], text: str) -> tuple[list[tu
         return [(m, r) for r in range(1, rounds + 1) for m in enabled], "discuss"
 
     mode = room.get("auto_mode") or "none"
+    if mode == "majelis":
+        # Deliberation: 1 usulan (all) -> 2 kritik (all) -> 3 sintesis (first member).
+        # Single-member rooms collapse to usulan -> sintesis.
+        if len(enabled) == 1:
+            return [(enabled[0], 1), (enabled[0], 3)], "majelis"
+        return ([(m, 1) for m in enabled] + [(m, 2) for m in enabled] + [(enabled[0], 3)]), "majelis"
     if mode == "discuss":
         rounds = 1 if len(enabled) == 1 else 2
         return [(m, r) for r in range(1, rounds + 1) for m in enabled], "discuss"
@@ -123,7 +129,9 @@ def build_prompt(
     if lines:
         parts.append("[Riwayat ruang kerja]\n" + "\n".join(lines))
 
-    if mode == "relay" and prev_relay_output:
+    if mode == "majelis":
+        parts.append(_majelis_phase_instruction(round_idx))
+    elif mode == "relay" and prev_relay_output:
         parts.append(f"[Estafet dari agen Muse sebelumnya — lanjutkan & tingkatkan hasil ini]\n{prev_relay_output}")
     elif mode == "discuss" and round_idx > 1:
         parts.append(f"[Putaran {round_idx} — tanggapi, kritisi, atau lengkapi pendapat agen lain di atas]")
@@ -138,7 +146,45 @@ def build_prompt(
     return head + "\n\n[...riwayat dipotong...]\n\n" + tail
 
 
-def format_room_markdown(room: dict, messages: list[dict], tasks: list[dict], artifacts: list[dict]) -> str:
+MAJELIS_PHASES = {1: "Usulan", 2: "Kritik", 3: "Sintesis"}
+
+
+def _majelis_phase_instruction(round_idx: int) -> str:
+    if round_idx == 1:
+        return ("[Fase 1/3 — USULAN]\nSampaikan usulanmu sendiri: solusi, alasan, dan bukti/risiko utama. "
+                "Jangan mengeksekusi apa pun; ini musyawarah, keputusan akhir milik pemilik.")
+    if round_idx == 2:
+        return ("[Fase 2/3 — KRITIK]\nKritisi usulan agen lain di riwayat: titik lemah, asumsi yang belum terbukti, "
+                "dan alternatif yang lebih baik. Sebut nama agen yang kamu tanggapi. Jangan mengeksekusi apa pun.")
+    return ("[Fase 3/3 — SINTESIS]\nKamu penyintesis. Rangkum musyawarah menjadi keputusan yang bisa disetujui pemilik, "
+            "dengan format persis:\n## Keputusan\n<keputusan yang diusulkan>\n## Pertanyaan Terbuka\n<yang belum terjawab, atau 'Tidak ada'>\n"
+            "## Langkah Berikutnya\n<langkah konkret sesudah disetujui>\nJangan mengeksekusi langkah itu sebelum pemilik menyetujui.")
+
+
+def parse_synthesis(text: str) -> dict:
+    """Extract Keputusan/Pertanyaan Terbuka/Langkah Berikutnya from a synthesis reply."""
+    sections: dict[str, list[str]] = {"keputusan": [], "pertanyaan": [], "langkah": []}
+    current: str | None = None
+    for line in (text or "").splitlines():
+        low = line.strip().lstrip("#").strip().lower()
+        if low.startswith("keputusan"):
+            current = "keputusan"
+            continue
+        if low.startswith("pertanyaan terbuka"):
+            current = "pertanyaan"
+            continue
+        if low.startswith("langkah berikutnya"):
+            current = "langkah"
+            continue
+        if current:
+            sections[current].append(line)
+    out = {k: "\n".join(v).strip() for k, v in sections.items()}
+    if not out["keputusan"]:
+        out["keputusan"] = (text or "").strip()[:2000]
+    return out
+
+
+def format_room_markdown(room: dict, messages: list[dict], tasks: list[dict], artifacts: list[dict], decisions: list[dict] | None = None) -> str:
     lines = [f"# {room['name']}", ""]
     if room.get("brief"):
         lines += ["## Brief Ruang Kerja", room["brief"], ""]
@@ -154,6 +200,14 @@ def format_room_markdown(room: dict, messages: list[dict], tasks: list[dict], ar
         lines.append("## Artefak Terpin")
         for a in artifacts:
             lines += [f"### {a['title']}", a["content"], ""]
+    if decisions:
+        lines.append("## Keputusan Majelis")
+        for d in decisions:
+            lines += [f"### [{d['status']}] {d['title']}", d["content"], ""]
+            if d.get("open_questions"):
+                lines += [f"Pertanyaan terbuka: {d['open_questions']}", ""]
+            if d.get("next_steps"):
+                lines += [f"Langkah berikutnya: {d['next_steps']}", ""]
     lines.append("## Riwayat Kolaborasi")
     for m in messages:
         lines += [f"### {m['sender_name']} ({m['created_at']})", m["content"], ""]
@@ -464,7 +518,10 @@ class MuseHub:
         cancel_ev: asyncio.Event,
     ) -> str:
         room_id = room["id"]
-        snippet = f"Putaran {round_idx}/{total_rounds} · membaca konteks…" if total_rounds > 1 else "Sedang membaca konteks…"
+        phase = MAJELIS_PHASES.get(round_idx) if mode == "majelis" else None
+        snippet = (f"Fase {round_idx}/3 {phase} · membaca konteks…" if phase
+                   else f"Putaran {round_idx}/{total_rounds} · membaca konteks…" if total_rounds > 1
+                   else "Sedang membaca konteks…")
         bus.publish("typing", {"room_id": room_id, "active": True, "speaker": member["name"], "round": round_idx, "total_rounds": total_rounds})
         bus.publish("agent.state", {"room_id": room_id, "account_id": member["id"], "name": member["name"], "state": "thinking", "round": round_idx, "total_rounds": total_rounds, "snippet": snippet})
         with db.get_db() as conn:
@@ -506,6 +563,16 @@ class MuseHub:
 
         saved_media = await self._download_reply_media(room_id, placeholder["id"], client, res)
         updated = self._finalize_reply_message(room_id, member, placeholder["id"], res, saved_media)
+        if mode == "majelis" and round_idx == 3 and res.ok and res.text.strip():
+            parsed = parse_synthesis(res.text)
+            title = parsed["keputusan"].splitlines()[0][:120] if parsed["keputusan"] else "Keputusan majelis"
+            with db.get_db() as conn:
+                decision = db.create_decision(
+                    conn, room_id, title=title, content=parsed["keputusan"],
+                    open_questions=parsed["pertanyaan"], next_steps=parsed["langkah"],
+                    source_sender=member["name"],
+                )
+            bus.publish("decisions.changed", {"room_id": room_id, "decision": decision})
         bus.publish("message.updated", {"room_id": room_id, "message": updated})
         bus.publish("agent.state", {"room_id": room_id, "account_id": member["id"], "name": member["name"], "state": "done" if res.ok else "error", "snippet": (res.text[:80] if res.ok else res.error[:60])})
         if res.ok and not saved_media:

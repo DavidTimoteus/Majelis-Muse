@@ -143,7 +143,8 @@ def export_room(room_id: str) -> PlainTextResponse:
             after = batch[-1]["id"]
         tasks = db.list_tasks(conn, room_id)
         artifacts = db.list_artifacts(conn, room_id)
-    md = format_room_markdown(room, msgs, tasks, artifacts)
+        decisions = db.list_decisions(conn, room_id)
+    md = format_room_markdown(room, msgs, tasks, artifacts, decisions)
     safe_slug = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in room["name"]).strip("-") or "workspace"
     return PlainTextResponse(
         md,
@@ -233,3 +234,31 @@ def remove_room_artifact(room_id: str, artifact_id: int) -> dict:
             raise HTTPException(status_code=404, detail="Artefak tidak ditemukan.")
     bus.publish("artifacts.changed", {"room_id": room_id})
     return {"ok": True}
+
+
+@router.get("/api/rooms/{room_id}/decisions")
+def list_room_decisions(room_id: str) -> dict:
+    with db.get_db() as conn:
+        if not db.get_room(conn, room_id):
+            raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
+        return {"decisions": db.list_decisions(conn, room_id)}
+
+
+@router.post("/api/rooms/{room_id}/decisions/{decision_id}/approve")
+def approve_decision(room_id: str, decision_id: int) -> dict:
+    return _decide(room_id, decision_id, "approved")
+
+
+@router.post("/api/rooms/{room_id}/decisions/{decision_id}/reject")
+def reject_decision(room_id: str, decision_id: int) -> dict:
+    return _decide(room_id, decision_id, "rejected")
+
+
+def _decide(room_id: str, decision_id: int, status: str) -> dict:
+    with db.get_db() as conn:
+        decision = db.decide(conn, room_id, decision_id, status)
+        if not decision:
+            raise HTTPException(status_code=409, detail="Keputusan tidak ditemukan atau sudah diputuskan.")
+    log_event("decision." + status, room_id=room_id, status=status)
+    bus.publish("decisions.changed", {"room_id": room_id, "decision": decision})
+    return {"ok": True, "decision": decision}

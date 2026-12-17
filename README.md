@@ -19,6 +19,7 @@
   - Send images (`≤ 3.5 MB` inline base64) and documents (uploaded to VM via `POST /fs/write`) directly to `muse.ai` VMs.
   - Automatically downloads Muse-generated images, videos, and files over `/media/raw/...` (including late-arriving media) and attaches them to the workspace stream.
 - **Multi-Agent Orchestration**
+  - **Majelis 3 Fase** (Usulan → Kritik → Sintesis): synthesis is parsed into a decision board; only the owner can approve/reject, execution never starts from discussion alone (ADR-0008).
   - **Rapat Diskusi 2x** (`A → B → A → B`) with live round tracking (`PUTARAN 1/2`, `PUTARAN 2/2`).
   - **Estafet Relay** (`A → B → C`) with customizable member ordering (`↑` / `↓`).
   - **Giliran 1x**, **Manual `@tag`**, and **1-on-1 Direct Desk**.

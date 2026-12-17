@@ -80,13 +80,13 @@ class RoomIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     kind: Literal["group", "direct"] = "group"
     member_ids: list[str] = Field(min_length=1, max_length=20)
-    auto_mode: Literal["none", "all", "discuss", "relay"] = "discuss"
+    auto_mode: Literal["none", "all", "discuss", "relay", "majelis"] = "discuss"
     brief: str = Field(default="", max_length=4000)
 
 
 class RoomUpdateIn(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=64)
-    auto_mode: Literal["none", "all", "discuss", "relay"] | None = None
+    auto_mode: Literal["none", "all", "discuss", "relay", "majelis"] | None = None
     brief: str | None = Field(default=None, max_length=4000)
     member_ids: list[str] | None = Field(default=None, min_length=1, max_length=20)
 

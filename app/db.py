@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Final, Iterator
 
 DB_FILE: Final[Path] = Path(__file__).parent.parent / "data" / "musehub.db"
-AUTO_MODES: Final[frozenset[str]] = frozenset({"none", "all", "discuss", "relay"})
+AUTO_MODES: Final[frozenset[str]] = frozenset({"none", "all", "discuss", "relay", "majelis"})
+DECISION_STATUSES: Final[frozenset[str]] = frozenset({"proposed", "approved", "rejected"})
 TASK_STATUSES: Final[frozenset[str]] = frozenset({"todo", "running", "done"})
 AVATAR_STYLES: Final[tuple[str, ...]] = ("cat", "fox", "owl", "bot", "bear", "bunny")
 AVATAR_COLORS: Final[tuple[str, ...]] = (
@@ -168,6 +169,20 @@ def init_db() -> None:
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS room_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                open_questions TEXT NOT NULL DEFAULT '',
+                next_steps TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'proposed',
+                source_sender TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                decided_at TEXT,
+                FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -177,6 +192,7 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_schedules_due ON scheduled_tasks(enabled, next_run_at);
             CREATE INDEX IF NOT EXISTS idx_tasks_room ON workspace_tasks(room_id, id);
             CREATE INDEX IF NOT EXISTS idx_artifacts_room ON room_artifacts(room_id, id);
+            CREATE INDEX IF NOT EXISTS idx_decisions_room ON room_decisions(room_id, id);
             """
         )
         _ensure_column(conn, "accounts", "desk_role", "TEXT NOT NULL DEFAULT 'Agen Muse'")
@@ -671,3 +687,44 @@ def record_schedule_result(conn: sqlite3.Connection, sid: int, status: str, erro
         "UPDATE scheduled_tasks SET last_status = ?, last_error = ? WHERE id = ?",
         (status[:32], error[:120], sid),
     )
+
+
+# ---------------------------------------------------------------------------
+# Majelis decisions (deliberation outcome + owner approval gate)
+# ---------------------------------------------------------------------------
+
+
+def create_decision(conn, room_id, *, title, content, open_questions="", next_steps="", source_sender=""):
+    cur = conn.execute(
+        "INSERT INTO room_decisions (room_id, title, content, open_questions, next_steps, status, source_sender, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?)",
+        (room_id, title.strip()[:160], content.strip()[:8000], open_questions.strip()[:4000],
+         next_steps.strip()[:4000], source_sender.strip()[:64], now_iso()),
+    )
+    return get_decision(conn, int(cur.lastrowid or 0)) or {}
+
+
+def get_decision(conn, decision_id):
+    row = conn.execute("SELECT * FROM room_decisions WHERE id = ?", (decision_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_decisions(conn, room_id, limit=50):
+    rows = conn.execute(
+        "SELECT * FROM room_decisions WHERE room_id = ? ORDER BY id DESC LIMIT ?",
+        (room_id, min(max(limit, 1), 200)),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def decide(conn, room_id, decision_id, status):
+    """Owner approval gate: only a proposed decision can be approved/rejected."""
+    if status not in ("approved", "rejected"):
+        return None
+    cur = conn.execute(
+        "UPDATE room_decisions SET status = ?, decided_at = ? WHERE id = ? AND room_id = ? AND status = 'proposed'",
+        (status, now_iso(), decision_id, room_id),
+    )
+    if cur.rowcount != 1:
+        return None
+    return get_decision(conn, decision_id)
