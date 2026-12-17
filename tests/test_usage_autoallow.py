@@ -388,3 +388,26 @@ class PaketGTests(unittest.TestCase):
             restarted = SecretStore(key_path)
             self.assertEqual(restarted.decrypt(rotated[0][1], b"acct:muse-x"), "hatch_sess=crash-proof")
             self.assertFalse(key_path.with_suffix(".key.new").is_file())
+
+
+class QuotaDirectTests(unittest.TestCase):
+    def test_quota_sync_endpoint_no_agent_message(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "q.db"):
+                db.init_db()
+                hub = MuseHub(Path(td) / "k", client_factory=lambda row, _s: FakeClient(row["name"]))
+                cipher = hub.secrets.encrypt("hatch_sess=s", b"acct:muse-a")
+                with db.get_db() as conn:
+                    db.upsert_account(conn, account_id="muse-a", name="A", ciphertext=cipher)
+                fake = {"plan": "Free", "weekly_used_pct": 100, "weekly_reset": "Dec 21",
+                        "additional_used_pct": 7, "additional_left": "28B",
+                        "additional_expiry": "Never expires"}
+                with patch.object(main, "HUB", hub), \
+                     patch("app.muse_client.fetch_usage_direct", return_value=fake), \
+                     TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                    r = client.post("/api/accounts/muse-a/quota-sync")
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertEqual(r.json()["quota"]["weekly_used_pct"], 100)
+                with db.get_db() as conn:
+                    msgs = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+                self.assertEqual(msgs, 0)  # tidak ada prompt agent terkirim

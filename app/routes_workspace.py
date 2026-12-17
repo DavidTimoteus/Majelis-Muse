@@ -653,3 +653,14 @@ async def rotate_key() -> dict:
         await hub.drop_client(account_id)
     log_event("security.rotate_key", status="ok")
     return {"ok": True, "accounts": len(rotated)}
+
+
+@router.post("/api/accounts/{account_id}/quota-sync")
+async def quota_sync(account_id: str) -> dict:
+    """Direct quota sync for one account; no agent message, no token cost."""
+    assert _hub_getter is not None
+    quota = await _hub_getter().sync_usage(account_id)
+    if not quota:
+        raise HTTPException(status_code=502,
+                            detail="Endpoint kuota muse.ai belum menjawab untuk akun ini.")
+    return {"ok": True, "quota": quota}
