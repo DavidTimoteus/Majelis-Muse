@@ -426,6 +426,21 @@ async def upload_attachment(room_id: str, file: UploadFile = File(...)) -> dict:
     return {"ok": True, "attachment": att}
 
 
+@app.delete("/api/rooms/{room_id}/attachments/{att_id}")
+def delete_attachment(room_id: str, att_id: str) -> dict:
+    with db.get_db() as conn:
+        att = db.delete_attachment(conn, room_id, att_id)
+    if not att:
+        raise HTTPException(status_code=404, detail="Lampiran tidak ditemukan.")
+    # Content-addressed dedup: only unlink when no other row shares the file.
+    if att["shared_refs"] == 0:
+        target = (UPLOAD_STORE.root / att["storage_rel"]).resolve()
+        if target.is_relative_to(UPLOAD_STORE.root.resolve()):
+            target.unlink(missing_ok=True)
+    bus.publish("attachments.changed", {"room_id": room_id})
+    return {"ok": True}
+
+
 @app.get("/api/media/{att_id}")
 def serve_media(att_id: str) -> FileResponse:
     with db.get_db() as conn:

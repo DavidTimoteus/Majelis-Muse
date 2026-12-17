@@ -546,3 +546,7 @@ html, body {
 .skill-row small { overflow-wrap: anywhere; }
 .skill-row select { width: 100%; padding: 6px 8px; border-radius: 9px; border: 1px solid var(--line); background: var(--input-bg); color: var(--text); font: inherit; font-size: 13px; }
 @media (max-width: 560px) { .skill-row { grid-template-columns: minmax(0, 1fr) auto; } .skill-row select { grid-column: 1 / -1; order: 3; } }
+
+.attach-chip { display: inline-flex; align-items: center; gap: 7px; }
+.attach-thumb { width: 44px; height: 44px; object-fit: cover; border-radius: 8px; }
+.attach-del { border: 0; background: transparent; color: var(--accent); cursor: pointer; font: inherit; padding: 2px 4px; }

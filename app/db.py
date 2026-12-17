@@ -660,6 +660,19 @@ def list_room_attachments(conn: sqlite3.Connection, room_id: str, limit: int = 4
     return [{**dict(r), "url": f"/api/media/{r['id']}"} for r in rows]
 
 
+def delete_attachment(conn: sqlite3.Connection, room_id: str, att_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM attachments WHERE id = ? AND room_id = ?", (att_id, room_id)
+    ).fetchone()
+    if not row:
+        return None
+    conn.execute("DELETE FROM attachments WHERE id = ?", (att_id,))
+    refs = conn.execute(
+        "SELECT COUNT(*) FROM attachments WHERE storage_rel = ?", (row["storage_rel"],)
+    ).fetchone()[0]
+    return {**dict(row), "shared_refs": refs}
+
+
 def get_attachment(conn: sqlite3.Connection, att_id: str) -> dict | None:
     row = conn.execute("SELECT * FROM attachments WHERE id = ?", (att_id,)).fetchone()
     return dict(row) if row else None
