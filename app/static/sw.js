@@ -1,6 +1,6 @@
 // Majelis Muse Studio service worker: cache the app shell only.
 // API/SSE/media always go to the network; never cache account data.
-const CACHE = "majelis-shell-v1";
+const CACHE = "majelis-shell-v2";
 const SHELL = ["/", "/static/styles.css", "/static/app.js", "/static/markdown.js",
   "/static/mascots.js", "/static/usage.js", "/static/manifest.webmanifest", "/static/icon.svg"];
 
@@ -14,10 +14,17 @@ self.addEventListener("activate", (e) => {
 });
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
-  if (e.request.method !== "GET" || url.pathname.startsWith("/api/") || url.pathname.startsWith("/v1/")) return;
+  if (
+    e.request.method !== "GET"
+    || url.origin !== self.location.origin
+    || url.pathname.startsWith("/api/")
+    || url.pathname.startsWith("/v1/")
+  ) return;
   e.respondWith(fetch(e.request).then((res) => {
-    const copy = res.clone();
-    caches.open(CACHE).then((c) => c.put(e.request, copy));
+    if (res.ok) {
+      const copy = res.clone();
+      caches.open(CACHE).then((c) => c.put(e.request, copy));
+    }
     return res;
   }).catch(() => caches.match(e.request)));
 });

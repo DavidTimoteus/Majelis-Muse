@@ -194,7 +194,7 @@ class OrgFeatureTests(unittest.TestCase):
                     delegated = client.post(f"/api/rooms/{rid}/delegate", json={
                         "title": "Buat klip", "assignee_id": aid}).json()
                     self.assertEqual(delegated["task"]["title"], "Buat klip")
-                    self.assertEqual(client.get("/api/dev/info").json()["version"], "6.2.0")
+                    self.assertEqual(client.get("/api/dev/info").json()["version"], "6.3.0")
                     self.assertEqual(len(client.get("/api/account-creator/plan").json()["steps"]), 4)
                     proxy = client.post(f"/api/accounts/{aid}/proxy-test").json()
                     self.assertFalse(proxy["proxy"])
@@ -493,12 +493,35 @@ class DeltaPromptTests(unittest.TestCase):
         history = [
             {"sender_id": "u", "sender_kind": "user", "sender_name": "Kamu",
              "content": "topik lama sekali", "status": "done"},
-            {"sender_id": "a1", "sender_kind": "agent", "sender_name": "Dr.Vro",
+            {"sender_id": "a1", "sender_kind": "muse", "sender_name": "Dr.Vro",
              "content": "jawaban lama saya", "status": "done"},
-            {"sender_id": "a2", "sender_kind": "agent", "sender_name": "Juubi-kun",
+            {"sender_id": "a2", "sender_kind": "muse", "sender_name": "Juubi-kun",
              "content": "ide baru dari Juubi", "status": "done"},
+            {"sender_id": "a1", "sender_kind": "muse", "sender_name": "Dr.Vro",
+             "content": "", "status": "streaming"},
         ]
         prompt = build_prompt(room, member, history, "lanjut", mode="discuss", round_idx=2)
         self.assertNotIn("topik lama sekali", prompt)
         self.assertNotIn("jawaban lama saya", prompt)
         self.assertIn("ide baru dari Juubi", prompt)
+
+    def test_delete_attachment_respects_dedup_refcount(self):
+        from app.attachments import AttachmentStore
+        with tempfile.TemporaryDirectory() as td:
+            store = AttachmentStore(Path(td) / "uploads")
+            with patch.object(db, "DB_FILE", Path(td) / "del.db"), patch.object(main, "UPLOAD_STORE", store):
+                db.init_db()
+                hub = MuseHub(Path(td) / "k", attachment_store=store, client_factory=lambda row, _s: FakeClient(row["name"]))
+                with db.get_db() as conn:
+                    aid = db.upsert_account(conn, account_id="m1", name="M1",
+                                            ciphertext=hub.secrets.encrypt("hatch_sess=1", b"acct:m1"))
+                    rid = db.create_room(conn, "R1", "group", [aid])
+                with patch.object(main, "HUB", hub), TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                    u1 = client.post(f"/api/rooms/{rid}/attachments", files={"file": ("a.txt", b"identical", "text/plain")}).json()["attachment"]
+                    u2 = client.post(f"/api/rooms/{rid}/attachments", files={"file": ("b.txt", b"identical", "text/plain")}).json()["attachment"]
+                    p = store.resolve_path(u1["storage_rel"])
+                    self.assertTrue(p.is_file())
+                    self.assertEqual(client.delete(f"/api/rooms/{rid}/attachments/{u1['id']}").status_code, 200)
+                    self.assertTrue(p.is_file())  # masih dipakai u2
+                    self.assertEqual(client.delete(f"/api/rooms/{rid}/attachments/{u2['id']}").status_code, 200)
+                    self.assertFalse(p.is_file())  # refcount 0 -> file dihapus

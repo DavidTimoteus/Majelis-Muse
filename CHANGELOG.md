@@ -2,6 +2,15 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
+## [6.3.0] - 2026-12-17
+### Added
+- **Attachment Preview, Delete & 25 MB Guard** (#27): Image/video thumbnails in composer tray, `DELETE /api/rooms/{room_id}/attachments/{att_id}` with ref-counted SHA-256 file cleanup, topbar Delete Room action, collapsible sidebar, compact/large Studio Floor toggle, unified form design system, and PWA shell (`manifest.webmanifest`, `sw.js`, `icon.svg`).
+- **Delta Prompt & Diskusi Antar Agent** (#26): Persistent-session delta prompt trimming + 1-click *Diskusi Antar Agent* (Majelis 3-phase) room launcher.
+- **Skill Center Grid Polish** (#25): Responsive Skill Center row alignment.
+### Fixed
+- **Delta Prompt Live Activation (`app/hub.py`)**: Match `sender_kind in ("muse", "agent")` and `status == "done"` so delta prompt trimming actually activates for real `muse` messages and never truncates history on `streaming`/`error` placeholders.
+- **PWA Service Worker Cache Hygiene (`app/static/sw.js`)**: Only cache same-origin `res.ok` responses (`majelis-shell-v2`), preventing `404`/`500` error pages from polluting offline cache.
+
 ## [6.2.0] - 2026-12-17
 ### Added
 - **Proxy/VPN Pool (US-first) & Per-Account Proxy Testing** (#20, #21): Encrypted proxy pool with 1-IP-per-account assignment, per-account proxy visibility + live test button, and owner VPN setup guide.

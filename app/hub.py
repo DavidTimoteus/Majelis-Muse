@@ -147,7 +147,8 @@ def build_prompt(
     if member.get("muse_session_id"):
         own = [i for i, m in enumerate(hist)
                if m.get("sender_id") == member.get("id")
-               and m.get("sender_kind") == "agent"]
+               and m.get("sender_kind") in ("muse", "agent")
+               and m.get("status") == "done"]
         if own:
             hist = hist[own[-1] + 1:]
     # The newest user message is repeated as [Arahan terbaru]; drop its copy.
