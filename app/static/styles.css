@@ -550,3 +550,8 @@ html, body {
 .attach-chip { display: inline-flex; align-items: center; gap: 7px; }
 .attach-thumb { width: 44px; height: 44px; object-fit: cover; border-radius: 8px; }
 .attach-del { border: 0; background: transparent; color: var(--accent); cursor: pointer; font: inherit; padding: 2px 4px; }
+
+.studio-shell.rail-collapsed .rail { display: none; }
+.studio-floor.floor-compact { padding: 6px 12px 8px; }
+.studio-floor.floor-compact .desk-stage { transform: scale(0.62); transform-origin: top left; height: 92px; overflow: hidden; padding-top: 4px; }
+.studio-floor.floor-compact .floor-hint { display: none; }

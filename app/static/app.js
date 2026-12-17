@@ -237,6 +237,16 @@ class MuseStudioApp {
         document.getElementById("cancelEditAgentBtn").addEventListener("click", () => this.resetAgentForm());
 
         document.getElementById("mobileRailBtn").addEventListener("click", () => this.toggleMobileRail(true));
+        document.getElementById("sidebarToggleBtn").addEventListener("click", (e) => {
+            const shell = document.querySelector(".studio-shell");
+            const collapsed = shell.classList.toggle("rail-collapsed");
+            e.currentTarget.textContent = collapsed ? "⇥" : "⇤";
+        });
+        document.getElementById("floorSizeBtn").addEventListener("click", (e) => {
+            const floor = document.querySelector(".studio-floor");
+            const compact = floor.classList.toggle("floor-compact");
+            e.currentTarget.textContent = compact ? "Floor: Kecil" : "Floor: Besar";
+        });
         document.getElementById("railBackdrop").addEventListener("click", () => this.toggleMobileRail(false));
 
         document.getElementById("newRoomBtn").addEventListener("click", () => this.openNewRoom());
