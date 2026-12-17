@@ -521,3 +521,5 @@ html, body {
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+.usage-bar{display:inline-block;width:10px;background:var(--accent,#e8912d);border-radius:2px;vertical-align:bottom}

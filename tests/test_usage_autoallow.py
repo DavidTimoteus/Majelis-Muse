@@ -1,0 +1,112 @@
+"""Token ledger, quota snapshot, feature actions, auto-allow."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from app import db, main
+from app.attachments import AttachmentStore
+from app.hub import FEATURE_PROMPTS, QUOTA_MARKER, MuseHub, build_prompt
+from app.muse_client import ReplyResult
+
+
+class FakeClient:
+    def __init__(self, name):
+        self.name = name
+
+    async def reply(self, prompt, **kwargs):
+        if QUOTA_MARKER in prompt:
+            text = "Paket Pro, pemakaian 40% jatah, reset Senin."
+        elif "SINTESIS" in prompt:
+            text = "## Keputusan\nJalan B.\n## Langkah Berikutnya\n- Eksekusi B\n## Disent\nTidak ada"
+        else:
+            text = f"Balasan {self.name} " + "x" * 100
+        return ReplyResult(ok=True, text=text, session_id="s")
+
+    async def close(self):
+        pass
+
+
+class UsageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ledger_quota_and_auto_allow(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(db, "DB_FILE", Path(td) / "u.db"):
+                db.init_db()
+                hub = MuseHub(Path(td) / "k", client_factory=lambda row, _s: FakeClient(row["name"]))
+                with db.get_db() as conn:
+                    cipher = hub.secrets.encrypt("hatch_sess=s", b"acct:muse-a")
+                    aid = db.upsert_account(conn, account_id="muse-a", name="A", ciphertext=cipher)
+                    rid = db.create_room(conn, "R", "group", [aid], auto_mode="majelis")
+                    db.update_room(conn, rid, auto_allow=True)
+                hub.submit_user_message(rid, "Pilih B?")
+                await hub._tasks[rid]
+                with db.get_db() as conn:
+                    summary = db.usage_summary(conn)
+                    decisions = db.list_decisions(conn, rid)
+                    tasks = db.list_tasks(conn, rid)
+                self.assertEqual(len(summary), 1)
+                self.assertGreater(summary[0]["total"]["est_tokens"], 0)
+                self.assertEqual(summary[0]["week"]["replies"], 2)  # usulan+sintesis
+                self.assertEqual(summary[0]["total"]["replies"], 2)
+                # auto-allow: decision auto-approved into tasks
+                self.assertEqual(decisions[0]["status"], "approved")
+                self.assertEqual([t["title"] for t in tasks], ["Eksekusi B"])
+                # quota feature prompt -> snapshot
+                hub.submit_user_message(rid, FEATURE_PROMPTS["quota"])
+                await hub._tasks[rid]
+                with db.get_db() as conn:
+                    summary = db.usage_summary(conn)
+                self.assertIn("40%", summary[0]["quota_snapshot"]["report"])
+                await hub.aclose()
+
+    def test_auto_allow_prompt_guardrails(self):
+        room = {"name": "R", "kind": "group", "brief": "", "members": [], "auto_allow": 1}
+        member = {"name": "A", "desk_role": "Dev", "role_prompt": ""}
+        prompt = build_prompt(room, member, [], "kerja", mode="all", round_idx=1)
+        self.assertIn("Auto-Allow", prompt)
+        self.assertIn("pembayaran", prompt)
+        room["auto_allow"] = 0
+        self.assertNotIn("Auto-Allow", build_prompt(room, member, [], "kerja", mode="all", round_idx=1))
+
+
+class UsageApiTests(unittest.TestCase):
+    def test_usage_and_feature_api(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = AttachmentStore(Path(td) / "up")
+            hub = MuseHub(Path(td) / "k", attachment_store=store,
+                          client_factory=lambda row, _s: FakeClient(row["name"]))
+            patchers = [
+                patch.object(db, "DB_FILE", Path(td) / "api.db"),
+                patch.object(main, "HUB", hub),
+                patch.object(main, "UPLOAD_STORE", store),
+                patch.object(main.KEEPALIVE, "start", lambda: None),
+                patch.object(main.SCHEDULER, "start", lambda: None),
+            ]
+            for p in patchers:
+                p.start()
+            try:
+                with TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                    a = client.post("/api/accounts", json={"name": "A", "secret": "hatch_sess=s"})
+                    aid = a.json()["id"]
+                    usage = client.get("/api/usage").json()
+                    self.assertEqual(usage["accounts"][0]["total"]["est_tokens"], 0)
+                    bad = client.post(f"/api/accounts/{aid}/feature", json={"action": "nope"})
+                    self.assertEqual(bad.status_code, 422)
+                    ok = client.post(f"/api/accounts/{aid}/feature", json={"action": "quota"})
+                    self.assertEqual(ok.status_code, 200, ok.text)
+                    self.assertTrue(ok.json()["room_id"])
+                    html = client.get("/").text
+                    self.assertIn("usagePanel", html)
+                    self.assertIn("editAutoAllow", html)
+            finally:
+                for p in reversed(patchers):
+                    p.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

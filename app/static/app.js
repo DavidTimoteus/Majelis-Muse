@@ -143,6 +143,7 @@ class MuseStudioApp {
         es.addEventListener("schedules.changed", () => { if (this.currentRoomId) this.loadSchedules(); });
         es.addEventListener("tasks.changed", () => { if (this.currentRoomId) this.loadTasks(); });
         es.addEventListener("decisions.changed", () => { if (this.currentRoomId) this.loadDecisions(); });
+        es.addEventListener("usage.changed", () => { if (!document.getElementById("agentsDrawer").hidden) this.loadUsage(); });
         es.addEventListener("artifacts.changed", () => { if (this.currentRoomId) this.loadArtifacts(); });
 
         es.addEventListener("message.created", (ev) => {
@@ -215,6 +216,7 @@ class MuseStudioApp {
         document.getElementById("statusBtn").addEventListener("click", () => this.openDrawer());
         document.getElementById("heroAddAgentBtn").addEventListener("click", () => this.openDrawer());
         document.getElementById("closeAgentsBtn").addEventListener("click", () => this.closeDrawer());
+        document.getElementById("refreshUsageBtn").addEventListener("click", () => this.loadUsage());
         document.getElementById("agentsBackdrop").addEventListener("click", () => this.closeDrawer());
         document.getElementById("cancelEditAgentBtn").addEventListener("click", () => this.resetAgentForm());
 
@@ -320,6 +322,7 @@ class MuseStudioApp {
         this._lastFocus = document.activeElement;
         document.getElementById("drawerStatus").textContent = "";
         this.renderAgentCards();
+        this.loadUsage();
         document.getElementById("agentsBackdrop").hidden = false;
         document.getElementById("agentsDrawer").hidden = false;
         document.getElementById("closeAgentsBtn").focus();
@@ -384,7 +387,7 @@ class MuseStudioApp {
         this.renderSidebarAgents();
         this.renderStatusFooter();
         this.renderTaskAssigneeOptions();
-        if (!document.getElementById("agentsDrawer").hidden) this.renderAgentCards();
+        if (!document.getElementById("agentsDrawer").hidden) { this.renderAgentCards(); this.loadUsage(); }
         if (this.currentRoomId) this.renderStudioFloor();
     }
 
@@ -500,6 +503,15 @@ class MuseStudioApp {
             });
 
             acts.append(editBtn, testBtn, wakeBtn, delBtn);
+            const featRow = this.el("div", "row-gap");
+            for (const [action, label] of [["quota", "Kuota"], ["status", "Status"], ["goals", "Goal"], ["schedules", "Jadwal"], ["health", "VM"]]) {
+                const b = this.el("button", "btn soft sm", label);
+                b.type = "button";
+                b.title = `Minta ${a.name} melaporkan ${label.toLowerCase()} dari fitur Muse-nya`;
+                b.addEventListener("click", () => this.runFeature(a, action));
+                featRow.append(b);
+            }
+            card.append(featRow);
             card.append(left, acts);
             box.append(card);
         });
@@ -847,6 +859,7 @@ class MuseStudioApp {
         }
         synthSel.value = room.synthesizer_id || "";
         document.getElementById("editMajelisBudget").value = room.majelis_budget || 0;
+        document.getElementById("editAutoAllow").checked = Boolean(room.auto_allow);
         const est = this.majelisEstimate(room);
         document.getElementById("majelisEstimate").textContent =
             `Estimasi Majelis: ${est.replies} balasan (${est.phases.join(" → ")})`;
@@ -909,6 +922,7 @@ class MuseStudioApp {
                 member_ids: memberIds,
                 synthesizer_id: document.getElementById("editSynthesizer").value,
                 majelis_budget: Number(document.getElementById("editMajelisBudget").value || 0),
+                auto_allow: document.getElementById("editAutoAllow").checked,
             }),
         });
         this.closeModal("roomSettingsModal");
@@ -970,6 +984,54 @@ class MuseStudioApp {
         if (!budget || budget >= 2 * n + 1) return { replies: 2 * n + 1, phases: ["Usulan", "Kritik", "Sintesis"] };
         if (budget >= n + 1) return { replies: n + 1, phases: ["Usulan", "Sintesis"] };
         return { replies: 2, phases: ["Usulan", "Sintesis"] };
+    }
+
+    fmtTokens(n) {
+        if (n >= 1e6) return `${(n / 1e6).toFixed(2)} jt`;
+        if (n >= 1e3) return `${(n / 1e3).toFixed(1)} rb`;
+        return String(n);
+    }
+
+    async loadUsage() {
+        const box = document.getElementById("usagePanel");
+        if (!box) return;
+        const data = await this.api("/api/usage");
+        box.replaceChildren();
+        if (!data.accounts.length) { box.append(this.el("p", "muted", "Belum ada akun.")); return; }
+        for (const a of data.accounts) {
+            const card = this.el("div", "agent-card");
+            const info = this.el("div");
+            info.append(this.el("strong", "", a.name));
+            info.append(this.el("small", "",
+                `Hari ini ≈${this.fmtTokens(a.today.est_tokens)} · 7 hari ≈${this.fmtTokens(a.week.est_tokens)} · ` +
+                `30 hari ≈${this.fmtTokens(a.month.est_tokens)} · Total ≈${this.fmtTokens(a.total.est_tokens)} token ` +
+                `(${a.total.replies} balasan)`));
+            if (a.daily_14d.length) {
+                const max = Math.max(...a.daily_14d.map((d) => d.est_tokens), 1);
+                const bars = this.el("div", "row-gap");
+                for (const d of a.daily_14d) {
+                    const bar = this.el("span", "usage-bar");
+                    bar.style.height = `${4 + Math.round(28 * d.est_tokens / max)}px`;
+                    bar.title = `${d.date}: ≈${this.fmtTokens(d.est_tokens)}`;
+                    bars.append(bar);
+                }
+                info.append(bars);
+            }
+            if (a.quota_snapshot) {
+                info.append(this.el("small", "", `Kuota resmi (${a.quota_snapshot.created_at.slice(0, 16).replace("T", " ")}): ${a.quota_snapshot.report.slice(0, 220)}`));
+            }
+            card.append(info);
+            box.append(card);
+        }
+    }
+
+    async runFeature(account, action) {
+        const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
+            method: "POST", body: JSON.stringify({ action }),
+        });
+        this.closeDrawer();
+        await this.loadRooms();
+        await this.selectRoom(r.room_id);
     }
 
     async loadDecisions() {

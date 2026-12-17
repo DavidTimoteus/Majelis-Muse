@@ -116,6 +116,14 @@ def build_prompt(
     if brief:
         parts.append(f"[Brief / Tujuan Workspace]\n{brief}")
 
+    if room.get("auto_allow"):
+        parts.append(
+            "[Auto-Allow pemilik aktif]\nPemilik sudah menyetujui di muka tindakan rutin yang bisa dibalik: "
+            "membaca/menulis file di VM-mu, menjalankan perintah dan tes, membuat draf, dan melanjutkan tugas "
+            "tanpa menunggu persetujuan tiap langkah. Tetap minta persetujuan eksplisit sebelum pembayaran, "
+            "pengiriman ke pihak luar, dan penghapusan."
+        )
+
     open_tasks = [t for t in (active_tasks or []) if t.get("status") != "done"]
     if open_tasks:
         task_lines = [f"- ({t['status']}) {t['title']}" for t in open_tasks[:8]]
@@ -158,6 +166,19 @@ def build_prompt(
 
 
 MAJELIS_PHASES = {1: "Usulan", 2: "Kritik", 3: "Sintesis"}
+QUOTA_MARKER = "[MAJELIS-QUOTA]"
+
+FEATURE_PROMPTS = {
+    "quota": (
+        QUOTA_MARKER + " Cek kuota/langganan Muse-mu sendiri dengan skill subscription-status "
+        "(perintah status), lalu laporkan ringkas: paket, pemakaian terhadap jatah, dan kapan reset. "
+        "Jangan menebak angka token persis bila tidak dilaporkan."
+    ),
+    "status": "Laporkan statusmu ringkas: siapa kamu, memori/preferensi penting pemilik yang kamu pegang, dan pekerjaan terakhir yang kamu kerjakan.",
+    "goals": "Daftar goal dan pekerjaan aktifmu saat ini beserta status dan langkah berikutnya. Ringkas, berbasis data nyata.",
+    "schedules": "Daftar jadwal/cron/pengingat aktifmu beserta kapan jalan berikutnya. Ringkas, berbasis data nyata.",
+    "health": "Cek kesehatan VM-mu ringkas: CPU, RAM, disk, uptime, dan masalah yang perlu perhatian pemilik.",
+}
 
 
 def majelis_estimate(room: dict, members: list[dict]) -> dict:
@@ -586,6 +607,11 @@ class MuseHub:
 
         saved_media = await self._download_reply_media(room_id, placeholder["id"], client, res)
         updated = self._finalize_reply_message(room_id, member, placeholder["id"], res, saved_media)
+        with db.get_db() as conn:
+            db.record_usage(conn, member["id"], room_id, len(prompt), len(res.text or ""), ok=res.ok)
+            if res.ok and QUOTA_MARKER in user_text and res.text.strip():
+                db.save_quota_snapshot(conn, member["id"], res.text)
+        bus.publish("usage.changed", {"room_id": room_id, "account_id": member["id"]})
         if mode == "majelis" and round_idx == 3 and res.ok and res.text.strip():
             parsed = parse_synthesis(res.text)
             title = parsed["keputusan"].splitlines()[0][:120] if parsed["keputusan"] else "Keputusan majelis"
@@ -596,6 +622,12 @@ class MuseHub:
                     dissent="" if parsed["disent"].strip().lower() in ("tidak ada", "tidak ada.") else parsed["disent"],
                     source_sender=member["name"],
                 )
+            if room.get("auto_allow"):
+                with db.get_db() as conn:
+                    approved, tasks = db.approve_decision_to_tasks(conn, room_id, decision["id"])
+                if approved:
+                    decision = approved
+                    bus.publish("tasks.changed", {"room_id": room_id})
             bus.publish("decisions.changed", {"room_id": room_id, "decision": decision})
         bus.publish("message.updated", {"room_id": room_id, "message": updated})
         bus.publish("agent.state", {"room_id": room_id, "account_id": member["id"], "name": member["name"], "state": "done" if res.ok else "error", "snippet": (res.text[:80] if res.ok else res.error[:60])})
