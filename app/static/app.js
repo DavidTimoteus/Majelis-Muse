@@ -227,6 +227,12 @@ class MuseStudioApp {
         document.getElementById("heroAddAgentBtn").addEventListener("click", () => this.openDrawer("agen"));
         document.getElementById("closeAgentsBtn").addEventListener("click", () => this.closeDrawer());
         document.getElementById("refreshUsageBtn").addEventListener("click", () => this.loadUsage());
+        document.getElementById("autoApproveAllBtn")?.addEventListener("click", async () => {
+            const on = window.confirm("Nyalakan Auto-Approve untuk SEMUA akun? Batal = matikan untuk semua.");
+            await this.api("/api/accounts/auto-allow-all", { method: "POST", body: JSON.stringify({ on }) })
+                .catch((e) => this.setDrawerStatus(e.message, true));
+            await this.loadAccounts();
+        });
         document.getElementById("dashboardBtn").addEventListener("click", () => this.loadDashboard());
         document.getElementById("addProxyBtn").addEventListener("click", () => this.addProxy());
         document.getElementById("importWgBtn")?.addEventListener("click", () => this.importWireGuard());
