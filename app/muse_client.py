@@ -1035,6 +1035,10 @@ class MuseAccountClient:
 REFERRAL_CANDIDATE_PATHS = (
     "/api/referrals", "/api/referral", "/api/invite", "/api/invites",
     "/api/account/referral", "/api/referral-code", "/api/invite-code",
+    "/api/referrals/me", "/api/invite/me", "/api/account/invite",
+    "/api/settings/referral", "/api/settings/invite", "/api/usage/referral",
+    "/api/subscription/referral", "/api/profile/referral", "/api/me/referral",
+    "/api/me/invite", "/referrals", "/invite", "/settings/general",
 )
 _REFERRAL_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{3,31}$")
 _REFERRAL_REJECT_WORDS = frozenset({
@@ -1119,7 +1123,12 @@ def fetch_referral_direct(
         try:
             parsed = parse_referral_payload(r.json())
         except Exception:
-            continue
+            parsed = None
         if parsed:
             return parsed
+        # HTML/JS payloads: invite code near invite/referral wording.
+        text = getattr(r, "text", "") or ""
+        m = re.search(r"(?:invite|referral)[^A-Za-z0-9]{0,40}([A-Z0-9]{5,12})\b", text, re.I)
+        if m and _valid_referral_code("invite_code", m.group(1)):
+            return {"code": m.group(1)}
     return None

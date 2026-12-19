@@ -69,7 +69,8 @@ def _ensure_columns(conn) -> None:
                      "cooldown_until": "TEXT NOT NULL DEFAULT ''",
                      "latency_ms": "INTEGER NOT NULL DEFAULT 0",
                      "auto_allow": "INTEGER NOT NULL DEFAULT 0",
-                     "avatar_image": "TEXT NOT NULL DEFAULT ''"},
+                     "avatar_image": "TEXT NOT NULL DEFAULT ''",
+                     "referral_code": "TEXT NOT NULL DEFAULT ''"},
         "workspace_tasks": {"code": "TEXT NOT NULL DEFAULT ''",
                             "expected_output": "TEXT NOT NULL DEFAULT ''",
                             "result_full": "TEXT NOT NULL DEFAULT ''",
@@ -110,6 +111,7 @@ def init_db() -> None:
                 latency_ms INTEGER NOT NULL DEFAULT 0,
                 auto_allow INTEGER NOT NULL DEFAULT 0,
                 avatar_image TEXT NOT NULL DEFAULT '',
+                referral_code TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 encrypted_secret BLOB NOT NULL,
                 hint TEXT NOT NULL DEFAULT '',
@@ -370,7 +372,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
         if include_secret
         else "id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, "
              "last_exit_ip, last_exit_country, "
-             "enabled, hint, status, org_role, auto_allow, avatar_image, latency_ms, last_error, last_checked_at, color, created_at, updated_at"
+             "enabled, hint, status, org_role, auto_allow, avatar_image, referral_code, latency_ms, last_error, last_checked_at, color, created_at, updated_at"
     )
     rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
     out = [dict(r) for r in rows]
@@ -1107,6 +1109,11 @@ def set_account_auto_allow(conn: sqlite3.Connection, account_id: str, on: bool) 
 def set_avatar_image(conn: sqlite3.Connection, account_id: str, data_url: str) -> bool:
     return conn.execute("UPDATE accounts SET avatar_image = ?, updated_at = ? WHERE id = ?",
                         (data_url, now_iso(), account_id)).rowcount > 0
+
+
+def set_referral_code(conn: sqlite3.Connection, account_id: str, code: str) -> bool:
+    return conn.execute("UPDATE accounts SET referral_code = ?, updated_at = ? WHERE id = ?",
+                        (code[:64], now_iso(), account_id)).rowcount > 0
 
 
 def set_org_role(conn: sqlite3.Connection, account_id: str, org_role: str) -> bool:

@@ -193,6 +193,7 @@ def build_prompt(
 MAJELIS_PHASES = {1: "Usulan", 2: "Kritik", 3: "Sintesis"}
 QUOTA_MARKER = "[MAJELIS-QUOTA]"
 AVATAR_MARKER = "[MAJELIS-AVATAR]"
+REFERRAL_MARKER = "[MAJELIS-REFERRAL]"
 
 FEATURE_PROMPTS = {
     "quota": (
@@ -206,6 +207,11 @@ FEATURE_PROMPTS = {
     "status": "Laporkan statusmu ringkas: siapa kamu, memori/preferensi penting pemilik yang kamu pegang, dan pekerjaan terakhir yang kamu kerjakan.",
     "goals": "Daftar goal dan pekerjaan aktifmu saat ini beserta status dan langkah berikutnya. Ringkas, berbasis data nyata.",
     "schedules": "Daftar jadwal/cron/pengingat aktifmu beserta kapan jalan berikutnya. Ringkas, berbasis data nyata.",
+    "referral": (
+        REFERRAL_MARKER + " Pemilik meminta kode referral/invite akun Muse-mu sendiri. "
+        "Baca kode invite-mu dari pengaturan/akunmu (Invite friends / Settings), jangan menebak. "
+        "Balas PERSIS format ini:\nREFERRAL: <kode>\nUSES_LEFT: <sisa pemakaian atau ->"
+    ),
     "avatar": (
         AVATAR_MARKER + " Pemilik memintamu mengganti wajah avatarmu sendiri, seperti avatar Muse-mu. "
         "Buat/generate gambar avatar barumu sesuai kepribadianmu (atau referensi foto yang pemilik lampirkan di ruang ini), "
@@ -450,16 +456,23 @@ class MuseHub:
             acct = db.get_account(conn, account_id)
         if not acct:
             return None
+        if acct.get("referral_code"):
+            return {"code": acct["referral_code"], "source": "tersimpan"}
         try:
             cookies = self.secrets.decrypt(bytes(acct["encrypted_secret"]),
                                            f"acct:{account_id}".encode("utf-8"))
-            return await asyncio.to_thread(
+            ref = await asyncio.to_thread(
                 fetch_referral_direct, cookies,
                 proxy_url=self.resolve_proxy(acct),
                 on_cookie_refresh=self._make_cookie_saver(account_id),
             )
         except Exception:
-            return None
+            ref = None
+        if ref and ref.get("code"):
+            with db.get_db() as conn:
+                db.set_referral_code(conn, account_id, ref["code"])
+            return {**ref, "source": "langsung"}
+        return None
 
     async def sync_usage(self, account_id: str) -> dict | None:
         """Direct quota sync from muse.ai; no agent message, no token cost."""
@@ -848,6 +861,10 @@ class MuseHub:
                 bus.publish("tasks.changed", {"room_id": done_task["room_id"]})
         if QUOTA_MARKER in user_text and text.strip():
             db.save_quota_snapshot(conn, member_id, text)
+        if REFERRAL_MARKER in user_text and text.strip():
+            m = re.search(r"REFERRAL:\s*([A-Za-z0-9][A-Za-z0-9_\-]{3,31})", text)
+            if m and db.set_referral_code(conn, member_id, m.group(1)):
+                bus.publish("accounts.changed", {"account_id": member_id})
         if AVATAR_MARKER in user_text and (text.strip() or saved_media):
             if self._apply_avatar_reply(conn, member_id, text, saved_media):
                 bus.publish("accounts.changed", {"account_id": member_id})
