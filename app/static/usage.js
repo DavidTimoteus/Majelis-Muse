@@ -98,10 +98,16 @@ export function attachUsage(AppClass) {
                     ? await this.api("/api/usage/sync", { method: "POST" }).catch(() => this.api("/api/usage"))
                     : await this.api("/api/usage");
                 const list = data.accounts || [];
-                this.usageById = Object.fromEntries(list.map((a) => [a.id, a]));
+                this.usageById = Object.fromEntries(list.map((a) => [a.id || a.account_id, a]));
                 this.renderUsageInto("deskUsagePanel", list, true);
                 this.renderUsageInto("usagePanel", list, false);
                 this.renderSidebarAgents();
+                if (this.activeView === "quota" && typeof this.renderReferralOverview === "function") {
+                    this.renderReferralOverview();
+                }
+                if (this.activeView === "agents" && typeof this.renderAgentsView === "function") {
+                    this.renderAgentsView();
+                }
                 return list;
             } catch {
                 return [];
@@ -157,10 +163,10 @@ export function attachUsage(AppClass) {
                 try {
                     const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/referral`, { method: "POST" });
                     const ref = r.referral || {};
-                    box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Kode Referral`));
+                    box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Kode Referral (${ref.source || "ok"})`));
                     const code = this.el("p", "referral-code", ref.code || "-");
                     box.append(code);
-                    if (ref.uses_left !== undefined) box.append(this.el("small", "muted", `${ref.uses_left} uses left`));
+                    if (ref.uses_left !== undefined && ref.uses_left !== null) box.append(this.el("small", "muted", `${ref.uses_left} sisa pakai`));
                     if (ref.reward) box.append(this.el("small", "muted", ref.reward));
                     const copy = this.el("button", "btn soft sm", "Salin Kode");
                     copy.addEventListener("click", async () => {
@@ -169,14 +175,16 @@ export function attachUsage(AppClass) {
                     });
                     box.append(copy);
                 } catch (e) {
-                    box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Kode Referral`),
-                        this.el("p", "muted", e.message));
+                    box.replaceChildren(
+                        this.renderFeatureBoxHeader(box, `${account.name} — Kode Referral`),
+                        this.el("p", "muted", e.message),
+                    );
                 }
                 return;
             }
             if (action === "quota") {
                 const list = await this.loadUsage(false);
-                const found = list.find((item) => item.id === account.id);
+                const found = list.find((item) => (item.id || item.account_id) === account.id);
                 box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Kuota & Pemakaian`));
                 if (found) {
                     box.append(this.el("small", "muted", `Hari ini ≈${this.fmtTokens(found.today.est_tokens)} · Total ≈${this.fmtTokens(found.total.est_tokens)} token`));

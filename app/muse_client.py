@@ -1035,6 +1035,11 @@ class MuseAccountClient:
 REFERRAL_CANDIDATE_PATHS = (
     "/api/referrals", "/api/referral", "/api/invite", "/api/invites",
     "/api/account/referral", "/api/referral-code", "/api/invite-code",
+    "/api/referrals/me", "/api/invite/me", "/api/account/invite",
+    "/api/settings/referral", "/api/settings/invite", "/api/usage/referral",
+    "/api/subscription/referral", "/api/profile/referral", "/api/me/referral",
+    "/api/me/invite", "/api/account", "/api/settings", "/api/me", "/api/user",
+    "/api/billing", "/api/subscription", "/referrals", "/invite", "/settings/general",
 )
 _REFERRAL_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{3,31}$")
 _REFERRAL_REJECT_WORDS = frozenset({
@@ -1109,7 +1114,7 @@ def fetch_referral_direct(
         try:
             r = _request_with_retry(
                 "GET", f"https://muse.ai{path}",
-                headers=_headers(cookies, region=region), proxies=_proxies(proxy_url), timeout=20,
+                headers=_headers(cookies, region=region), proxies=_proxies(proxy_url), timeout=12,
             )
         except Exception:
             continue
@@ -1121,5 +1126,51 @@ def fetch_referral_direct(
         except Exception:
             continue
         if parsed:
+            parsed["source"] = f"direct:{path}"
             return parsed
     return None
+
+
+def probe_referral_paths(
+    cookies: str,
+    *,
+    proxy_url: str = "",
+    region: str = "US",
+    on_cookie_refresh: Callable[[str], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only endpoint probe returning HTTP status/content-type without leaking cookies or bodies."""
+    results: list[dict[str, Any]] = []
+    for path in REFERRAL_CANDIDATE_PATHS:
+        entry: dict[str, Any] = {"path": path, "status": 0, "content_type": "", "matched_code": False, "note": ""}
+        try:
+            r = _request_with_retry(
+                "GET", f"https://muse.ai{path}",
+                headers=_headers(cookies, region=region), proxies=_proxies(proxy_url), timeout=8,
+            )
+        except Exception as exc:
+            entry["note"] = sanitize_error_text(str(exc))[:120]
+            results.append(entry)
+            continue
+        entry["status"] = int(r.status_code)
+        ctype = str(r.headers.get("content-type") or "").split(";")[0].strip().lower()
+        entry["content_type"] = ctype
+        if r.status_code == 200:
+            _apply_cookie_refresh(cookies, r, on_cookie_refresh)
+            if "json" in ctype:
+                try:
+                    parsed = parse_referral_payload(r.json())
+                    if parsed:
+                        entry["matched_code"] = True
+                        entry["note"] = "Kode referral ditemukan"
+                    else:
+                        entry["note"] = "JSON OK, field referral tidak ada"
+                except Exception:
+                    entry["note"] = "JSON tidak valid"
+            else:
+                entry["note"] = "Bukan JSON (kemungkinan HTML SPA)"
+        elif r.status_code in (401, 403):
+            entry["note"] = "Ditolak / sesi perlu diperbarui"
+        elif r.status_code == 404:
+            entry["note"] = "Tidak ada endpoint"
+        results.append(entry)
+    return results

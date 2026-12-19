@@ -1,4 +1,4 @@
-"""Majelis Muse Studio v6.8.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
+"""Majelis Muse Studio v6.9.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-app = FastAPI(title="Majelis Muse Studio", version="6.8.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Majelis Muse Studio", version="6.9.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -169,7 +169,7 @@ def index() -> FileResponse:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "mode": "pure-muse", "version": "6.8.0"}
+    return {"status": "ok", "mode": "pure-muse", "version": "6.9.0"}
 
 
 @app.get("/api/events")

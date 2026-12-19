@@ -69,7 +69,11 @@ def _ensure_columns(conn) -> None:
                      "cooldown_until": "TEXT NOT NULL DEFAULT ''",
                      "latency_ms": "INTEGER NOT NULL DEFAULT 0",
                      "auto_allow": "INTEGER NOT NULL DEFAULT 0",
-                     "avatar_image": "TEXT NOT NULL DEFAULT ''"},
+                     "avatar_image": "TEXT NOT NULL DEFAULT ''",
+                     "referral_code": "TEXT NOT NULL DEFAULT ''",
+                     "referral_uses_left": "INTEGER",
+                     "referral_reward": "TEXT NOT NULL DEFAULT ''",
+                     "referral_updated_at": "TEXT NOT NULL DEFAULT ''"},
         "workspace_tasks": {"code": "TEXT NOT NULL DEFAULT ''",
                             "expected_output": "TEXT NOT NULL DEFAULT ''",
                             "result_full": "TEXT NOT NULL DEFAULT ''",
@@ -110,6 +114,10 @@ def init_db() -> None:
                 latency_ms INTEGER NOT NULL DEFAULT 0,
                 auto_allow INTEGER NOT NULL DEFAULT 0,
                 avatar_image TEXT NOT NULL DEFAULT '',
+                referral_code TEXT NOT NULL DEFAULT '',
+                referral_uses_left INTEGER,
+                referral_reward TEXT NOT NULL DEFAULT '',
+                referral_updated_at TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 encrypted_secret BLOB NOT NULL,
                 hint TEXT NOT NULL DEFAULT '',
@@ -370,7 +378,9 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
         if include_secret
         else "id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, "
              "last_exit_ip, last_exit_country, "
-             "enabled, hint, status, org_role, auto_allow, avatar_image, latency_ms, last_error, last_checked_at, color, created_at, updated_at"
+             "enabled, hint, status, org_role, auto_allow, avatar_image, "
+             "referral_code, referral_uses_left, referral_reward, referral_updated_at, "
+             "latency_ms, last_error, last_checked_at, color, created_at, updated_at"
     )
     rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
     out = [dict(r) for r in rows]
@@ -969,11 +979,21 @@ def record_usage(conn, account_id, room_id, prompt_chars, reply_chars, ok=True):
 def usage_summary(conn) -> list[dict]:
     """Per-account estimated tokens: today / 7d / 30d / total + replies."""
     accounts = conn.execute(
-        "SELECT id, name, status FROM accounts WHERE kind = 'muse' ORDER BY name"
+        "SELECT id, name, status, referral_code, referral_uses_left, referral_reward, referral_updated_at "
+        "FROM accounts WHERE kind = 'muse' ORDER BY name"
     ).fetchall()
     out = []
     for acct in accounts:
-        row = {"account_id": acct["id"], "name": acct["name"], "status": acct["status"]}
+        row = {
+            "id": acct["id"],
+            "account_id": acct["id"],
+            "name": acct["name"],
+            "status": acct["status"],
+            "referral_code": acct["referral_code"] or "",
+            "referral_uses_left": acct["referral_uses_left"],
+            "referral_reward": acct["referral_reward"] or "",
+            "referral_updated_at": acct["referral_updated_at"] or "",
+        }
         agg = conn.execute(
             """
             SELECT
@@ -1107,6 +1127,60 @@ def set_account_auto_allow(conn: sqlite3.Connection, account_id: str, on: bool) 
 def set_avatar_image(conn: sqlite3.Connection, account_id: str, data_url: str) -> bool:
     return conn.execute("UPDATE accounts SET avatar_image = ?, updated_at = ? WHERE id = ?",
                         (data_url, now_iso(), account_id)).rowcount > 0
+
+
+def set_account_referral(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    code: str = "",
+    uses_left: int | None = None,
+    reward: str = "",
+) -> dict | None:
+    """Persist validated referral/invite metadata for an account (empty code clears)."""
+    clean_code = (code or "").strip()[:32]
+    clean_reward = (reward or "").strip()[:200]
+    ts = now_iso() if clean_code else ""
+    uses = int(uses_left) if (clean_code and uses_left is not None) else None
+    cur = conn.execute(
+        "UPDATE accounts SET referral_code = ?, referral_uses_left = ?, referral_reward = ?, "
+        "referral_updated_at = ?, updated_at = ? WHERE id = ?",
+        (clean_code, uses, clean_reward if clean_code else "", ts, now_iso(), account_id),
+    )
+    if cur.rowcount <= 0:
+        return None
+    if not clean_code:
+        return {"code": "", "uses_left": None, "reward": "", "updated_at": ""}
+    return {"code": clean_code, "uses_left": uses, "reward": clean_reward, "updated_at": ts}
+
+
+def parse_referral_report(report: str) -> dict | None:
+    """Parse structured CODE/USES_LEFT/REWARD lines from an agent referral reply."""
+    from app.muse_client import _valid_referral_code
+    fields: dict[str, str] = {}
+    for line in (report or "").splitlines():
+        if ":" in line:
+            key, _, val = line.partition(":")
+            fields[key.strip().strip("*` ").upper()] = val.strip().strip("*` ")
+    raw_code = (
+        fields.get("CODE", "")
+        or fields.get("REFERRAL", "")
+        or fields.get("INVITE_CODE", "")
+        or fields.get("REFERRAL_CODE", "")
+    )
+    valid = _valid_referral_code("invite_code", raw_code) if raw_code and raw_code != "-" else None
+    if not valid:
+        return None
+    uses_left: int | None = None
+    raw_uses = fields.get("USES_LEFT", "")
+    if raw_uses and raw_uses != "-":
+        try:
+            uses_left = max(0, int(float(raw_uses)))
+        except ValueError:
+            uses_left = None
+    raw_reward = fields.get("REWARD", "")
+    reward = raw_reward if raw_reward and raw_reward != "-" else ""
+    return {"code": valid, "uses_left": uses_left, "reward": reward}
 
 
 def set_org_role(conn: sqlite3.Connection, account_id: str, org_role: str) -> bool:

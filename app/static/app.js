@@ -4,6 +4,8 @@
 import { MASCOT_CATALOG, createMascotSVG } from "/static/mascots.js";
 import { renderMarkdownDOM } from "/static/markdown.js";
 import { attachUsage } from "/static/usage.js";
+import { attachViews } from "/static/views.js";
+import { attachPalette } from "/static/palette.js";
 
 const MODE_LABELS = {
     majelis: "Majelis 3 Fase",
@@ -29,6 +31,9 @@ class MuseStudioApp {
         this.selectedMascot = "cat";
         this.editingAccountId = null;
         this.loginSessionId = null;
+        this.activeView = "chat";
+        this.selectedAgentId = null;
+        this.agentDetailTab = "profile";
         this.editMemberOrder = []; // [{ id, name, checked }]
         this._roomsTimer = null;
         this._lastFocus = null;
@@ -166,7 +171,11 @@ class MuseStudioApp {
         es.addEventListener("schedules.changed", () => { if (this.currentRoomId) this.loadSchedules(); });
         es.addEventListener("tasks.changed", () => { if (this.currentRoomId) this.loadTasks(); });
         es.addEventListener("decisions.changed", () => { if (this.currentRoomId) this.loadDecisions(); });
-        es.addEventListener("usage.changed", () => { if (!document.getElementById("agentsDrawer").hidden) this.loadUsage(); });
+        es.addEventListener("usage.changed", () => {
+            if (this.activeView === "quota" || this.activeView === "agents" || !document.getElementById("agentsDrawer").hidden) {
+                this.loadUsage();
+            }
+        });
         es.addEventListener("artifacts.changed", () => { if (this.currentRoomId) this.loadArtifacts(); });
 
         es.addEventListener("message.created", (ev) => {
@@ -235,11 +244,20 @@ class MuseStudioApp {
 
     bindEvents() {
         document.getElementById("themeToggleBtn").addEventListener("click", () => this.toggleTheme());
-        document.getElementById("openAgentsBtn").addEventListener("click", () => this.openDrawer("agen"));
-        document.getElementById("statusBtn").addEventListener("click", () => this.openDrawer("keamanan"));
-        document.getElementById("heroAddAgentBtn").addEventListener("click", () => this.openDrawer("agen"));
+        document.querySelectorAll("[data-view]").forEach((btn) => {
+            btn.addEventListener("click", () => this.switchView(btn.dataset.view));
+        });
+        document.getElementById("paletteBtn")?.addEventListener("click", () => this.openPalette());
+        document.getElementById("mobilePaletteBtn")?.addEventListener("click", () => this.openPalette());
+        document.getElementById("paletteInput")?.addEventListener("input", () => { this._paletteIndex = 0; this.renderPaletteList(); });
+        document.getElementById("paletteInput")?.addEventListener("keydown", (e) => this.handlePaletteKey(e));
+        document.getElementById("openAgentsBtn").addEventListener("click", () => this.switchView("agents"));
+        document.getElementById("addAgentBtn")?.addEventListener("click", () => this.openAgentFormDrawer(null));
+        document.getElementById("statusBtn").addEventListener("click", () => this.switchView("security"));
+        document.getElementById("heroAddAgentBtn").addEventListener("click", () => this.openAgentFormDrawer(null));
         document.getElementById("closeAgentsBtn").addEventListener("click", () => this.closeDrawer());
-        document.getElementById("refreshUsageBtn").addEventListener("click", () => this.loadUsage());
+        document.getElementById("refreshUsageBtn").addEventListener("click", () => this.loadUsage(false));
+        document.getElementById("syncAllUsageBtn")?.addEventListener("click", () => this.loadUsage(true));
         document.getElementById("autoApproveAllOnBtn")?.addEventListener("click", () => this.setAllAutoApprove(true));
         document.getElementById("autoApproveAllOffBtn")?.addEventListener("click", () => this.setAllAutoApprove(false));
         document.getElementById("dashboardBtn").addEventListener("click", () => this.loadDashboard());
@@ -297,6 +315,13 @@ class MuseStudioApp {
             });
         });
         document.addEventListener("keydown", (e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+                e.preventDefault();
+                const pm = document.getElementById("paletteModal");
+                if (pm?.classList.contains("open")) this.closePalette();
+                else this.openPalette();
+                return;
+            }
             if (e.key === "Tab") {
                 const drawer = document.getElementById("agentsDrawer");
                 if (!drawer.hidden) { this.trapFocus(drawer, e); return; }
@@ -309,7 +334,7 @@ class MuseStudioApp {
             if (!document.getElementById("agentsDrawer").hidden) { this.closeDrawer(); return; }
             if (document.getElementById("workspaceDesk").classList.contains("force-open")) { this.setDeskOpen(false); return; }
             this.toggleMobileRail(false);
-            for (const id of ["newRoomModal", "roomSettingsModal"]) this.closeModal(id);
+            for (const id of ["newRoomModal", "roomSettingsModal", "paletteModal"]) this.closeModal(id);
         });
 
         document.querySelectorAll(".tab-pill[data-tab]").forEach((btn) => {
@@ -406,35 +431,6 @@ class MuseStudioApp {
         document.getElementById(tabId)?.classList.add("active");
     }
 
-    applyDrawerSectionTab(body, tab) {
-        body.querySelectorAll("[data-drawer-tab]").forEach((b) =>
-            b.classList.toggle("active", b.dataset.drawerTab === tab));
-        for (const child of body.children) {
-            if (!child.dataset.drawerSection) continue;
-            child.hidden = tab !== "semua" && child.dataset.drawerSection !== tab;
-        }
-    }
-
-    setupDrawerTabs() {
-        const body = document.querySelector(".drawer-body");
-        if (!body || body.dataset.tabsReady) return;
-        body.dataset.tabsReady = "1";
-        let current = "agen";
-        for (const child of body.children) {
-            if (child.classList.contains("drawer-tabs") || child.id === "drawerStatus") continue;
-            const text = child.textContent || "";
-            if (child.id === "usagePanel" || text.includes("Token per Akun")) current = "kuota";
-            else if (child.id === "orgPanel" || text.startsWith("Organisasi AI")) current = "org";
-            else if (text.includes("Tambah Agen") || text.includes("Edit Agen")) current = "agen";
-            else if (text.includes("Kunci Password") || text.includes("Studio Password")) current = "keamanan";
-            child.dataset.drawerSection = current;
-        }
-        body.querySelectorAll("[data-drawer-tab]").forEach((btn) => {
-            btn.addEventListener("click", () => this.applyDrawerSectionTab(body, btn.dataset.drawerTab));
-        });
-        this.applyDrawerSectionTab(body, "agen");
-    }
-
     trapFocus(container, event) {
         const items = [...container.querySelectorAll(
             "button, input, select, textarea, a[href], [tabindex]")]
@@ -450,15 +446,15 @@ class MuseStudioApp {
     }
 
     openDrawer(tab = "agen") {
+        const map = { agen: "agents", kuota: "quota", org: "org", jaringan: "network", keamanan: "security", semua: "agents" };
+        this.switchView(map[tab] || "agents");
+    }
+
+    openAgentFormDrawer(acct = null) {
         this._lastFocus = document.activeElement;
-        document.getElementById("drawerStatus").textContent = "";
-        this.setupDrawerTabs();
-        const body = document.querySelector(".drawer-body");
-        if (body) this.applyDrawerSectionTab(body, tab);
-        this.renderAgentCards();
-        this.loadUsage();
-        this.loadProxies();
-        this.loadWireGuard();
+        const st = document.getElementById("drawerStatus");
+        if (st) st.textContent = "";
+        if (!acct) this.resetAgentForm();
         document.getElementById("agentsBackdrop").hidden = false;
         document.getElementById("agentsDrawer").hidden = false;
         document.getElementById("closeAgentsBtn").focus();
@@ -563,7 +559,8 @@ class MuseStudioApp {
         this.renderSidebarAgents();
         this.renderStatusFooter();
         this.renderTaskAssigneeOptions();
-        if (!document.getElementById("agentsDrawer").hidden) { this.renderAgentCards(); this.loadUsage(); }
+        if (this.activeView === "agents") this.renderAgentsView();
+        if (this.activeView === "quota") this.renderReferralOverview();
         if (this.currentRoomId) this.renderStudioFloor();
     }
 
@@ -617,6 +614,7 @@ class MuseStudioApp {
     }
 
     startEditAccount(acct) {
+        this.openAgentFormDrawer(acct);
         this.editingAccountId = acct.id;
         this.selectedMascot = acct.avatar_style || "cat";
         this.renderMascotPicker();
@@ -714,62 +712,6 @@ class MuseStudioApp {
         return wrap;
     }
 
-    renderAgentCards() {
-        const box = document.getElementById("agentCards");
-        box.replaceChildren();
-        if (!this.accounts.length) {
-            box.append(this.el("p", "muted", "Belum ada akun muse.ai. Tambahkan di bawah lewat Cookie atau Email/OTP."));
-            return;
-        }
-        this.accounts.forEach((a, idx) => {
-            const card = this.el("div", "agent-card");
-            const left = this.el("div", "agent-card-left");
-            left.append(this.avatarNode(a, idx, 42));
-            const info = this.el("div");
-            info.append(this.el("strong", "", a.name));
-            const vmTag = a.vm_id ? `VM ${a.vm_id.slice(0, 8)}` : "VM siap";
-            const statusLine = a.status === "online"
-                ? `${a.desk_role || "Agen"} · ${vmTag}`
-                : (a.last_error ? `Kendala: ${a.last_error.slice(0, 48)}` : `${a.desk_role || "Agen"} · ${a.hint || "siap"}`);
-            info.append(this.el("small", "", statusLine));
-            left.append(info);
-
-            const acts = this.el("div", "agent-card-acts");
-            const editBtn = this.el("button", "btn soft sm", "Edit");
-            editBtn.type = "button";
-            editBtn.addEventListener("click", () => this.startEditAccount(a));
-
-            const testBtn = this.el("button", "btn soft sm", "Uji VM");
-            testBtn.type = "button";
-            testBtn.addEventListener("click", async () => {
-                testBtn.textContent = "…";
-                const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/test`, { method: "POST" });
-                this.setDrawerStatus(`${a.name}: ${r.detail}`, !r.ok);
-                testBtn.textContent = r.ok ? "OK" : "Gagal";
-                await this.loadAccounts();
-            });
-
-            acts.append(editBtn, testBtn, this.buildAgentMoreMenu(a));
-            const featOut = this.el("div", "agent-feature-out");
-            featOut.hidden = true;
-            const featRow = this.el("div", "row-gap");
-            for (const [action, label] of [["quota", "Kuota"], ["referral", "Referral"], ["avatar", "Avatar"], ["status", "Status"], ["goals", "Goal"], ["schedules", "Jadwal"], ["health", "VM"]]) {
-                const b = this.el("button", "btn soft sm", label);
-                b.type = "button";
-                b.title = `Tampilkan ${label.toLowerCase()} ${a.name} langsung di bawah ini`;
-                b.addEventListener("click", () => {
-                    featRow.querySelectorAll("button").forEach((x) => x.classList.toggle("active-feat", x === b));
-                    this.runFeature(a, action, featOut);
-                });
-                featRow.append(b);
-            }
-            const topRow = this.el("div", "agent-card-top");
-            topRow.append(left, acts);
-            card.append(topRow, featRow, this.buildAgentSecondaryRow(a, featOut), featOut);
-            box.append(card);
-        });
-    }
-
     openCredentialBoxForm(account, box) {
         box.hidden = false;
         const form = this.el("div", "cred-inline-form");
@@ -801,31 +743,6 @@ class MuseStudioApp {
         input.focus();
     }
 
-    buildAgentSecondaryRow(a, featOut) {
-        const row = this.el("div", "row-gap agent-sec-row");
-        const aaBtn = this.el("button", `btn sm ${a.auto_allow ? "primary" : "soft"}`, a.auto_allow ? "Auto-Approve: ON" : "Auto-Approve: OFF");
-        aaBtn.type = "button";
-        aaBtn.title = "Auto-approve tindakan rutin akun ini saja (bayar/kirim/hapus tetap ditolak)";
-        aaBtn.addEventListener("click", async () => {
-            try {
-                await this.api(`/api/accounts/${encodeURIComponent(a.id)}/auto-allow`, {
-                    method: "POST", body: JSON.stringify({ on: !a.auto_allow }),
-                });
-                await this.loadAccounts();
-            } catch (e) { this.setDrawerStatus(e.message, true); }
-        });
-        const credBtn = this.el("button", "btn soft sm", "Kotak Kredensial");
-        credBtn.type = "button";
-        credBtn.title = "Minta akun ini membuka kotak keamanan kredensial untuk connector pilihan";
-        credBtn.addEventListener("click", () => this.openCredentialBoxForm(a, featOut));
-        const upBtn = this.el("button", "btn soft sm", "Foto Avatar");
-        upBtn.type = "button";
-        upBtn.title = "Pasang foto/gambar referensi sebagai wajah avatar akun ini";
-        upBtn.addEventListener("click", () => this.pickAvatarFile(a));
-        row.append(aaBtn, credBtn, upBtn);
-        return row;
-    }
-
     pickAvatarFile(a) {
         const input = document.createElement("input");
         input.type = "file";
@@ -855,8 +772,14 @@ class MuseStudioApp {
 
     setDrawerStatus(text, isError = false) {
         const el = document.getElementById("drawerStatus");
-        el.textContent = text;
-        el.className = isError ? "error-line" : "status-mini";
+        if (el) {
+            el.textContent = text;
+            el.className = isError ? "error-line" : "status-mini";
+        }
+        const drawer = document.getElementById("agentsDrawer");
+        if ((!drawer || drawer.hidden) && typeof this.toast === "function") {
+            this.toast(text, isError);
+        }
     }
 
     async saveCookieAccount() {
@@ -2080,6 +2003,8 @@ class MuseStudioApp {
 }
 
 attachUsage(MuseStudioApp);
+attachViews(MuseStudioApp);
+attachPalette(MuseStudioApp);
 
 document.addEventListener("DOMContentLoaded", () => {
     const app = new MuseStudioApp();

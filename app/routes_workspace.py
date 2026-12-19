@@ -705,7 +705,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "6.8.0", "gateway_routes": sorted(ROUTES),
+    return {"version": "6.9.0", "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -948,14 +948,54 @@ async def rotate_key() -> dict:
     return {"ok": True, "accounts": n_acct, "proxies": n_pool}
 
 
+class ReferralManualIn(BaseModel):
+    code: str = Field(default="", max_length=32)
+    uses_left: int | None = Field(default=None, ge=0, le=9999)
+    reward: str = Field(default="", max_length=200)
+
+
 @router.post("/api/accounts/{account_id}/referral")
 async def referral(account_id: str) -> dict:
     assert _hub_getter is not None
     ref = await _hub_getter().referral_code(account_id)
     if not ref:
-        raise HTTPException(status_code=502,
-                            detail="Kode referral belum terbaca dari muse.ai untuk akun ini. Buka Invite di aplikasi Muse untuk melihatnya.")
+        raise HTTPException(
+            status_code=502,
+            detail="Kode referral belum terbaca otomatis. Pakai tombol Cek via Agent, Probe Endpoint, atau simpan kode manual dari Settings → General di muse.ai.",
+        )
     return {"ok": True, "referral": ref}
+
+
+@router.put("/api/accounts/{account_id}/referral")
+def save_manual_referral(account_id: str, payload: ReferralManualIn) -> dict:
+    """Save or clear a manual referral/invite code for one account."""
+    from app.muse_client import _valid_referral_code
+    raw = payload.code.strip()
+    if raw and not _valid_referral_code("invite_code", raw):
+        raise HTTPException(status_code=422, detail="Format kode referral tidak valid (4–32 huruf/angka/-/_).")
+    with db.get_db() as conn:
+        saved = db.set_account_referral(
+            conn, account_id, code=raw, uses_left=payload.uses_left, reward=payload.reward
+        )
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan.")
+    bus.publish("accounts.changed", {"account_id": account_id})
+    bus.publish("usage.changed", {"account_id": account_id})
+    log_event("account.referral_manual", account_id=account_id, status="saved" if raw else "cleared")
+    return {"ok": True, "referral": {**saved, "source": "manual"}}
+
+
+@router.get("/api/accounts/{account_id}/referral/probe")
+async def probe_account_referral(account_id: str) -> dict:
+    """Read-only HTTP status/content-type diagnostic for referral candidate endpoints (no secrets)."""
+    assert _hub_getter is not None
+    try:
+        res = await _hub_getter().probe_referral(account_id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Probe gagal: {exc}") from None
+    if res is None:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan.")
+    return {"ok": True, **res}
 
 
 @router.post("/api/accounts/{account_id}/quota-sync")

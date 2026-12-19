@@ -193,6 +193,7 @@ def build_prompt(
 MAJELIS_PHASES = {1: "Usulan", 2: "Kritik", 3: "Sintesis"}
 QUOTA_MARKER = "[MAJELIS-QUOTA]"
 AVATAR_MARKER = "[MAJELIS-AVATAR]"
+REFERRAL_MARKER = "[MAJELIS-REFERRAL]"
 
 FEATURE_PROMPTS = {
     "quota": (
@@ -202,6 +203,14 @@ FEATURE_PROMPTS = {
         "WEEKLY_RESET: <tanggal reset limit mingguan>\nADDITIONAL_USED_PCT: <angka persen token tambahan terpakai>\n"
         "ADDITIONAL_LEFT: <sisa token tambahan, mis. 28B>\nADDITIONAL_EXPIRY: <kedaluwarsa token tambahan, mis. Never expires>\n"
         "Bila field tidak dilaporkan, tulis '-'. Jangan menebak."
+    ),
+    "referral": (
+        REFERRAL_MARKER + " Cek apakah kamu bisa melihat kode referral/invite milik akun Muse ini sendiri "
+        "(sisa pemakaian & reward bonus token jika ada). Laporkan PERSIS format ini, satu baris per field:\n"
+        "CODE: <kode invite atau '-' jika tidak terlihat>\n"
+        "USES_LEFT: <angka sisa pakai atau '-'>\n"
+        "REWARD: <teks reward singkat atau '-'>\n"
+        "Jangan mengarang kode jika tidak benar-benar terlihat di akunmu."
     ),
     "status": "Laporkan statusmu ringkas: siapa kamu, memori/preferensi penting pemilik yang kamu pegang, dan pekerjaan terakhir yang kamu kerjakan.",
     "goals": "Daftar goal dan pekerjaan aktifmu saat ini beserta status dan langkah berikutnya. Ringkas, berbasis data nyata.",
@@ -444,6 +453,10 @@ class MuseHub:
         result = await client.direct_feature(action)
         return result
 
+    def _account_region(self, acct: dict) -> str:
+        country = str(acct.get("last_exit_country") or "").strip().upper()
+        return country if len(country) == 2 else "US"
+
     async def referral_code(self, account_id: str) -> dict | None:
         from app.muse_client import fetch_referral_direct
         with db.get_db() as conn:
@@ -453,13 +466,56 @@ class MuseHub:
         try:
             cookies = self.secrets.decrypt(bytes(acct["encrypted_secret"]),
                                            f"acct:{account_id}".encode("utf-8"))
-            return await asyncio.to_thread(
+            found = await asyncio.to_thread(
                 fetch_referral_direct, cookies,
                 proxy_url=self.resolve_proxy(acct),
+                region=self._account_region(acct),
                 on_cookie_refresh=self._make_cookie_saver(account_id),
             )
+            if found and found.get("code"):
+                with db.get_db() as conn:
+                    saved = db.set_account_referral(
+                        conn, account_id,
+                        code=found["code"],
+                        uses_left=found.get("uses_left"),
+                        reward=found.get("reward", ""),
+                    )
+                bus.publish("accounts.changed", {"account_id": account_id})
+                bus.publish("usage.changed", {"account_id": account_id})
+                return {**(saved or found), "source": found.get("source", "direct")}
         except Exception:
+            pass
+        if acct.get("referral_code"):
+            return {
+                "code": acct["referral_code"],
+                "uses_left": acct.get("referral_uses_left"),
+                "reward": acct.get("referral_reward") or "",
+                "updated_at": acct.get("referral_updated_at") or "",
+                "source": "saved",
+            }
+        return None
+
+    async def probe_referral(self, account_id: str) -> dict | None:
+        from app.muse_client import probe_referral_paths
+        with db.get_db() as conn:
+            acct = db.get_account(conn, account_id)
+        if not acct:
             return None
+        cookies = self.secrets.decrypt(bytes(acct["encrypted_secret"]),
+                                       f"acct:{account_id}".encode("utf-8"))
+        region = self._account_region(acct)
+        probes = await asyncio.to_thread(
+            probe_referral_paths, cookies,
+            proxy_url=self.resolve_proxy(acct),
+            region=region,
+            on_cookie_refresh=self._make_cookie_saver(account_id),
+        )
+        return {
+            "account_id": account_id,
+            "region": region,
+            "probes": probes,
+            "matched": any(p.get("matched_code") for p in probes),
+        }
 
     async def sync_usage(self, account_id: str) -> dict | None:
         """Direct quota sync from muse.ai; no agent message, no token cost."""
@@ -848,6 +904,16 @@ class MuseHub:
                 bus.publish("tasks.changed", {"room_id": done_task["room_id"]})
         if QUOTA_MARKER in user_text and text.strip():
             db.save_quota_snapshot(conn, member_id, text)
+        if REFERRAL_MARKER in user_text and text.strip():
+            parsed_ref = db.parse_referral_report(text)
+            if parsed_ref:
+                db.set_account_referral(
+                    conn, member_id,
+                    code=parsed_ref["code"],
+                    uses_left=parsed_ref.get("uses_left"),
+                    reward=parsed_ref.get("reward", ""),
+                )
+                bus.publish("accounts.changed", {"account_id": member_id})
         if AVATAR_MARKER in user_text and (text.strip() or saved_media):
             if self._apply_avatar_reply(conn, member_id, text, saved_media):
                 bus.publish("accounts.changed", {"account_id": member_id})
