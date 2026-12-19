@@ -544,3 +544,15 @@ class ReferralRememberAuditTests(unittest.TestCase):
         from app.security import make_session_cookie, verify_session_cookie
         self.assertTrue(verify_session_cookie(make_session_cookie(30 * 24 * 3600)))
         self.assertFalse(verify_session_cookie(make_session_cookie(-10)))
+
+
+class AvatarChoiceAuditTests(unittest.TestCase):
+    def test_set_avatar_valid_only(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(db, "DB_FILE", Path(td) / "av.db"):
+            db.init_db()
+            with db.get_db() as conn:
+                acct = db.upsert_account(conn, account_id=None, name="AvatarTest",
+                                         ciphertext=b"x", avatar_style="cat")
+                self.assertTrue(db.set_avatar(conn, acct, "dragon"))
+                self.assertFalse(db.set_avatar(conn, acct, "hacker"))
+                self.assertEqual(db.get_account(conn, acct)["avatar_style"], "dragon")

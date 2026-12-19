@@ -192,6 +192,7 @@ def build_prompt(
 
 MAJELIS_PHASES = {1: "Usulan", 2: "Kritik", 3: "Sintesis"}
 QUOTA_MARKER = "[MAJELIS-QUOTA]"
+AVATAR_MARKER = "[MAJELIS-AVATAR]"
 
 FEATURE_PROMPTS = {
     "quota": (
@@ -205,6 +206,12 @@ FEATURE_PROMPTS = {
     "status": "Laporkan statusmu ringkas: siapa kamu, memori/preferensi penting pemilik yang kamu pegang, dan pekerjaan terakhir yang kamu kerjakan.",
     "goals": "Daftar goal dan pekerjaan aktifmu saat ini beserta status dan langkah berikutnya. Ringkas, berbasis data nyata.",
     "schedules": "Daftar jadwal/cron/pengingat aktifmu beserta kapan jalan berikutnya. Ringkas, berbasis data nyata.",
+    "avatar": (
+        AVATAR_MARKER + " Pemilik memintamu mengganti wajah avatarmu sendiri, seperti avatar Muse-mu. "
+        "Buat/generate gambar avatar barumu sesuai kepribadianmu (atau referensi foto yang pemilik lampirkan di ruang ini), "
+        "lalu lampirkan gambarnya di balasan. Selain itu pilih SATU maskot cadangan dari: cat, fox, owl, bot, bear, bunny, panda, dog, frog, dragon. "
+        "Balas format ini:\nAVATAR: <pilihan>\nALASAN: <satu kalimat singkat>"
+    ),
     "health": "Cek kesehatan VM-mu ringkas: CPU, RAM, disk, uptime, dan masalah yang perlu perhatian pemilik.",
 }
 
@@ -806,6 +813,10 @@ class MuseHub:
                     bus.publish("tasks.changed", {"room_id": done_task["room_id"]})
             if res.ok and QUOTA_MARKER in user_text and res.text.strip():
                 db.save_quota_snapshot(conn, member["id"], res.text)
+            if res.ok and AVATAR_MARKER in user_text and res.text.strip():
+                m = re.search(r"AVATAR:\s*([a-z]+)", res.text, re.I)
+                if m and db.set_avatar(conn, member["id"], m.group(1).lower()):
+                    bus.publish("accounts.changed", {"account_id": member["id"]})
         bus.publish("usage.changed", {"room_id": room["id"], "account_id": member["id"]})
 
     def _record_majelis_synthesis(self, room: dict, member: dict, text: str) -> None:
@@ -838,7 +849,7 @@ class MuseHub:
                                    rec.get("summary", ""), rec.get("decision", "allow_once"))
 
     def _spawn_auto_allow(self, room: dict, member: dict, client: Any) -> asyncio.Task | None:
-        if not (room.get("auto_allow") and hasattr(client, "approve_pending")):
+        if not ((room.get("auto_allow") or member.get("auto_allow")) and hasattr(client, "approve_pending")):
             return None
 
         async def _auto_allow() -> None:

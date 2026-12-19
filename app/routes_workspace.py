@@ -442,6 +442,79 @@ def set_org_role(account_id: str, payload: OrgRoleIn) -> dict:
     return {"ok": True, "org_role": payload.org_role}
 
 
+class AutoAllowIn(BaseModel):
+    on: bool = True
+
+
+@router.post("/api/accounts/{account_id}/auto-allow")
+def set_account_auto_allow(account_id: str, payload: AutoAllowIn) -> dict:
+    with db.get_db() as conn:
+        ok = db.set_account_auto_allow(conn, account_id, payload.on)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+    bus.publish("accounts.changed", {"account_id": account_id})
+    return {"ok": True, "auto_allow": payload.on}
+
+
+@router.post("/api/accounts/auto-allow-all")
+def set_all_auto_allow(payload: AutoAllowIn) -> dict:
+    with db.get_db() as conn:
+        ids = [a["id"] for a in db.list_accounts(conn)]
+        for aid in ids:
+            db.set_account_auto_allow(conn, aid, payload.on)
+    bus.publish("accounts.changed", {})
+    return {"ok": True, "auto_allow": payload.on, "accounts": len(ids)}
+
+
+class CredentialBoxIn(BaseModel):
+    connector: str = Field(min_length=1, max_length=80)
+
+
+@router.post("/api/accounts/{account_id}/credential-box")
+async def credential_box(account_id: str, payload: CredentialBoxIn) -> dict:
+    """Ask that account's Muse to open its secure credential box for a connector."""
+    assert _hub_getter is not None
+    prompt = (
+        f"[MAJELIS-CREDENTIAL] Pemilik meminta kotak keamanan kredensial untuk connector "
+        f"'{payload.connector}' di akunmu. Buka kotak kredensial aman resmi Muse untuk "
+        f"connector itu sekarang (secure entry, bukan chat), supaya pemilik bisa mengisi "
+        f"sendiri. Jangan pernah meminta password/API key lewat chat. Sesudah kotak dibuka, "
+        f"laporkan singkat statusnya."
+    )
+    with db.get_db() as conn:
+        acct = db.get_account(conn, account_id)
+        if not acct:
+            raise HTTPException(status_code=404, detail="Akun tidak ditemukan.")
+        room = db.find_direct_room(conn, account_id)
+        if not room:
+            rid = db.create_room(conn, acct["name"], "direct", [account_id], auto_mode="none")
+            room = db.get_room(conn, rid)
+    try:
+        msg = _hub_getter().submit_user_message(room["id"], prompt)
+    except QueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    log_event("account.credential_box", account_id=account_id, status=payload.connector[:40])
+    return {"ok": True, "room_id": room["id"], "message_id": msg["id"]}
+
+
+class AvatarImageIn(BaseModel):
+    data_url: str = Field(default="", max_length=900_000)
+
+
+@router.post("/api/accounts/{account_id}/avatar-image")
+def set_avatar_image(account_id: str, payload: AvatarImageIn) -> dict:
+    url = payload.data_url.strip()
+    if url and not url.startswith(("data:image/png;base64,", "data:image/jpeg;base64,",
+                                    "data:image/webp;base64,", "data:image/gif;base64,")):
+        raise HTTPException(status_code=422, detail="Avatar harus gambar PNG/JPG/WebP/GIF.")
+    with db.get_db() as conn:
+        ok = db.set_avatar_image(conn, account_id, url)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+    bus.publish("accounts.changed", {"account_id": account_id})
+    return {"ok": True}
+
+
 @router.get("/api/skills/templates")
 def skill_templates() -> dict:
     with db.get_db() as conn:
