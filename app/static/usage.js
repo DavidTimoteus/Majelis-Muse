@@ -132,7 +132,7 @@ export function attachUsage(AppClass) {
         async runFeature(account, action, inlineBox) {
             const box = inlineBox || document.getElementById("usagePanel");
             if (!box) return;
-            const labels = { quota: "Kuota", status: "Status", goals: "Goal", schedules: "Jadwal", health: "VM" };
+            const labels = { quota: "Kuota", referral: "Referral", status: "Status", goals: "Goal", schedules: "Jadwal", health: "VM" };
             const label = labels[action] || action;
             box.hidden = false;
             box.replaceChildren(
@@ -140,6 +140,27 @@ export function attachUsage(AppClass) {
                 this.el("p", "muted", `Memuat ${label.toLowerCase()}…`),
             );
 
+            if (action === "referral") {
+                try {
+                    const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/referral`, { method: "POST" });
+                    const ref = r.referral || {};
+                    box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Kode Referral`));
+                    const code = this.el("p", "referral-code", ref.code || "-");
+                    box.append(code);
+                    if (ref.uses_left !== undefined) box.append(this.el("small", "muted", `${ref.uses_left} uses left`));
+                    if (ref.reward) box.append(this.el("small", "muted", ref.reward));
+                    const copy = this.el("button", "btn soft sm", "Salin Kode");
+                    copy.addEventListener("click", async () => {
+                        await navigator.clipboard.writeText(ref.code || "").catch(() => {});
+                        copy.textContent = "Tersalin ✓";
+                    });
+                    box.append(copy);
+                } catch (e) {
+                    box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Kode Referral`),
+                        this.el("p", "muted", e.message));
+                }
+                return;
+            }
             if (action === "quota") {
                 const list = await this.loadUsage(false);
                 const found = list.find((item) => item.id === account.id);

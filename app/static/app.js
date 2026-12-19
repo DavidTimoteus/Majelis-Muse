@@ -477,7 +477,7 @@ class MuseStudioApp {
     async saveStudioLock() {
         const pw = document.getElementById("studioLockPw").value;
         try {
-            const r = await this.api("/api/auth/setup", { method: "POST", body: JSON.stringify({ password: pw }) });
+            const r = await this.api("/api/auth/setup", { method: "POST", body: JSON.stringify({ password: pw, remember_device: document.getElementById("rememberDevice")?.checked ?? true }) });
             document.getElementById("studioLockPw").value = "";
             this.updateLockBadge(Boolean(r.enabled));
             this.setDrawerStatus(r.enabled ? "Kunci password studio diaktifkan." : "Kunci password studio dinonaktifkan.");
@@ -722,7 +722,7 @@ class MuseStudioApp {
             const featOut = this.el("div", "agent-feature-out");
             featOut.hidden = true;
             const featRow = this.el("div", "row-gap");
-            for (const [action, label] of [["quota", "Kuota"], ["status", "Status"], ["goals", "Goal"], ["schedules", "Jadwal"], ["health", "VM"]]) {
+            for (const [action, label] of [["quota", "Kuota"], ["referral", "Referral"], ["status", "Status"], ["goals", "Goal"], ["schedules", "Jadwal"], ["health", "VM"]]) {
                 const b = this.el("button", "btn soft sm", label);
                 b.type = "button";
                 b.title = `Tampilkan ${label.toLowerCase()} ${a.name} langsung di bawah ini`;

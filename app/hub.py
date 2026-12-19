@@ -437,6 +437,20 @@ class MuseHub:
         result = await client.direct_feature(action)
         return result
 
+    async def referral_code(self, account_id: str) -> dict | None:
+        from app.muse_client import fetch_referral_direct
+        with db.get_db() as conn:
+            acct = db.get_account(conn, account_id)
+        if not acct:
+            return None
+        try:
+            cookies = self.secrets.decrypt(bytes(acct["encrypted_secret"]),
+                                           f"acct:{account_id}".encode("utf-8"))
+            return await asyncio.to_thread(fetch_referral_direct, cookies,
+                                           proxy_url=self.resolve_proxy(acct))
+        except Exception:
+            return None
+
     async def sync_usage(self, account_id: str) -> dict | None:
         """Direct quota sync from muse.ai; no agent message, no token cost."""
         from app.muse_client import fetch_usage_direct

@@ -108,6 +108,7 @@ class ArtifactIn(BaseModel):
 
 class AuthPasswordIn(BaseModel):
     password: str = Field(default="", max_length=128)
+    remember_device: bool = False
 
 
 @router.get("/api/auth/status")
@@ -164,8 +165,9 @@ def auth_login(payload: AuthPasswordIn, response: Response) -> dict:
         with db.get_db() as conn:
             db.kv_set(conn, AUTH_KV_KEY, hash_password(payload.password))
         invalidate_lock_cache()
-    response.set_cookie(COOKIE_NAME, make_session_cookie(), httponly=True, samesite="strict", max_age=SESSION_TTL_SECONDS)
-    return {"ok": True, "unlocked": True}
+    ttl = 30 * 24 * 3600 if payload.remember_device else SESSION_TTL_SECONDS
+    response.set_cookie(COOKIE_NAME, make_session_cookie(ttl), httponly=True, samesite="strict", max_age=ttl)
+    return {"ok": True, "unlocked": True, "remember_device": payload.remember_device}
 
 
 @router.post("/api/auth/logout")
@@ -794,6 +796,16 @@ async def rotate_key() -> dict:
         await hub.drop_client(account_id)
     log_event("security.rotate_key", status="ok")
     return {"ok": True, "accounts": n_acct, "proxies": n_pool}
+
+
+@router.post("/api/accounts/{account_id}/referral")
+async def referral(account_id: str) -> dict:
+    assert _hub_getter is not None
+    ref = await _hub_getter().referral_code(account_id)
+    if not ref:
+        raise HTTPException(status_code=502,
+                            detail="Kode referral belum terbaca dari muse.ai untuk akun ini. Buka Invite di aplikasi Muse untuk melihatnya.")
+    return {"ok": True, "referral": ref}
 
 
 @router.post("/api/accounts/{account_id}/quota-sync")
