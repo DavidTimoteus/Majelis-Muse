@@ -2,6 +2,13 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
+## [6.9.0] - 2026-12-19
+
+### Referral Muncul, Design Premium, Motion (PR #33–#35)
+- Probe referral 21 jalur + halaman invite, kode tersimpan per akun, fallback agent otomatis.
+- Tipografi Inter/system, hierarki, kartu/tombol polish.
+- Motion: ambient drift, rise-in, modal spring, gradient shimmer, transisi tema, reduced-motion.
+
 ## [6.8.0] - 2026-12-19
 
 ### Audit Fixes for PRs #30–#32 (Referral, Remember Device, Avatar & Ruang Koordinasi)
