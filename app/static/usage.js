@@ -156,6 +156,11 @@ export function attachUsage(AppClass) {
             if (action === "referral") {
                 try {
                     const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/referral`, { method: "POST" });
+                    if (r.pending_agent) {
+                        box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Kode Referral`),
+                            this.el("p", "muted", r.detail));
+                        return;
+                    }
                     const ref = r.referral || {};
                     box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Kode Referral`));
                     const code = this.el("p", "referral-code", ref.code || "-");

@@ -952,10 +952,24 @@ async def rotate_key() -> dict:
 async def referral(account_id: str) -> dict:
     assert _hub_getter is not None
     ref = await _hub_getter().referral_code(account_id)
-    if not ref:
-        raise HTTPException(status_code=502,
-                            detail="Kode referral belum terbaca dari muse.ai untuk akun ini. Buka Invite di aplikasi Muse untuk melihatnya.")
-    return {"ok": True, "referral": ref}
+    if ref:
+        return {"ok": True, "referral": ref}
+    # Direct probe missed: ask the account itself; its reply is parsed and stored.
+    from app.hub import FEATURE_PROMPTS
+    with db.get_db() as conn:
+        acct = db.get_account(conn, account_id)
+        if not acct:
+            raise HTTPException(status_code=404, detail="Akun tidak ditemukan.")
+        room = db.find_direct_room(conn, account_id)
+        if not room:
+            rid = db.create_room(conn, acct["name"], "direct", [account_id], auto_mode="none")
+            room = db.get_room(conn, rid)
+    try:
+        msg = _hub_getter().submit_user_message(room["id"], FEATURE_PROMPTS["referral"])
+    except QueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    return {"ok": True, "pending_agent": True, "room_id": room["id"], "message_id": msg["id"],
+            "detail": "Probe langsung belum menemukan kode; permintaan terkirim ke akun itu, kode tersimpan otomatis sesudah ia membalas."}
 
 
 @router.post("/api/accounts/{account_id}/quota-sync")
