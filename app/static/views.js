@@ -1,7 +1,13 @@
-// Full-Stage App Shell Views + Master-Detail Agent Hub + 3-Layer Referral Card (v6.9)
+// Full-Stage App Shell Views + Master-Detail Agent Hub + 3-Layer Referral Card (v6.10)
 // Strictly safe DOM construction (no HTML string injection).
 
 const VIEW_PAGES = ["agents", "quota", "org", "network", "security"];
+const DETAIL_TABS = [
+    ["profile", "Profil"],
+    ["quota", "Kuota & Referral"],
+    ["network", "Jaringan"],
+    ["perms", "Izin & Alat"],
+];
 
 function showToast(app, msg, isError = false) {
     const el = document.getElementById("studioToast");
@@ -15,24 +21,210 @@ function showToast(app, msg, isError = false) {
 
 function buildProbeTable(app, probeData) {
     const wrap = app.el("div", "probe-list");
-    const region = probeData.region || "US";
-    wrap.append(app.el("small", "muted", `Diagnostik read-only (region ${region}) — tidak membocorkan cookie:`));
+    wrap.append(app.el("small", "muted", `Diagnostik read-only (region ${probeData.region || "US"}) — tidak membocorkan cookie:`));
     for (const p of probeData.probes || []) {
         const row = app.el("div", "probe-row mono");
         const statusCls = p.matched_code ? "probe-ok" : (p.status === 200 ? "probe-warn" : "probe-muted");
-        row.append(app.el("span", "probe-path", p.path));
-        row.append(app.el("span", statusCls, p.status ? `${p.status}` : "ERR"));
-        row.append(app.el("small", "muted", p.note || p.content_type || "-"));
+        row.append(
+            app.el("span", "probe-path", p.path),
+            app.el("span", statusCls, p.status ? String(p.status) : "ERR"),
+            app.el("small", "muted", p.note || p.content_type || "-"),
+        );
         wrap.append(row);
     }
     return wrap;
 }
 
-export function attachViews(AppClass) {
-    Object.assign(AppClass.prototype, {
-        toast(msg, isError = false) {
-            showToast(this, msg, isError);
-        },
+function setElHidden(id, hidden) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = hidden;
+}
+
+function toggleShellVisibility(app, valid) {
+    const isChat = valid === "chat";
+    const hasRoom = Boolean(app.currentRoomId && app.rooms.some((r) => r.id === app.currentRoomId));
+    setElHidden("studioRail", !isChat);
+    setElHidden("studioPages", isChat);
+    setElHidden("emptyState", !isChat || hasRoom);
+    setElHidden("workspaceView", !isChat || !hasRoom);
+    if (!isChat) {
+        for (const name of VIEW_PAGES) setElHidden(`page-${name}`, name !== valid);
+    }
+}
+
+function loadActiveViewData(app, valid) {
+    if (valid === "agents") app.renderAgentsView();
+    else if (valid === "quota") { app.loadUsage(false); app.renderReferralOverview(); }
+    else if (valid === "network") { app.loadProxies(); app.loadWireGuard(); }
+    else if (valid === "org" && !document.getElementById("orgPanel")?.childElementCount) {
+        app.loadDashboard().catch(() => {});
+    }
+}
+
+function buildAgentListItem(app, a, idx, active) {
+    const card = app.el("button", `agent-list-item${active ? " active" : ""}`);
+    card.type = "button";
+    card.append(app.avatarNode(a, idx, 38));
+    const meta = app.el("div", "agent-list-meta");
+    const roleLine = a.desk_role || "Agen Muse";
+    meta.append(
+        app.el("strong", "", a.name),
+        app.el("small", "muted", a.referral_code ? `${roleLine} · Ref ${a.referral_code}` : roleLine),
+    );
+    const u = app.usageById?.[a.id];
+    if (u) meta.append(app.buildMiniQuotaEl(u));
+    const dot = app.el("span", `status-dot${a.status === "online" ? " online" : ""}`);
+    dot.title = a.status === "online" ? "VM online" : (a.last_error || "siap");
+    card.append(meta, dot);
+    card.addEventListener("click", () => { app.selectedAgentId = a.id; app.renderAgentsView(); });
+    return card;
+}
+
+function agentStatusSummary(a) {
+    const vmTag = a.vm_id ? `VM ${a.vm_id.slice(0, 8)}` : "VM siap";
+    if (a.status === "online") return `${a.desk_role || "Agen"} · ${vmTag} · online`;
+    if (a.last_error) return `Kendala: ${a.last_error.slice(0, 68)}`;
+    return `${a.desk_role || "Agen"} · ${a.hint || "siap"}`;
+}
+
+function buildDetailHeader(app, a, idx) {
+    const head = app.el("div", "detail-head");
+    const idWrap = app.el("div", "agent-card-left");
+    const meta = app.el("div");
+    meta.append(app.el("h3", "", a.name), app.el("small", "muted", agentStatusSummary(a)));
+    idWrap.append(app.avatarNode(a, idx, 46), meta);
+
+    const headActs = app.el("div", "agent-card-acts");
+    const editBtn = app.el("button", "btn soft sm", "Edit");
+    editBtn.type = "button";
+    editBtn.addEventListener("click", () => app.startEditAccount(a));
+    const testBtn = app.el("button", "btn primary sm", "Uji VM");
+    testBtn.type = "button";
+    testBtn.addEventListener("click", async () => {
+        testBtn.textContent = "…";
+        try {
+            const r = await app.api(`/api/accounts/${encodeURIComponent(a.id)}/test`, { method: "POST" });
+            app.toast(`${a.name}: ${r.detail}`, !r.ok);
+            testBtn.textContent = r.ok ? "OK" : "Gagal";
+            await app.loadAccounts();
+        } catch (e) {
+            app.toast(e.message, true);
+            testBtn.textContent = "Uji VM";
+        }
+    });
+    headActs.append(editBtn, testBtn, app.buildAgentMoreMenu(a));
+    head.append(idWrap, headActs);
+    return head;
+}
+
+function buildDetailTabs(app, box, a, idx, activeTab) {
+    const tabs = app.el("div", "detail-tabs");
+    tabs.setAttribute("role", "tablist");
+    for (const [id, label] of DETAIL_TABS) {
+        const t = app.el("button", `tab-pill${activeTab === id ? " active" : ""}`, label);
+        t.type = "button";
+        t.setAttribute("role", "tab");
+        t.setAttribute("aria-selected", String(activeTab === id));
+        t.addEventListener("click", () => { app.agentDetailTab = id; app.renderAgentDetail(box, a, idx); });
+        tabs.append(t);
+    }
+    return tabs;
+}
+
+function referralMetaText(account) {
+    const parts = [];
+    if (account.referral_uses_left !== null && account.referral_uses_left !== undefined) {
+        parts.push(`${account.referral_uses_left} sisa pakai`);
+    }
+    if (account.referral_reward) parts.push(account.referral_reward);
+    if (account.referral_updated_at) parts.push(`diperbarui ${account.referral_updated_at.slice(0, 10)}`);
+    return parts.join(" · ");
+}
+
+function buildReferralActions(app, account, probeOut) {
+    const acts = app.el("div", "row-gap");
+    const fetchBtn = app.el("button", "btn soft sm", "Cek Otomatis");
+    fetchBtn.type = "button";
+    fetchBtn.addEventListener("click", async () => {
+        fetchBtn.textContent = "Mengecek…";
+        try {
+            const r = await app.api(`/api/accounts/${encodeURIComponent(account.id)}/referral`, { method: "POST" });
+            const ref = r.referral || {};
+            app.toast(`${account.name}: kode ${ref.code} (${ref.source || "ok"}).`);
+            await app.loadAccounts();
+            app.renderReferralOverview();
+        } catch (e) { app.toast(e.message, true); } finally { fetchBtn.textContent = "Cek Otomatis"; }
+    });
+    const agentBtn = app.el("button", "btn primary sm", "Cek via Agent");
+    agentBtn.type = "button";
+    agentBtn.addEventListener("click", async () => {
+        try {
+            const r = await app.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
+                method: "POST", body: JSON.stringify({ action: "referral" }),
+            });
+            app.toast(`Permintaan kode referral dikirim ke ${account.name}.`);
+            app.switchView("chat");
+            await app.loadRooms();
+            await app.selectRoom(r.room_id);
+        } catch (e) { app.toast(e.message, true); }
+    });
+    const probeBtn = app.el("button", "btn soft sm", "Probe Endpoint");
+    probeBtn.type = "button";
+    probeBtn.addEventListener("click", async () => {
+        probeOut.hidden = false;
+        probeOut.replaceChildren(app.el("small", "muted", "Memeriksa status HTTP kandidat endpoint muse.ai…"));
+        try {
+            const r = await app.api(`/api/accounts/${encodeURIComponent(account.id)}/referral/probe`);
+            probeOut.replaceChildren(buildProbeTable(app, r));
+        } catch (e) { probeOut.replaceChildren(app.el("small", "error-line", e.message)); }
+    });
+    acts.append(fetchBtn, agentBtn, probeBtn);
+    return acts;
+}
+
+function buildReferralManualForm(app, account, codeVal) {
+    const form = app.el("div", "cred-inline-form");
+    const codeIn = document.createElement("input");
+    codeIn.type = "text";
+    codeIn.maxLength = 32;
+    codeIn.placeholder = "Tempel kode referral manual…";
+    codeIn.value = codeVal;
+    const saveBtn = app.el("button", "btn soft sm", "Simpan Manual");
+    saveBtn.type = "button";
+    saveBtn.addEventListener("click", async () => {
+        try {
+            await app.api(`/api/accounts/${encodeURIComponent(account.id)}/referral`, {
+                method: "PUT",
+                body: JSON.stringify({ code: codeIn.value.trim(), uses_left: account.referral_uses_left, reward: account.referral_reward || "" }),
+            });
+            app.toast(codeIn.value.trim() ? `Kode referral ${account.name} tersimpan.` : `Kode referral ${account.name} dihapus.`);
+            await app.loadAccounts();
+            app.renderReferralOverview();
+        } catch (e) { app.toast(e.message, true); }
+    });
+    form.append(codeIn, saveBtn);
+    return form;
+}
+
+function renderQuotaKpis(app, sum) {
+    sum.replaceChildren();
+    const online = app.accounts.filter((a) => a.status === "online").length;
+    const savedRefs = app.accounts.filter((a) => a.referral_code).length;
+    const todayTok = Object.values(app.usageById || {}).reduce((acc, u) => acc + (u.today?.est_tokens || 0), 0);
+    for (const [label, val] of [
+        ["Akun Terhubung", String(app.accounts.length)],
+        ["VM Online", String(online)],
+        ["Referral Tersimpan", `${savedRefs}/${app.accounts.length}`],
+        ["Token Hari Ini", `≈${app.fmtTokens(todayTok)}`],
+    ]) {
+        const chip = app.el("div", "kpi-chip");
+        chip.append(app.el("small", "muted", label), app.el("strong", "mono", val));
+        sum.append(chip);
+    }
+}
+
+const viewMethods = {
+        toast(msg, isError = false) { showToast(this, msg, isError); },
 
         switchView(viewId = "chat") {
             const valid = viewId === "chat" || VIEW_PAGES.includes(viewId) ? viewId : "chat";
@@ -42,58 +234,24 @@ export function attachViews(AppClass) {
                 btn.classList.toggle("active", active);
                 btn.setAttribute("aria-current", active ? "page" : "false");
             });
-
-            const rail = document.getElementById("studioRail");
-            const empty = document.getElementById("emptyState");
-            const ws = document.getElementById("workspaceView");
-            const pages = document.getElementById("studioPages");
             const shell = document.querySelector(".studio-shell");
             if (shell) shell.dataset.activeView = valid;
             this.toggleMobileRail(false);
-
-            if (valid === "chat") {
-                if (rail) rail.hidden = false;
-                if (pages) pages.hidden = true;
-                const hasRoom = Boolean(this.currentRoomId && this.rooms.some((r) => r.id === this.currentRoomId));
-                if (empty) empty.hidden = hasRoom;
-                if (ws) ws.hidden = !hasRoom;
-                return;
-            }
-
-            if (rail) rail.hidden = true;
-            if (empty) empty.hidden = true;
-            if (ws) ws.hidden = true;
-            if (pages) pages.hidden = false;
-            for (const name of VIEW_PAGES) {
-                const pane = document.getElementById(`page-${name}`);
-                if (pane) pane.hidden = name !== valid;
-            }
-
-            if (valid === "agents") this.renderAgentsView();
-            if (valid === "quota") { this.loadUsage(false); this.renderReferralOverview(); }
-            if (valid === "network") { this.loadProxies(); this.loadWireGuard(); }
-            if (valid === "org" && !document.getElementById("orgPanel")?.childElementCount) {
-                this.loadDashboard().catch(() => {});
-            }
+            toggleShellVisibility(this, valid);
+            loadActiveViewData(this, valid);
         },
 
-        renderAgentsView() {
-            this.renderAgentCards();
-        },
+        renderAgentsView() { this.renderAgentCards(); },
 
         renderAgentCards() {
             const listCol = document.getElementById("agentsListCol");
             const detailCol = document.getElementById("agentDetailCol");
             const countBadge = document.getElementById("agentsCountBadge");
             if (!listCol || !detailCol) return;
-
             if (countBadge) {
                 const online = this.accounts.filter((a) => a.status === "online").length;
-                countBadge.textContent = this.accounts.length
-                    ? `${this.accounts.length} akun · ${online} VM online`
-                    : "Belum ada akun";
+                countBadge.textContent = this.accounts.length ? `${this.accounts.length} akun · ${online} VM online` : "Belum ada akun";
             }
-
             listCol.replaceChildren();
             if (!this.accounts.length) {
                 listCol.append(this.el("p", "muted", "Belum ada akun muse.ai."));
@@ -103,103 +261,25 @@ export function attachViews(AppClass) {
                 );
                 return;
             }
-
             if (!this.selectedAgentId || !this.accounts.some((a) => a.id === this.selectedAgentId)) {
                 this.selectedAgentId = this.accounts[0].id;
             }
-
-            this.accounts.forEach((a, idx) => {
-                const active = a.id === this.selectedAgentId;
-                const card = this.el("button", `agent-list-item${active ? " active" : ""}`);
-                card.type = "button";
-                card.append(this.avatarNode(a, idx, 38));
-                const meta = this.el("div", "agent-list-meta");
-                meta.append(this.el("strong", "", a.name));
-                const roleLine = a.desk_role || "Agen Muse";
-                meta.append(this.el("small", "muted", a.referral_code ? `${roleLine} · Ref ${a.referral_code}` : roleLine));
-                const u = this.usageById?.[a.id];
-                if (u) meta.append(this.buildMiniQuotaEl(u));
-                const dot = this.el("span", `status-dot${a.status === "online" ? " online" : ""}`);
-                dot.title = a.status === "online" ? "VM online" : (a.last_error || "siap");
-                card.append(meta, dot);
-                card.addEventListener("click", () => {
-                    this.selectedAgentId = a.id;
-                    this.renderAgentsView();
-                });
-                listCol.append(card);
-            });
-
-            const selectedIdx = this.accounts.findIndex((a) => a.id === this.selectedAgentId);
-            const selected = this.accounts[selectedIdx];
-            if (selected) this.renderAgentDetail(detailCol, selected, selectedIdx);
+            this.accounts.forEach((a, idx) => listCol.append(buildAgentListItem(this, a, idx, a.id === this.selectedAgentId)));
+            const idx = this.accounts.findIndex((a) => a.id === this.selectedAgentId);
+            if (idx >= 0) this.renderAgentDetail(detailCol, this.accounts[idx], idx);
         },
 
         renderAgentDetail(box, a, idx) {
-            box.replaceChildren();
-            const head = this.el("div", "detail-head");
-            const idWrap = this.el("div", "agent-card-left");
-            idWrap.append(this.avatarNode(a, idx, 46));
-            const meta = this.el("div");
-            meta.append(this.el("h3", "", a.name));
-            const vmTag = a.vm_id ? `VM ${a.vm_id.slice(0, 8)}` : "VM siap";
-            const statusText = a.status === "online"
-                ? `${a.desk_role || "Agen"} · ${vmTag} · online`
-                : (a.last_error ? `Kendala: ${a.last_error.slice(0, 68)}` : `${a.desk_role || "Agen"} · ${a.hint || "siap"}`);
-            meta.append(this.el("small", "muted", statusText));
-            idWrap.append(meta);
-
-            const headActs = this.el("div", "agent-card-acts");
-            const editBtn = this.el("button", "btn soft sm", "Edit");
-            editBtn.type = "button";
-            editBtn.addEventListener("click", () => this.startEditAccount(a));
-            const testBtn = this.el("button", "btn primary sm", "Uji VM");
-            testBtn.type = "button";
-            testBtn.addEventListener("click", async () => {
-                testBtn.textContent = "…";
-                try {
-                    const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/test`, { method: "POST" });
-                    this.toast(`${a.name}: ${r.detail}`, !r.ok);
-                    testBtn.textContent = r.ok ? "OK" : "Gagal";
-                    await this.loadAccounts();
-                } catch (e) {
-                    this.toast(e.message, true);
-                    testBtn.textContent = "Uji VM";
-                }
-            });
-            headActs.append(editBtn, testBtn, this.buildAgentMoreMenu(a));
-            head.append(idWrap, headActs);
-
             const activeTab = this.agentDetailTab || "profile";
-            const tabs = this.el("div", "detail-tabs");
-            tabs.setAttribute("role", "tablist");
-            for (const [id, label] of [
-                ["profile", "Profil"],
-                ["quota", "Kuota & Referral"],
-                ["network", "Jaringan"],
-                ["perms", "Izin & Alat"],
-            ]) {
-                const t = this.el("button", `tab-pill${activeTab === id ? " active" : ""}`, label);
-                t.type = "button";
-                t.setAttribute("role", "tab");
-                t.setAttribute("aria-selected", String(activeTab === id));
-                t.addEventListener("click", () => {
-                    this.agentDetailTab = id;
-                    this.renderAgentDetail(box, a, idx);
-                });
-                tabs.append(t);
-            }
-
             const body = this.el("div", "detail-body");
             const featOut = this.el("div", "agent-feature-out");
             featOut.hidden = true;
-
             if (activeTab === "profile") this.fillDetailProfile(body, a, featOut);
             else if (activeTab === "quota") this.fillDetailQuotaReferral(body, a, featOut);
             else if (activeTab === "network") this.fillDetailNetwork(body, a);
             else this.fillDetailPerms(body, a, featOut);
-
             body.append(featOut);
-            box.append(head, tabs, body);
+            box.replaceChildren(buildDetailHeader(this, a, idx), buildDetailTabs(this, box, a, idx, activeTab), body);
         },
 
         fillDetailProfile(body, a, featOut) {
@@ -209,8 +289,6 @@ export function attachViews(AppClass) {
                 this.el("small", "muted", `Maskot cadangan: ${a.avatar_style || "cat"}`),
             );
             if (a.role_prompt) info.append(this.el("p", "muted", `Instruksi: ${a.role_prompt}`));
-            body.append(info);
-
             const acts = this.el("div", "row-gap");
             const upBtn = this.el("button", "btn soft sm", "Unggah Foto Avatar");
             upBtn.type = "button";
@@ -225,18 +303,14 @@ export function attachViews(AppClass) {
                 this.toast(`${a.name}: ${r.detail || "Wake dikirim"}`, !r.ok);
             });
             acts.append(upBtn, aiAvBtn, wakeBtn);
-            body.append(acts);
+            body.append(info, acts);
         },
 
         fillDetailQuotaReferral(body, a, featOut) {
             const u = this.usageById?.[a.id];
             const qBox = this.el("div", "detail-section");
             qBox.append(this.el("h4", "section-mini", "Kuota & Pemakaian Token"));
-            if (u) {
-                qBox.append(this.buildUsageCard(u, true));
-            } else {
-                qBox.append(this.el("p", "muted", "Belum ada data token lokal. Buka halaman Kuota untuk sync."));
-            }
+            qBox.append(u ? this.buildUsageCard(u, true) : this.el("p", "muted", "Belum ada data token lokal. Buka halaman Kuota untuk sync."));
             const qActs = this.el("div", "row-gap");
             const askBtn = this.el("button", "btn primary sm", "Cek Kuota via Agent");
             askBtn.type = "button";
@@ -246,21 +320,15 @@ export function attachViews(AppClass) {
             syncBtn.addEventListener("click", () => this.runFeature(a, "quota", featOut));
             qActs.append(askBtn, syncBtn);
             qBox.append(qActs);
-            body.append(qBox);
-
-            body.append(this.buildReferralCard(a, { compact: false }));
+            body.append(qBox, this.buildReferralCard(a));
         },
 
         fillDetailNetwork(body, a) {
             const sec = this.el("div", "detail-section");
-            sec.append(this.el("h4", "section-mini", "Koneksi & Proxy Akun"));
-            const proxyLine = a.proxy_url ? a.proxy_url : "Langsung (tanpa proxy khusus)";
-            const ipLine = a.last_exit_ip
-                ? `Exit IP terakhir: ${a.last_exit_ip}${a.last_exit_country ? " (" + a.last_exit_country + ")" : ""}`
-                : "Exit IP belum diuji";
             sec.append(
-                this.el("div", "detail-kv-line mono", proxyLine),
-                this.el("small", "muted", ipLine),
+                this.el("h4", "section-mini", "Koneksi & Proxy Akun"),
+                this.el("div", "detail-kv-line mono", a.proxy_url || "Langsung (tanpa proxy khusus)"),
+                this.el("small", "muted", a.last_exit_ip ? `Exit IP terakhir: ${a.last_exit_ip}${a.last_exit_country ? " (" + a.last_exit_country + ")" : ""}` : "Exit IP belum diuji"),
             );
             const acts = this.el("div", "row-gap");
             const testBtn = this.el("button", "btn primary sm", a.proxy_url ? "Tes Rute Proxy" : "Atur Proxy…");
@@ -282,9 +350,7 @@ export function attachViews(AppClass) {
             aaBtn.type = "button";
             aaBtn.addEventListener("click", async () => {
                 try {
-                    await this.api(`/api/accounts/${encodeURIComponent(a.id)}/auto-allow`, {
-                        method: "POST", body: JSON.stringify({ on: !a.auto_allow }),
-                    });
+                    await this.api(`/api/accounts/${encodeURIComponent(a.id)}/auto-allow`, { method: "POST", body: JSON.stringify({ on: !a.auto_allow }) });
                     await this.loadAccounts();
                     this.toast(`Auto-Approve ${a.name}: ${!a.auto_allow ? "aktif" : "mati"}.`);
                 } catch (e) { this.toast(e.message, true); }
@@ -293,8 +359,6 @@ export function attachViews(AppClass) {
             credBtn.type = "button";
             credBtn.addEventListener("click", () => this.openCredentialBoxForm(a, featOut));
             aaRow.append(aaBtn, credBtn);
-            sec.append(aaRow);
-
             const directRow = this.el("div", "row-gap");
             for (const [action, label] of [["status", "Status"], ["goals", "Goal"], ["schedules", "Jadwal"], ["health", "Kesehatan VM"]]) {
                 const b = this.el("button", "btn soft sm", label);
@@ -302,7 +366,7 @@ export function attachViews(AppClass) {
                 b.addEventListener("click", () => this.runFeature(a, action, featOut));
                 directRow.append(b);
             }
-            sec.append(directRow);
+            sec.append(aaRow, directRow);
             body.append(sec);
         },
 
@@ -321,120 +385,34 @@ export function attachViews(AppClass) {
                 });
                 head.append(copyBtn);
             }
-            card.append(head);
-
-            const display = this.el("div", "referral-code mono", codeVal || "Belum tersimpan");
-            card.append(display);
-            const metaParts = [];
-            if (account.referral_uses_left !== null && account.referral_uses_left !== undefined) {
-                metaParts.push(`${account.referral_uses_left} sisa pakai`);
-            }
-            if (account.referral_reward) metaParts.push(account.referral_reward);
-            if (account.referral_updated_at) metaParts.push(`diperbarui ${account.referral_updated_at.slice(0, 10)}`);
-            if (metaParts.length) card.append(this.el("small", "muted", metaParts.join(" · ")));
-
-            card.append(this.el("small", "muted", "Aturan Muse: klaim kode invite di Settings → General dalam 48 jam setelah akun dibuat (bonus ~1B token)."));
-
             const probeOut = this.el("div", "probe-out");
             probeOut.hidden = true;
-
-            const acts = this.el("div", "row-gap");
-            const fetchBtn = this.el("button", "btn soft sm", "Cek Otomatis");
-            fetchBtn.type = "button";
-            fetchBtn.addEventListener("click", async () => {
-                fetchBtn.textContent = "Mengecek…";
-                try {
-                    const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/referral`, { method: "POST" });
-                    const ref = r.referral || {};
-                    this.toast(`${account.name}: kode ${ref.code} (${ref.source || "ok"}).`);
-                    await this.loadAccounts();
-                    this.renderReferralOverview();
-                } catch (e) {
-                    this.toast(e.message, true);
-                } finally {
-                    fetchBtn.textContent = "Cek Otomatis";
-                }
-            });
-            const agentBtn = this.el("button", "btn primary sm", "Cek via Agent");
-            agentBtn.type = "button";
-            agentBtn.addEventListener("click", async () => {
-                try {
-                    const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
-                        method: "POST", body: JSON.stringify({ action: "referral" }),
-                    });
-                    this.toast(`Permintaan kode referral dikirim ke ${account.name}.`);
-                    this.switchView("chat");
-                    await this.loadRooms();
-                    await this.selectRoom(r.room_id);
-                } catch (e) { this.toast(e.message, true); }
-            });
-            const probeBtn = this.el("button", "btn soft sm", "Probe Endpoint");
-            probeBtn.type = "button";
-            probeBtn.addEventListener("click", async () => {
-                probeOut.hidden = false;
-                probeOut.replaceChildren(this.el("small", "muted", "Memeriksa status HTTP kandidat endpoint muse.ai…"));
-                try {
-                    const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/referral/probe`);
-                    probeOut.replaceChildren(buildProbeTable(this, r));
-                } catch (e) {
-                    probeOut.replaceChildren(this.el("small", "error-line", e.message));
-                }
-            });
-            acts.append(fetchBtn, agentBtn, probeBtn);
-            card.append(acts);
-
-            const form = this.el("div", "cred-inline-form");
-            const codeIn = document.createElement("input");
-            codeIn.type = "text";
-            codeIn.maxLength = 32;
-            codeIn.placeholder = "Tempel kode referral manual…";
-            codeIn.value = codeVal;
-            const saveBtn = this.el("button", "btn soft sm", "Simpan Manual");
-            saveBtn.type = "button";
-            saveBtn.addEventListener("click", async () => {
-                try {
-                    await this.api(`/api/accounts/${encodeURIComponent(account.id)}/referral`, {
-                        method: "PUT",
-                        body: JSON.stringify({ code: codeIn.value.trim(), uses_left: account.referral_uses_left, reward: account.referral_reward || "" }),
-                    });
-                    this.toast(codeIn.value.trim() ? `Kode referral ${account.name} tersimpan.` : `Kode referral ${account.name} dihapus.`);
-                    await this.loadAccounts();
-                    this.renderReferralOverview();
-                } catch (e) { this.toast(e.message, true); }
-            });
-            form.append(codeIn, saveBtn);
-            card.append(form, probeOut);
+            card.append(head, this.el("div", "referral-code mono", codeVal || "Belum tersimpan"));
+            const metaLine = referralMetaText(account);
+            if (metaLine) card.append(this.el("small", "muted", metaLine));
+            card.append(
+                this.el("small", "muted", "Aturan Muse: klaim kode invite di Settings → General dalam 48 jam setelah akun dibuat (bonus ~1B token)."),
+                buildReferralActions(this, account, probeOut),
+                buildReferralManualForm(this, account, codeVal),
+                probeOut,
+            );
             return card;
         },
 
         renderReferralOverview() {
-            const box = document.getElementById("referralOverview");
             const sum = document.getElementById("quotaSummaryStrip");
-            if (sum) {
-                sum.replaceChildren();
-                const online = this.accounts.filter((a) => a.status === "online").length;
-                const savedRefs = this.accounts.filter((a) => a.referral_code).length;
-                const todayTok = Object.values(this.usageById || {}).reduce((acc, u) => acc + (u.today?.est_tokens || 0), 0);
-                for (const [label, val] of [
-                    ["Akun Terhubung", String(this.accounts.length)],
-                    ["VM Online", String(online)],
-                    ["Referral Tersimpan", `${savedRefs}/${this.accounts.length}`],
-                    ["Token Hari Ini", `≈${this.fmtTokens(todayTok)}`],
-                ]) {
-                    const chip = this.el("div", "kpi-chip");
-                    chip.append(this.el("small", "muted", label), this.el("strong", "mono", val));
-                    sum.append(chip);
-                }
-            }
+            if (sum) renderQuotaKpis(this, sum);
+            const box = document.getElementById("referralOverview");
             if (!box) return;
             box.replaceChildren();
             if (!this.accounts.length) {
                 box.append(this.el("p", "muted", "Belum ada akun muse.ai."));
                 return;
             }
-            for (const a of this.accounts) {
-                box.append(this.buildReferralCard(a));
-            }
+            for (const a of this.accounts) box.append(this.buildReferralCard(a));
         },
-    });
+};
+
+export function attachViews(AppClass) {
+    Object.assign(AppClass.prototype, viewMethods);
 }

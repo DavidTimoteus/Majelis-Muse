@@ -1139,48 +1139,54 @@ def set_account_referral(
 ) -> dict | None:
     """Persist validated referral/invite metadata for an account (empty code clears)."""
     clean_code = (code or "").strip()[:32]
-    clean_reward = (reward or "").strip()[:200]
-    ts = now_iso() if clean_code else ""
-    uses = int(uses_left) if (clean_code and uses_left is not None) else None
+    payload = {
+        "code": clean_code,
+        "uses_left": int(uses_left) if (clean_code and uses_left is not None) else None,
+        "reward": (reward or "").strip()[:200] if clean_code else "",
+        "updated_at": now_iso() if clean_code else "",
+    }
     cur = conn.execute(
         "UPDATE accounts SET referral_code = ?, referral_uses_left = ?, referral_reward = ?, "
         "referral_updated_at = ?, updated_at = ? WHERE id = ?",
-        (clean_code, uses, clean_reward if clean_code else "", ts, now_iso(), account_id),
+        (payload["code"], payload["uses_left"], payload["reward"], payload["updated_at"], now_iso(), account_id),
     )
-    if cur.rowcount <= 0:
-        return None
-    if not clean_code:
-        return {"code": "", "uses_left": None, "reward": "", "updated_at": ""}
-    return {"code": clean_code, "uses_left": uses, "reward": clean_reward, "updated_at": ts}
+    return payload if cur.rowcount > 0 else None
 
 
-def parse_referral_report(report: str) -> dict | None:
-    """Parse structured CODE/USES_LEFT/REWARD lines from an agent referral reply."""
-    from app.muse_client import _valid_referral_code
+def _extract_kv_fields(report: str) -> dict[str, str]:
     fields: dict[str, str] = {}
     for line in (report or "").splitlines():
         if ":" in line:
             key, _, val = line.partition(":")
             fields[key.strip().strip("*` ").upper()] = val.strip().strip("*` ")
-    raw_code = (
-        fields.get("CODE", "")
-        or fields.get("REFERRAL", "")
-        or fields.get("INVITE_CODE", "")
-        or fields.get("REFERRAL_CODE", "")
-    )
-    valid = _valid_referral_code("invite_code", raw_code) if raw_code and raw_code != "-" else None
+    return fields
+
+
+def _parse_uses_left(raw: str) -> int | None:
+    if not raw or raw == "-":
+        return None
+    try:
+        return max(0, int(float(raw)))
+    except ValueError:
+        return None
+
+
+def parse_referral_report(report: str) -> dict | None:
+    """Parse structured CODE/REFERRAL/USES_LEFT/REWARD lines from an agent reply."""
+    from app.muse_client import _valid_referral_code
+    fields = _extract_kv_fields(report)
+    raw_code = next((fields[k] for k in ("CODE", "REFERRAL", "INVITE_CODE", "REFERRAL_CODE") if fields.get(k)), "")
+    if not raw_code or raw_code == "-":
+        return None
+    valid = _valid_referral_code("invite_code", raw_code)
     if not valid:
         return None
-    uses_left: int | None = None
-    raw_uses = fields.get("USES_LEFT", "")
-    if raw_uses and raw_uses != "-":
-        try:
-            uses_left = max(0, int(float(raw_uses)))
-        except ValueError:
-            uses_left = None
     raw_reward = fields.get("REWARD", "")
-    reward = raw_reward if raw_reward and raw_reward != "-" else ""
-    return {"code": valid, "uses_left": uses_left, "reward": reward}
+    return {
+        "code": valid,
+        "uses_left": _parse_uses_left(fields.get("USES_LEFT", "")),
+        "reward": "" if raw_reward == "-" else raw_reward,
+    }
 
 
 def set_org_role(conn: sqlite3.Connection, account_id: str, org_role: str) -> bool:

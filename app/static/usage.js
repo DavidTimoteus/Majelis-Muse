@@ -10,20 +10,30 @@ function makeQuotaBar(el, pct) {
     return track;
 }
 
+function appendWeeklyQuota(app, container, q) {
+    if (!q.plan && q.weekly_used_pct === null) return;
+    const reset = q.weekly_reset ? ` · reset ${q.weekly_reset}` : "";
+    container.append(
+        app.el("small", "", `${q.plan || "Plan"} · ${q.weekly_used_pct ?? "-"}% terpakai${reset}`),
+        makeQuotaBar(app.el.bind(app), q.weekly_used_pct),
+    );
+}
+
+function appendAdditionalQuota(app, container, q) {
+    if (q.additional_used_pct === null && !q.additional_left) return;
+    const left = q.additional_left ? ` (${q.additional_left} tersisa)` : "";
+    const exp = q.additional_expiry ? ` · ${q.additional_expiry}` : "";
+    container.append(
+        app.el("small", "", `Tambahan · ${q.additional_used_pct ?? "-"}%${left}${exp}`),
+        makeQuotaBar(app.el.bind(app), q.additional_used_pct),
+    );
+}
+
 function appendQuotaDetails(app, container, a) {
     const q = a.quota;
     if (q && (q.plan || q.weekly_used_pct !== null || q.additional_left)) {
-        if (q.plan || q.weekly_used_pct !== null) {
-            const reset = q.weekly_reset ? ` · reset ${q.weekly_reset}` : "";
-            container.append(app.el("small", "", `${q.plan || "Plan"} · ${q.weekly_used_pct ?? "-"}% terpakai${reset}`));
-            container.append(makeQuotaBar(app.el.bind(app), q.weekly_used_pct));
-        }
-        if (q.additional_used_pct !== null || q.additional_left) {
-            const left = q.additional_left ? ` (${q.additional_left} tersisa)` : "";
-            const exp = q.additional_expiry ? ` · ${q.additional_expiry}` : "";
-            container.append(app.el("small", "", `Tambahan · ${q.additional_used_pct ?? "-"}%${left}${exp}`));
-            container.append(makeQuotaBar(app.el.bind(app), q.additional_used_pct));
-        }
+        appendWeeklyQuota(app, container, q);
+        appendAdditionalQuota(app, container, q);
         if (a.quota_snapshot?.created_at) {
             container.append(app.el("small", "muted", `Snapshot resmi: ${a.quota_snapshot.created_at.slice(0, 16).replace("T", " ")}`));
         }
@@ -34,6 +44,80 @@ function appendQuotaDetails(app, container, a) {
         container.append(app.el("small", "", `Snapshot (${ts}): ${a.quota_snapshot.report.slice(0, 220)}`));
     } else {
         container.append(app.el("small", "muted", "Belum ada snapshot kuota resmi. Klik Perbarui via Agent untuk cek."));
+    }
+}
+
+async function runAvatarFeature(app, account, box) {
+    try {
+        await app.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
+            method: "POST", body: JSON.stringify({ action: "avatar" }),
+        });
+        box.replaceChildren(
+            app.renderFeatureBoxHeader(box, `${account.name} — Avatar`),
+            app.el("p", "muted", "Permintaan terkirim. Agent memilih wajahnya sendiri, avatar berubah sesudah ia membalas. Kamu juga bisa ganti manual lewat Edit Agen."),
+        );
+    } catch (e) {
+        box.replaceChildren(app.renderFeatureBoxHeader(box, `${account.name} — Avatar`), app.el("p", "error-line", e.message));
+    }
+}
+
+async function runReferralFeature(app, account, box) {
+    try {
+        const r = await app.api(`/api/accounts/${encodeURIComponent(account.id)}/referral`, { method: "POST" });
+        const ref = r.referral || {};
+        box.replaceChildren(app.renderFeatureBoxHeader(box, `${account.name} — Kode Referral (${ref.source || "ok"})`));
+        box.append(app.el("p", "referral-code", ref.code || "-"));
+        if (ref.uses_left !== undefined && ref.uses_left !== null) box.append(app.el("small", "muted", `${ref.uses_left} sisa pakai`));
+        if (ref.reward) box.append(app.el("small", "muted", ref.reward));
+        const copy = app.el("button", "btn soft sm", "Salin Kode");
+        copy.addEventListener("click", async () => {
+            await navigator.clipboard.writeText(ref.code || "").catch(() => {});
+            copy.textContent = "Tersalin ✓";
+        });
+        box.append(copy);
+    } catch (e) {
+        box.replaceChildren(app.renderFeatureBoxHeader(box, `${account.name} — Kode Referral`), app.el("p", "muted", e.message));
+    }
+}
+
+async function runQuotaFeature(app, account, box) {
+    const list = await app.loadUsage(false);
+    const found = list.find((item) => (item.id || item.account_id) === account.id);
+    box.replaceChildren(app.renderFeatureBoxHeader(box, `${account.name} — Kuota & Pemakaian`));
+    if (found) {
+        box.append(app.el("small", "muted", `Hari ini ≈${app.fmtTokens(found.today.est_tokens)} · Total ≈${app.fmtTokens(found.total.est_tokens)} token`));
+        appendQuotaDetails(app, box, found);
+    } else {
+        box.append(app.el("p", "muted", "Data kuota belum tersedia."));
+    }
+    const acts = app.el("div", "row-gap");
+    const directBtn = app.el("button", "btn soft sm", "Coba Sync Langsung");
+    directBtn.type = "button";
+    directBtn.addEventListener("click", async () => {
+        directBtn.textContent = "Menyinkron…";
+        try {
+            await app.api(`/api/accounts/${encodeURIComponent(account.id)}/quota-sync`, { method: "POST" });
+            await app.runFeature(account, "quota", box);
+        } catch {
+            directBtn.textContent = "Endpoint belum tersedia";
+            directBtn.disabled = true;
+        }
+    });
+    const agentBtn = app.el("button", "btn primary sm", "Perbarui via Agent");
+    agentBtn.type = "button";
+    agentBtn.addEventListener("click", () => app.askAgentForQuota(account));
+    acts.append(directBtn, agentBtn);
+    box.append(acts);
+}
+
+async function runDirectFeature(app, account, action, label, box) {
+    try {
+        const r = await app.api(`/api/accounts/${encodeURIComponent(account.id)}/direct/${action}`, { method: "POST" });
+        box.replaceChildren(app.renderFeatureBoxHeader(box, `${account.name} — ${label} (langsung, 0 token)`));
+        for (const line of r.lines || []) box.append(app.el("div", "agent-feature-line", line));
+        for (const [m, e] of Object.entries(r.errors || {})) box.append(app.el("small", "error-line", `${m}: ${e}`));
+    } catch (err) {
+        box.replaceChildren(app.renderFeatureBoxHeader(box, `${account.name} — ${label}`), app.el("p", "error-line", `Gagal membaca langsung: ${err.message}`));
     }
 }
 
@@ -145,87 +229,10 @@ export function attachUsage(AppClass) {
                 this.renderFeatureBoxHeader(box, `${account.name} — ${label}`),
                 this.el("p", "muted", `Memuat ${label.toLowerCase()}…`),
             );
-
-            if (action === "avatar") {
-                try {
-                    await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
-                        method: "POST", body: JSON.stringify({ action: "avatar" }),
-                    });
-                    box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Avatar`),
-                        this.el("p", "muted", "Permintaan terkirim. Agent memilih wajahnya sendiri, avatar berubah sesudah ia membalas. Kamu juga bisa ganti manual lewat Edit Agen."));
-                } catch (e) {
-                    box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Avatar`),
-                        this.el("p", "error-line", e.message));
-                }
-                return;
-            }
-            if (action === "referral") {
-                try {
-                    const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/referral`, { method: "POST" });
-                    const ref = r.referral || {};
-                    box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Kode Referral (${ref.source || "ok"})`));
-                    const code = this.el("p", "referral-code", ref.code || "-");
-                    box.append(code);
-                    if (ref.uses_left !== undefined && ref.uses_left !== null) box.append(this.el("small", "muted", `${ref.uses_left} sisa pakai`));
-                    if (ref.reward) box.append(this.el("small", "muted", ref.reward));
-                    const copy = this.el("button", "btn soft sm", "Salin Kode");
-                    copy.addEventListener("click", async () => {
-                        await navigator.clipboard.writeText(ref.code || "").catch(() => {});
-                        copy.textContent = "Tersalin ✓";
-                    });
-                    box.append(copy);
-                } catch (e) {
-                    box.replaceChildren(
-                        this.renderFeatureBoxHeader(box, `${account.name} — Kode Referral`),
-                        this.el("p", "muted", e.message),
-                    );
-                }
-                return;
-            }
-            if (action === "quota") {
-                const list = await this.loadUsage(false);
-                const found = list.find((item) => (item.id || item.account_id) === account.id);
-                box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Kuota & Pemakaian`));
-                if (found) {
-                    box.append(this.el("small", "muted", `Hari ini ≈${this.fmtTokens(found.today.est_tokens)} · Total ≈${this.fmtTokens(found.total.est_tokens)} token`));
-                    appendQuotaDetails(this, box, found);
-                } else {
-                    box.append(this.el("p", "muted", "Data kuota belum tersedia."));
-                }
-                const acts = this.el("div", "row-gap");
-                const directBtn = this.el("button", "btn soft sm", "Coba Sync Langsung");
-                directBtn.type = "button";
-                directBtn.addEventListener("click", async () => {
-                    directBtn.textContent = "Menyinkron…";
-                    try {
-                        await this.api(`/api/accounts/${encodeURIComponent(account.id)}/quota-sync`, { method: "POST" });
-                        await this.runFeature(account, "quota", box);
-                    } catch {
-                        directBtn.textContent = "Endpoint belum tersedia";
-                        directBtn.disabled = true;
-                    }
-                });
-                const agentBtn = this.el("button", "btn primary sm", "Perbarui via Agent");
-                agentBtn.type = "button";
-                agentBtn.addEventListener("click", () => this.askAgentForQuota(account));
-                acts.append(directBtn, agentBtn);
-                box.append(acts);
-                return;
-            }
-
-            try {
-                const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/direct/${action}`, { method: "POST" });
-                box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — ${label} (langsung, 0 token)`));
-                for (const line of r.lines || []) box.append(this.el("div", "agent-feature-line", line));
-                for (const [m, e] of Object.entries(r.errors || {})) {
-                    box.append(this.el("small", "error-line", `${m}: ${e}`));
-                }
-            } catch (err) {
-                box.replaceChildren(
-                    this.renderFeatureBoxHeader(box, `${account.name} — ${label}`),
-                    this.el("p", "error-line", `Gagal membaca langsung: ${err.message}`),
-                );
-            }
+            if (action === "avatar") return runAvatarFeature(this, account, box);
+            if (action === "referral") return runReferralFeature(this, account, box);
+            if (action === "quota") return runQuotaFeature(this, account, box);
+            return runDirectFeature(this, account, action, label, box);
         },
     });
 }

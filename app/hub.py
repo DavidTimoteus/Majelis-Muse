@@ -895,6 +895,18 @@ class MuseHub:
                 self._apply_reply_markers(conn, room, member["id"], user_text, res.text, saved_media or [])
         bus.publish("usage.changed", {"room_id": room["id"], "account_id": member["id"]})
 
+    def _apply_referral_reply(self, conn, member_id: str, text: str) -> bool:
+        parsed_ref = db.parse_referral_report(text)
+        if not parsed_ref:
+            return False
+        db.set_account_referral(
+            conn, member_id,
+            code=parsed_ref["code"],
+            uses_left=parsed_ref.get("uses_left"),
+            reward=parsed_ref.get("reward", ""),
+        )
+        return True
+
     def _apply_reply_markers(
         self, conn, room: dict, member_id: str, user_text: str, text: str, saved_media: list[dict]
     ) -> None:
@@ -905,14 +917,7 @@ class MuseHub:
         if QUOTA_MARKER in user_text and text.strip():
             db.save_quota_snapshot(conn, member_id, text)
         if REFERRAL_MARKER in user_text and text.strip():
-            parsed_ref = db.parse_referral_report(text)
-            if parsed_ref:
-                db.set_account_referral(
-                    conn, member_id,
-                    code=parsed_ref["code"],
-                    uses_left=parsed_ref.get("uses_left"),
-                    reward=parsed_ref.get("reward", ""),
-                )
+            if self._apply_referral_reply(conn, member_id, text):
                 bus.publish("accounts.changed", {"account_id": member_id})
         if AVATAR_MARKER in user_text and (text.strip() or saved_media):
             if self._apply_avatar_reply(conn, member_id, text, saved_media):

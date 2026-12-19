@@ -2,6 +2,24 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
+## [6.10.0] - 2026-12-19
+
+### Activity Rail Navigation Shell, 3-Layer Referral & Selective Integration of PRs #33–#35
+- **Activity Rail & Full-Stage Views (`app/static/views.js`, `app/static/index.html`, `app/static/styles.css`):** Replaced the overloaded 468px `#agentsDrawer` with a 2-level shell: slim left Activity Rail (desktop) + 6-icon mobile bottom nav (`Chat`, `Agen`, `Kuota`, `Tim`, `Jaringan`, `Aman`), dedicated full-stage views, master-detail `Agen` workspace (4 tabs: `Profil`, `Kuota & Referral`, `Jaringan`, `Izin & Alat`), and focused `#agentsDrawer` strictly for Add/Edit Agent.
+- **Fixed Hidden Proxy/WireGuard Tab Bug (`app/static/index.html`, `app/static/app.js`):** Moved `Pool Proxy HTTP / SOCKS5` and `Native WireGuard VPN Bridge` out of the `Organisasi` tab into their own `Jaringan` view; removed fragile `setupDrawerTabs()`.
+- **Command Palette `Ctrl+K` & Toast Feedback (`app/static/palette.js`, `app/static/app.js`):** Added instant keyboard jump to rooms, agents, referral codes, views, and quick actions, plus non-blocking `#studioToast` feedback across full-stage pages.
+- **3-Layer Referral & Read-Only Probe (`app/db.py`, `app/hub.py`, `app/muse_client.py`, `app/routes_workspace.py`):** Added additive + schema columns (`referral_code`, `referral_uses_left`, `referral_reward`, `referral_updated_at`), `set_account_referral()` / `parse_referral_report()` (supporting `CODE:`, `REFERRAL:`, `INVITE_CODE:`, `REFERRAL_CODE:` with placeholder rejection), `REFERRAL_MARKER = "[MAJELIS-REFERRAL]"` agent fallback, `PUT /api/accounts/{id}/referral` manual save/clear, `GET /api/accounts/{id}/referral/probe` read-only HTTP status diagnostics (no leaked cookies/bodies), region-matched `Accept-Language`, and expanded `REFERRAL_CANDIDATE_PATHS` (26 paths from PR #33, skipping false-positive HTML regex and silent auto-prompting).
+- **Fixed `usage_summary()` Lookup Bug (`app/db.py`, `app/static/usage.js`):** Emitted both `id` and `account_id` plus referral metadata so mini quota bars and detail views match reliably.
+- **Selective Typography & GPU-Only Motion (`app/static/styles.css`, `app/static/sw.js`):** Adopted `text-rendering: optimizeLegibility`, `orbDrift` ambient motion, `popIn` modal reveal, avatar hover spring, and smooth quota bar width transitions while avoiding wildcard `*` transitions, gradient shimmer, and list-item flicker. Bumped SW cache to `majelis-shell-v9`.
+- **Tests (`tests/test_referral_v69.py`):** Added regression coverage for DB migration, manual referral save/clear, agent marker parsing (including placeholder rejection), sanitized endpoint probe, Activity Rail DOM separation, and zero `innerHTML` across all 6 JS modules.
+
+## [6.9.0] - 2026-12-19
+
+### Referral Muncul, Design Premium, Motion (PR #33–#35)
+- Probe referral 21 jalur + halaman invite, kode tersimpan per akun, fallback agent otomatis.
+- Tipografi Inter/system, hierarki, kartu/tombol polish.
+- Motion: ambient drift, rise-in, modal spring, gradient shimmer, transisi tema, reduced-motion.
+
 ## [6.8.0] - 2026-12-19
 
 ### Audit Fixes for PRs #30–#32 (Referral, Remember Device, Avatar & Ruang Koordinasi)
