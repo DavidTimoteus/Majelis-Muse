@@ -548,10 +548,11 @@ class ReferralRememberAuditTests(unittest.TestCase):
 
 class AvatarChoiceAuditTests(unittest.TestCase):
     def test_set_avatar_valid_only(self):
-        from app import db
-        with db.get_db() as conn:
-            acct = db.upsert_account(conn, account_id=None, name="AvatarTest",
-                                     ciphertext=b"x", avatar_style="cat")
-            self.assertTrue(db.set_avatar(conn, acct["id"], "dragon"))
-            self.assertFalse(db.set_avatar(conn, acct["id"], "hacker"))
-            self.assertEqual(db.get_account(conn, acct["id"])["avatar_style"], "dragon")
+        with tempfile.TemporaryDirectory() as td, patch.object(db, "DB_FILE", Path(td) / "av.db"):
+            db.init_db()
+            with db.get_db() as conn:
+                acct = db.upsert_account(conn, account_id=None, name="AvatarTest",
+                                         ciphertext=b"x", avatar_style="cat")
+                self.assertTrue(db.set_avatar(conn, acct, "dragon"))
+                self.assertFalse(db.set_avatar(conn, acct, "hacker"))
+                self.assertEqual(db.get_account(conn, acct)["avatar_style"], "dragon")
