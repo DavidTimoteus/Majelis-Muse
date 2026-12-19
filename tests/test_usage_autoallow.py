@@ -556,3 +556,15 @@ class AvatarChoiceAuditTests(unittest.TestCase):
                 self.assertTrue(db.set_avatar(conn, acct, "dragon"))
                 self.assertFalse(db.set_avatar(conn, acct, "hacker"))
                 self.assertEqual(db.get_account(conn, acct)["avatar_style"], "dragon")
+
+
+class CoordinationAuditTests(unittest.TestCase):
+    def test_coordination_endpoint(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(db, "DB_FILE", Path(td) / "co.db"):
+            db.init_db()
+            with TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
+                r = client.get("/api/coordination")
+                self.assertEqual(r.status_code, 200)
+                body = r.json()
+                for key in ("rooms", "open_tasks", "pending_decisions", "dashboard"):
+                    self.assertIn(key, body)

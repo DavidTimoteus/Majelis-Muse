@@ -515,6 +515,28 @@ def set_avatar_image(account_id: str, payload: AvatarImageIn) -> dict:
     return {"ok": True}
 
 
+@router.get("/api/coordination")
+def coordination() -> dict:
+    """One workspace view: who coordinates where, open work, pending decisions."""
+    with db.get_db() as conn:
+        rooms = db.list_rooms(conn)
+        tasks = [dict(r) for r in conn.execute(
+            "SELECT t.id, t.room_id, t.title, t.status, t.code, a.name AS assignee "
+            "FROM workspace_tasks t LEFT JOIN accounts a ON a.id = t.assignee_id "
+            "WHERE t.status NOT IN ('done') ORDER BY t.updated_at DESC LIMIT 50").fetchall()]
+        decisions = [dict(r) for r in conn.execute(
+            "SELECT id, room_id, title, status FROM room_decisions "
+            "WHERE status = 'proposed' ORDER BY created_at DESC LIMIT 20").fetchall()]
+        return {
+            "rooms": [{"id": r["id"], "name": r["name"], "kind": r["kind"],
+                       "auto_mode": r.get("auto_mode"), "auto_allow": bool(r.get("auto_allow")),
+                       "members": [m["name"] for m in r.get("members", [])]} for r in rooms],
+            "open_tasks": tasks,
+            "pending_decisions": decisions,
+            "dashboard": db.dashboard_summary(conn),
+        }
+
+
 @router.get("/api/skills/templates")
 def skill_templates() -> dict:
     with db.get_db() as conn:
