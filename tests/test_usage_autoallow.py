@@ -550,9 +550,8 @@ class AvatarChoiceAuditTests(unittest.TestCase):
     def test_set_avatar_valid_only(self):
         from app import db
         with db.get_db() as conn:
-            acct = db.upsert_account(conn, name="AvatarTest", kind="muse", desk_role="",
-                                     role_prompt="", avatar_style="cat", vm_id="",
-                                     proxy_url="", encrypted_secret=b"x", hint="")
+            acct = db.upsert_account(conn, account_id=None, name="AvatarTest",
+                                     ciphertext=b"x", avatar_style="cat")
             self.assertTrue(db.set_avatar(conn, acct["id"], "dragon"))
             self.assertFalse(db.set_avatar(conn, acct["id"], "hacker"))
             self.assertEqual(db.get_account(conn, acct["id"])["avatar_style"], "dragon")

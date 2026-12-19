@@ -66,7 +66,8 @@ def _ensure_columns(conn) -> None:
         "accounts": {"org_role": "TEXT NOT NULL DEFAULT 'karyawan'",
                      "fail_count": "INTEGER NOT NULL DEFAULT 0",
                      "cooldown_until": "TEXT NOT NULL DEFAULT ''",
-                     "latency_ms": "INTEGER NOT NULL DEFAULT 0"},
+                     "latency_ms": "INTEGER NOT NULL DEFAULT 0",
+                     "auto_allow": "INTEGER NOT NULL DEFAULT 0"},
         "workspace_tasks": {"code": "TEXT NOT NULL DEFAULT ''",
                             "expected_output": "TEXT NOT NULL DEFAULT ''",
                             "result_full": "TEXT NOT NULL DEFAULT ''",
@@ -105,6 +106,7 @@ def init_db() -> None:
                 fail_count INTEGER NOT NULL DEFAULT 0,
                 cooldown_until TEXT NOT NULL DEFAULT '',
                 latency_ms INTEGER NOT NULL DEFAULT 0,
+                auto_allow INTEGER NOT NULL DEFAULT 0,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 encrypted_secret BLOB NOT NULL,
                 hint TEXT NOT NULL DEFAULT '',
@@ -365,7 +367,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
         if include_secret
         else "id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, "
              "last_exit_ip, last_exit_country, "
-             "enabled, hint, status, org_role, latency_ms, last_error, last_checked_at, color, created_at, updated_at"
+             "enabled, hint, status, org_role, auto_allow, latency_ms, last_error, last_checked_at, color, created_at, updated_at"
     )
     rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
     out = [dict(r) for r in rows]
@@ -472,7 +474,7 @@ def list_rooms(conn: sqlite3.Connection) -> list[dict]:
     for row in conn.execute(
         """
         SELECT rm.room_id, a.id, a.name, a.kind, a.desk_role, a.role_prompt, a.avatar_style,
-               a.vm_id, a.proxy_url, a.enabled, a.status, a.org_role, a.color, rm.sort_order, rm.muse_session_id
+               a.vm_id, a.proxy_url, a.enabled, a.status, a.org_role, a.auto_allow, a.color, rm.sort_order, rm.muse_session_id
         FROM room_members rm JOIN accounts a ON a.id = rm.account_id
         WHERE a.kind = 'muse' ORDER BY rm.sort_order ASC, a.name ASC
         """
@@ -1083,6 +1085,11 @@ def set_avatar(conn: sqlite3.Connection, account_id: str, style: str) -> bool:
         return False
     return conn.execute("UPDATE accounts SET avatar_style = ?, updated_at = ? WHERE id = ?",
                         (style, now_iso(), account_id)).rowcount > 0
+
+
+def set_account_auto_allow(conn: sqlite3.Connection, account_id: str, on: bool) -> bool:
+    return conn.execute("UPDATE accounts SET auto_allow = ?, updated_at = ? WHERE id = ?",
+                        (1 if on else 0, now_iso(), account_id)).rowcount > 0
 
 
 def set_org_role(conn: sqlite3.Connection, account_id: str, org_role: str) -> bool:

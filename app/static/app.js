@@ -732,6 +732,29 @@ class MuseStudioApp {
                 });
                 featRow.append(b);
             }
+            const aaBtn = this.el("button", "btn soft sm", a.auto_allow ? "Auto-Approve: ON" : "Auto-Approve: OFF");
+            aaBtn.type = "button";
+            aaBtn.title = "Auto-approve tindakan rutin akun ini saja (bayar/kirim/hapus tetap ditolak)";
+            aaBtn.addEventListener("click", async () => {
+                await this.api(`/api/accounts/${encodeURIComponent(a.id)}/auto-allow`, {
+                    method: "POST", body: JSON.stringify({ on: !a.auto_allow }),
+                }).catch((e) => this.setDrawerStatus(e.message, true));
+                await this.loadAccounts();
+            });
+            const credBtn = this.el("button", "btn soft sm", "Kotak Kredensial");
+            credBtn.type = "button";
+            credBtn.title = "Minta akun ini membuka kotak keamanan kredensial untuk connector pilihan";
+            credBtn.addEventListener("click", async () => {
+                const connector = window.prompt("Connector untuk kotak kredensial akun ini (mis. Gmail, GitHub, Todoist):", "");
+                if (!connector) return;
+                try {
+                    await this.api(`/api/accounts/${encodeURIComponent(a.id)}/credential-box`, {
+                        method: "POST", body: JSON.stringify({ connector }),
+                    });
+                    this.setDrawerStatus(`Permintaan kotak kredensial ${connector} terkirim ke ${a.name}. Kotaknya dibuka agent itu sendiri.`);
+                } catch (e) { this.setDrawerStatus(e.message, true); }
+            });
+            featRow.append(aaBtn, credBtn);
             const topRow = this.el("div", "agent-card-top");
             topRow.append(left, acts);
             card.append(topRow, featRow, featOut);

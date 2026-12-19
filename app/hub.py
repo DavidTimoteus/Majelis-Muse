@@ -848,7 +848,7 @@ class MuseHub:
                                    rec.get("summary", ""), rec.get("decision", "allow_once"))
 
     def _spawn_auto_allow(self, room: dict, member: dict, client: Any) -> asyncio.Task | None:
-        if not (room.get("auto_allow") and hasattr(client, "approve_pending")):
+        if not ((room.get("auto_allow") or member.get("auto_allow")) and hasattr(client, "approve_pending")):
             return None
 
         async def _auto_allow() -> None:
