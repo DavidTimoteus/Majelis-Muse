@@ -497,6 +497,24 @@ async def credential_box(account_id: str, payload: CredentialBoxIn) -> dict:
     return {"ok": True, "room_id": room["id"], "message_id": msg["id"]}
 
 
+class AvatarImageIn(BaseModel):
+    data_url: str = Field(default="", max_length=900_000)
+
+
+@router.post("/api/accounts/{account_id}/avatar-image")
+def set_avatar_image(account_id: str, payload: AvatarImageIn) -> dict:
+    url = payload.data_url.strip()
+    if url and not url.startswith(("data:image/png;base64,", "data:image/jpeg;base64,",
+                                    "data:image/webp;base64,", "data:image/gif;base64,")):
+        raise HTTPException(status_code=422, detail="Avatar harus gambar PNG/JPG/WebP/GIF.")
+    with db.get_db() as conn:
+        ok = db.set_avatar_image(conn, account_id, url)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+    bus.publish("accounts.changed", {"account_id": account_id})
+    return {"ok": True}
+
+
 @router.get("/api/skills/templates")
 def skill_templates() -> dict:
     with db.get_db() as conn:

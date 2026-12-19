@@ -207,9 +207,10 @@ FEATURE_PROMPTS = {
     "goals": "Daftar goal dan pekerjaan aktifmu saat ini beserta status dan langkah berikutnya. Ringkas, berbasis data nyata.",
     "schedules": "Daftar jadwal/cron/pengingat aktifmu beserta kapan jalan berikutnya. Ringkas, berbasis data nyata.",
     "avatar": (
-        AVATAR_MARKER + " Pemilik memintamu memilih wajah avatarmu sendiri di studio Majelis. "
-        "Pilih SATU yang paling cocok dengan kepribadianmu dari: cat, fox, owl, bot, bear, bunny, panda, dog, frog, dragon. "
-        "Balas PERSIS format ini:\nAVATAR: <pilihan>\nALASAN: <satu kalimat singkat>"
+        AVATAR_MARKER + " Pemilik memintamu mengganti wajah avatarmu sendiri, seperti avatar Muse-mu. "
+        "Buat/generate gambar avatar barumu sesuai kepribadianmu (atau referensi foto yang pemilik lampirkan di ruang ini), "
+        "lalu lampirkan gambarnya di balasan. Selain itu pilih SATU maskot cadangan dari: cat, fox, owl, bot, bear, bunny, panda, dog, frog, dragon. "
+        "Balas format ini:\nAVATAR: <pilihan>\nALASAN: <satu kalimat singkat>"
     ),
     "health": "Cek kesehatan VM-mu ringkas: CPU, RAM, disk, uptime, dan masalah yang perlu perhatian pemilik.",
 }

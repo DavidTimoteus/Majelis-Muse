@@ -101,6 +101,19 @@ class MuseStudioApp {
         this.renderMascotPicker();
     }
 
+    avatarNode(account, idx, size) {
+        if (account?.avatar_image) {
+            const img = document.createElement("img");
+            img.src = account.avatar_image;
+            img.alt = account.name || "avatar";
+            img.className = "avatar-img";
+            img.width = size; img.height = size;
+            return img;
+        }
+        return createMascotSVG(account?.avatar_style || "cat", account?.color || this.themeColor(idx),
+                               account?.status === "error" ? "error" : "idle", size);
+    }
+
     renderWelcomeMascots() {
         const holder = document.getElementById("welcomeMascots");
         if (!holder) return;
@@ -562,7 +575,7 @@ class MuseStudioApp {
             const btn = this.el("button", "mini-agent");
             btn.type = "button";
             btn.setAttribute("aria-label", `Buka meja 1-on-1 dengan ${a.name}`);
-            btn.append(createMascotSVG(a.avatar_style || "cat", a.color || this.themeColor(idx), a.status === "error" ? "error" : "idle", 28));
+            btn.append(this.avatarNode(a, idx, 28));
             const meta = this.el("div", "mini-agent-meta");
             meta.append(this.el("strong", "", a.name), this.el("small", "", a.desk_role || "Agen Muse"));
             const u = this.usageById?.[a.id];
@@ -699,7 +712,7 @@ class MuseStudioApp {
         this.accounts.forEach((a, idx) => {
             const card = this.el("div", "agent-card");
             const left = this.el("div", "agent-card-left");
-            left.append(createMascotSVG(a.avatar_style || "cat", a.color || this.themeColor(idx), a.status === "error" ? "error" : "idle", 42));
+            left.append(this.avatarNode(a, idx, 42));
             const info = this.el("div");
             info.append(this.el("strong", "", a.name));
             const vmTag = a.vm_id ? `VM ${a.vm_id.slice(0, 8)}` : "VM siap";
@@ -760,7 +773,27 @@ class MuseStudioApp {
                     this.setDrawerStatus(`Permintaan kotak kredensial ${connector} terkirim ke ${a.name}. Kotaknya dibuka agent itu sendiri.`);
                 } catch (e) { this.setDrawerStatus(e.message, true); }
             });
-            featRow.append(aaBtn, credBtn);
+            const upBtn = this.el("button", "btn soft sm", "Foto Avatar");
+            upBtn.type = "button";
+            upBtn.title = "Pasang foto/gambar referensi sebagai wajah avatar akun ini";
+            upBtn.addEventListener("click", () => {
+                const input = document.createElement("input");
+                input.type = "file"; input.accept = "image/png,image/jpeg,image/webp,image/gif";
+                input.addEventListener("change", async () => {
+                    const file = input.files?.[0];
+                    if (!file) return;
+                    if (file.size > 650_000) { this.setDrawerStatus("Foto avatar maks 650 KB.", true); return; }
+                    const dataUrl = await new Promise((res) => {
+                        const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(file);
+                    });
+                    await this.api(`/api/accounts/${encodeURIComponent(a.id)}/avatar-image`, {
+                        method: "POST", body: JSON.stringify({ data_url: dataUrl }),
+                    }).catch((e) => this.setDrawerStatus(e.message, true));
+                    await this.loadAccounts();
+                });
+                input.click();
+            });
+            featRow.append(aaBtn, credBtn, upBtn);
             const topRow = this.el("div", "agent-card-top");
             topRow.append(left, acts);
             card.append(topRow, featRow, featOut);
@@ -1765,7 +1798,7 @@ class MuseStudioApp {
         if (isUser) av.textContent = "K";
         else {
             const acct = byId[m.sender_id];
-            av.append(createMascotSVG(acct?.avatar_style || "cat", acct?.color || this.themeColor(0), "idle", 30));
+            av.append(this.avatarNode(acct, 0, 30));
         }
 
         const bubble = this.el("div", "msg-bubble");
