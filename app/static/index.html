@@ -24,7 +24,7 @@
                 <div class="brand-badge" aria-hidden="true">M</div>
                 <div>
                     <strong>Majelis Muse</strong>
-                    <small class="mono">STUDIO v6.7</small>
+                    <small class="mono">STUDIO v6.8</small>
                 </div>
             </div>
             <div class="rail-actions">
@@ -264,13 +264,19 @@
             <button type="button" class="tab-pill" data-drawer-tab="keamanan">Keamanan</button>
             <button type="button" class="tab-pill" data-drawer-tab="semua">Semua</button>
         </div>
+        <div class="row-between agent-bulk-bar">
+            <span class="org-group-label mono">AUTO-APPROVE SEMUA AGEN</span>
+            <div class="row-gap">
+                <button id="autoApproveAllOnBtn" class="btn soft sm" type="button">Aktifkan Semua</button>
+                <button id="autoApproveAllOffBtn" class="btn danger sm" type="button">Matikan Semua</button>
+            </div>
+        </div>
         <div id="agentCards" class="agent-cards"></div>
 
         <div class="drawer-divider"></div>
         <div class="row-between">
             <h3 class="sub-heading">Token per Akun (estimasi)</h3>
             <button id="refreshUsageBtn" class="text-action" type="button">Muat Ulang</button>
-            <button id="autoApproveAllBtn" class="text-action" type="button">Auto-Approve Semua Akun</button>
         </div>
         <p class="muted">Estimasi lokal dari lalu lintas Majelis. Kuota resmi Muse dilaporkan terhadap jatah langganan — pakai tombol Kuota per agen untuk snapshot resminya.</p>
         <div id="usagePanel" class="agent-cards"></div>
@@ -278,7 +284,7 @@
         <div class="drawer-divider"></div>
         <h3 class="sub-heading">Organisasi AI</h3>
         <span class="org-group-label mono">OPERASIONAL</span>
-        <div class="org-grid">
+        <div class="org-grid cols-2">
             <button id="dashboardBtn" class="btn soft sm" type="button">Dashboard</button>
             <button id="coordinationBtn" class="btn soft sm" type="button">Ruang Koordinasi</button>
             <button id="employeesBtn" class="btn soft sm" type="button">Karyawan</button>

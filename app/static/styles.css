@@ -497,7 +497,7 @@ label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
 .agent-feature-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .agent-feature-line { font-size: 12px; line-height: 1.45; color: var(--text); word-break: break-word; }
 
-.mascot-picker { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+.mascot-picker { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
 .mascot-opt {
     display: flex; flex-direction: column; align-items: center; gap: 3px;
     padding: 6px 4px; border-radius: 12px; border: 1px solid var(--line);
@@ -506,7 +506,10 @@ label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
 .mascot-opt.selected { border-color: var(--accent); background: var(--accent-soft); color: var(--text); font-weight: 700; }
 
 .org-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.org-grid.cols-2 { grid-template-columns: repeat(2, 1fr); }
 .org-grid .btn { width: 100%; white-space: nowrap; }
+.agent-bulk-bar { padding: 4px 2px 0; flex-wrap: wrap; }
+.agent-sec-row { padding-top: 6px; border-top: 1px dashed var(--line); }
 .usage-bar { display: inline-block; width: 10px; background: var(--accent); border-radius: 2px; vertical-align: bottom; }
 .quota-track { height: 7px; border-radius: 99px; background: var(--bg-deep); overflow: hidden; margin: 4px 0 6px; }
 .quota-fill { height: 100%; background: var(--cobalt); border-radius: 99px; }
@@ -615,3 +618,5 @@ label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
 
 .coord-form { display: grid; gap: 8px; margin-top: 10px; }
 .coord-members { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.cred-inline-form { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+.cred-inline-form input { flex: 1 1 150px; min-width: 0; }

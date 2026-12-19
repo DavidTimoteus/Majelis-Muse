@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final, Iterator
 
+from app.avatar_utils import public_avatar_url
 from app.proxy_utils import mask_proxy_url
 
 DB_FILE: Final[Path] = Path(__file__).parent.parent / "data" / "musehub.db"
@@ -61,14 +62,14 @@ def _ensure_columns(conn) -> None:
     wanted = {
         "rooms": {"synthesizer_id": "TEXT NOT NULL DEFAULT ''",
                   "majelis_budget": "INTEGER NOT NULL DEFAULT 0",
-                  "auto_allow": "INTEGER NOT NULL DEFAULT 0",
-                     "avatar_image": "TEXT NOT NULL DEFAULT ''"},
+                  "auto_allow": "INTEGER NOT NULL DEFAULT 0"},
         "room_decisions": {"dissent": "TEXT NOT NULL DEFAULT ''"},
         "accounts": {"org_role": "TEXT NOT NULL DEFAULT 'karyawan'",
                      "fail_count": "INTEGER NOT NULL DEFAULT 0",
                      "cooldown_until": "TEXT NOT NULL DEFAULT ''",
                      "latency_ms": "INTEGER NOT NULL DEFAULT 0",
-                     "auto_allow": "INTEGER NOT NULL DEFAULT 0"},
+                     "auto_allow": "INTEGER NOT NULL DEFAULT 0",
+                     "avatar_image": "TEXT NOT NULL DEFAULT ''"},
         "workspace_tasks": {"code": "TEXT NOT NULL DEFAULT ''",
                             "expected_output": "TEXT NOT NULL DEFAULT ''",
                             "result_full": "TEXT NOT NULL DEFAULT ''",
@@ -376,6 +377,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
     if not include_secret:
         for item in out:
             item["proxy_url"] = mask_proxy_url(item.get("proxy_url"))
+            item["avatar_image"] = public_avatar_url(item["id"], item.get("avatar_image"))
     return out
 
 
@@ -483,6 +485,7 @@ def list_rooms(conn: sqlite3.Connection) -> list[dict]:
     ):
         d = dict(row)
         d["proxy_url"] = mask_proxy_url(d.get("proxy_url"))
+        d["avatar_image"] = public_avatar_url(d["id"], d.get("avatar_image"))
         members.setdefault(d.pop("room_id"), []).append(d)
     last_by_room: dict[str, dict] = {}
     for row in conn.execute(
@@ -512,13 +515,20 @@ def get_room_members(conn: sqlite3.Connection, room_id: str) -> list[dict]:
     rows = conn.execute(
         """
         SELECT a.id, a.name, a.kind, a.desk_role, a.role_prompt, a.avatar_style,
-               a.vm_id, a.proxy_url, a.enabled, a.status, a.color, rm.sort_order, rm.muse_session_id
+               a.vm_id, a.proxy_url, a.enabled, a.status, a.org_role, a.auto_allow, a.avatar_image,
+               a.color, rm.sort_order, rm.muse_session_id
         FROM room_members rm JOIN accounts a ON a.id = rm.account_id
         WHERE rm.room_id = ? AND a.kind = 'muse' ORDER BY rm.sort_order ASC, a.name ASC
         """,
         (room_id,),
     ).fetchall()
-    return [dict(r) for r in rows]
+    out: list[dict] = []
+    for r in rows:
+        d = dict(r)
+        d["proxy_url"] = mask_proxy_url(d.get("proxy_url"))
+        d["avatar_image"] = public_avatar_url(d["id"], d.get("avatar_image"))
+        out.append(d)
+    return out
 
 
 def find_direct_room(conn: sqlite3.Connection, account_id: str) -> dict | None:

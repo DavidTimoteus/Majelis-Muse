@@ -121,7 +121,7 @@ def build_prompt(
     if brief:
         parts.append(f"[Brief / Tujuan Workspace]\n{brief}")
 
-    if room.get("auto_allow"):
+    if room.get("auto_allow") or member.get("auto_allow"):
         parts.append(
             "[Auto-Allow pemilik aktif]\nPemilik sudah menyetujui di muka tindakan rutin yang bisa dibalik: "
             "membaca/menulis file di VM-mu, menjalankan perintah dan tes, membuat draf, dan melanjutkan tugas "
@@ -453,8 +453,11 @@ class MuseHub:
         try:
             cookies = self.secrets.decrypt(bytes(acct["encrypted_secret"]),
                                            f"acct:{account_id}".encode("utf-8"))
-            return await asyncio.to_thread(fetch_referral_direct, cookies,
-                                           proxy_url=self.resolve_proxy(acct))
+            return await asyncio.to_thread(
+                fetch_referral_direct, cookies,
+                proxy_url=self.resolve_proxy(acct),
+                on_cookie_refresh=self._make_cookie_saver(account_id),
+            )
         except Exception:
             return None
 
@@ -800,24 +803,54 @@ class MuseHub:
             )
         return alt, alt_client, res
 
+    def _apply_avatar_reply(
+        self, conn, account_id: str, text: str, saved_media: list[dict]
+    ) -> bool:
+        updated = False
+        m = re.search(r"AVATAR[*`\s]*:\s*[*`\s]*([a-z]+)", text, re.I)
+        if m and db.set_avatar(conn, account_id, m.group(1).lower()):
+            updated = True
+        if saved_media and self.attachment_store:
+            from app.avatar_utils import MAX_AVATAR_BYTES, save_avatar_bytes
+            for att in saved_media:
+                mime = str(att.get("mime_type") or "")
+                if not mime.startswith("image/"):
+                    continue
+                try:
+                    raw = self.attachment_store.resolve_path(att["storage_rel"]).read_bytes()
+                    if len(raw) <= MAX_AVATAR_BYTES:
+                        url = save_avatar_bytes(db.DB_FILE.parent / "avatars", account_id, raw)
+                        db.set_avatar_image(conn, account_id, url)
+                        updated = True
+                        break
+                except Exception:
+                    continue
+        return updated
+
     def _record_reply_telemetry(
-        self, room: dict, member: dict, user_text: str, prompt: str, res: ReplyResult
+        self, room: dict, member: dict, user_text: str, prompt: str, res: ReplyResult,
+        saved_media: list[dict] | None = None,
     ) -> None:
         from app.muse_client import classify_error as _classify
         with db.get_db() as conn:
             db.record_usage(conn, member["id"], room["id"], len(prompt), len(res.text or ""), ok=res.ok)
             db.note_account_result(conn, member["id"], res.ok, "" if res.ok else _classify(res.error))
-            if res.ok and room.get("kind") == "direct" and res.text.strip():
-                done_task = db.attach_delegation_result(conn, member["id"], res.text)
-                if done_task:
-                    bus.publish("tasks.changed", {"room_id": done_task["room_id"]})
-            if res.ok and QUOTA_MARKER in user_text and res.text.strip():
-                db.save_quota_snapshot(conn, member["id"], res.text)
-            if res.ok and AVATAR_MARKER in user_text and res.text.strip():
-                m = re.search(r"AVATAR:\s*([a-z]+)", res.text, re.I)
-                if m and db.set_avatar(conn, member["id"], m.group(1).lower()):
-                    bus.publish("accounts.changed", {"account_id": member["id"]})
+            if res.ok:
+                self._apply_reply_markers(conn, room, member["id"], user_text, res.text, saved_media or [])
         bus.publish("usage.changed", {"room_id": room["id"], "account_id": member["id"]})
+
+    def _apply_reply_markers(
+        self, conn, room: dict, member_id: str, user_text: str, text: str, saved_media: list[dict]
+    ) -> None:
+        if room.get("kind") == "direct" and text.strip():
+            done_task = db.attach_delegation_result(conn, member_id, text)
+            if done_task:
+                bus.publish("tasks.changed", {"room_id": done_task["room_id"]})
+        if QUOTA_MARKER in user_text and text.strip():
+            db.save_quota_snapshot(conn, member_id, text)
+        if AVATAR_MARKER in user_text and (text.strip() or saved_media):
+            if self._apply_avatar_reply(conn, member_id, text, saved_media):
+                bus.publish("accounts.changed", {"account_id": member_id})
 
     def _record_majelis_synthesis(self, room: dict, member: dict, text: str) -> None:
         parsed = parse_synthesis(text)
@@ -934,7 +967,7 @@ class MuseHub:
 
         saved_media = await self._download_reply_media(room_id, placeholder["id"], active_client, res)
         updated = self._finalize_reply_message(room_id, active_member, placeholder["id"], res, saved_media)
-        self._record_reply_telemetry(room, active_member, user_text, prompt, res)
+        self._record_reply_telemetry(room, active_member, user_text, prompt, res, saved_media)
         if mode == "majelis" and round_idx == 3 and res.ok and res.text.strip():
             self._record_majelis_synthesis(room, active_member, res.text)
         bus.publish("message.updated", {"room_id": room_id, "message": updated})

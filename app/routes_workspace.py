@@ -6,11 +6,17 @@ import time
 from typing import Callable
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from app import db
 from app.auditlog import log_event
+from app.avatar_utils import (
+    decode_avatar_data_url,
+    delete_avatar_files,
+    find_avatar_file,
+    save_avatar_bytes,
+)
 from app.events import bus
 from app.hub import FEATURE_PROMPTS, QueueFullError, format_room_markdown
 from app.security import (
@@ -138,8 +144,9 @@ def auth_setup(payload: AuthPasswordIn, response: Response) -> dict:
         db.kv_set(conn, AUTH_KV_KEY, hash_password(pw))
     invalidate_lock_cache()
     rotate_signing_secret()  # old sessions die when the password changes
-    response.set_cookie(COOKIE_NAME, make_session_cookie(), httponly=True, samesite="strict", max_age=SESSION_TTL_SECONDS)
-    return {"ok": True, "enabled": True}
+    ttl = 30 * 24 * 3600 if payload.remember_device else SESSION_TTL_SECONDS
+    response.set_cookie(COOKIE_NAME, make_session_cookie(ttl), httponly=True, samesite="strict", max_age=ttl)
+    return {"ok": True, "enabled": True, "remember_device": payload.remember_device}
 
 
 @router.post("/api/auth/login")
@@ -446,37 +453,50 @@ class AutoAllowIn(BaseModel):
     on: bool = True
 
 
-@router.post("/api/accounts/{account_id}/auto-allow")
-def set_account_auto_allow(account_id: str, payload: AutoAllowIn) -> dict:
-    with db.get_db() as conn:
-        ok = db.set_account_auto_allow(conn, account_id, payload.on)
-    if not ok:
-        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
-    bus.publish("accounts.changed", {"account_id": account_id})
-    return {"ok": True, "auto_allow": payload.on}
-
-
 @router.post("/api/accounts/auto-allow-all")
 def set_all_auto_allow(payload: AutoAllowIn) -> dict:
     with db.get_db() as conn:
         ids = [a["id"] for a in db.list_accounts(conn)]
         for aid in ids:
             db.set_account_auto_allow(conn, aid, payload.on)
+    log_event("account.auto_allow_all", status="on" if payload.on else "off")
     bus.publish("accounts.changed", {})
     return {"ok": True, "auto_allow": payload.on, "accounts": len(ids)}
+
+
+@router.post("/api/accounts/{account_id}/auto-allow")
+def set_account_auto_allow(account_id: str, payload: AutoAllowIn) -> dict:
+    with db.get_db() as conn:
+        ok = db.set_account_auto_allow(conn, account_id, payload.on)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+    log_event("account.auto_allow", account_id=account_id, status="on" if payload.on else "off")
+    bus.publish("accounts.changed", {"account_id": account_id})
+    return {"ok": True, "auto_allow": payload.on}
 
 
 class CredentialBoxIn(BaseModel):
     connector: str = Field(min_length=1, max_length=80)
 
 
+def _clean_connector_name(raw: str) -> str:
+    import re as _re
+    if any(ord(c) < 32 or ord(c) == 127 for c in (raw or "")):
+        raise HTTPException(status_code=422, detail="Nama connector tidak boleh mengandung karakter kontrol atau baris baru.")
+    cleaned = " ".join((raw or "").split())
+    if not cleaned or not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._\-+/]{0,31}(?: [A-Za-z0-9._\-+/]{1,31}){0,2}", cleaned):
+        raise HTTPException(status_code=422, detail="Nama connector hanya boleh huruf, angka, spasi (maks 3 kata), atau ._-+/ (maks 64 karakter).")
+    return cleaned
+
+
 @router.post("/api/accounts/{account_id}/credential-box")
 async def credential_box(account_id: str, payload: CredentialBoxIn) -> dict:
     """Ask that account's Muse to open its secure credential box for a connector."""
     assert _hub_getter is not None
+    connector = _clean_connector_name(payload.connector)
     prompt = (
         f"[MAJELIS-CREDENTIAL] Pemilik meminta kotak keamanan kredensial untuk connector "
-        f"'{payload.connector}' di akunmu. Buka kotak kredensial aman resmi Muse untuk "
+        f"'{connector}' di akunmu. Buka kotak kredensial aman resmi Muse untuk "
         f"connector itu sekarang (secure entry, bukan chat), supaya pemilik bisa mengisi "
         f"sendiri. Jangan pernah meminta password/API key lewat chat. Sesudah kotak dibuka, "
         f"laporkan singkat statusnya."
@@ -493,26 +513,53 @@ async def credential_box(account_id: str, payload: CredentialBoxIn) -> dict:
         msg = _hub_getter().submit_user_message(room["id"], prompt)
     except QueueFullError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
-    log_event("account.credential_box", account_id=account_id, status=payload.connector[:40])
+    log_event("account.credential_box", account_id=account_id, status=connector[:40])
     return {"ok": True, "room_id": room["id"], "message_id": msg["id"]}
 
 
 class AvatarImageIn(BaseModel):
-    data_url: str = Field(default="", max_length=900_000)
+    data_url: str = Field(default="", max_length=950_000)
 
 
 @router.post("/api/accounts/{account_id}/avatar-image")
 def set_avatar_image(account_id: str, payload: AvatarImageIn) -> dict:
     url = payload.data_url.strip()
-    if url and not url.startswith(("data:image/png;base64,", "data:image/jpeg;base64,",
-                                    "data:image/webp;base64,", "data:image/gif;base64,")):
-        raise HTTPException(status_code=422, detail="Avatar harus gambar PNG/JPG/WebP/GIF.")
+    avatar_dir = db.DB_FILE.parent / "avatars"
     with db.get_db() as conn:
-        ok = db.set_avatar_image(conn, account_id, url)
-    if not ok:
-        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+        if not db.get_account(conn, account_id):
+            raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+        if not url:
+            delete_avatar_files(avatar_dir, account_id)
+            db.set_avatar_image(conn, account_id, "")
+            stored_url = ""
+        else:
+            try:
+                raw, _ext, _mime = decode_avatar_data_url(url)
+                stored_url = save_avatar_bytes(avatar_dir, account_id, raw)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            db.set_avatar_image(conn, account_id, stored_url)
     bus.publish("accounts.changed", {"account_id": account_id})
-    return {"ok": True}
+    return {"ok": True, "avatar_image": stored_url}
+
+
+@router.get("/api/accounts/{account_id}/avatar-image")
+def get_avatar_image(account_id: str) -> Response:
+    avatar_dir = db.DB_FILE.parent / "avatars"
+    found = find_avatar_file(avatar_dir, account_id)
+    if found:
+        path, mime = found
+        return FileResponse(path, media_type=mime, headers={"Cache-Control": "private, max-age=3600"})
+    with db.get_db() as conn:
+        acct = db.get_account(conn, account_id)
+    legacy = str((acct or {}).get("avatar_image") or "")
+    if legacy.startswith("data:"):
+        try:
+            raw, _ext, mime = decode_avatar_data_url(legacy)
+            return Response(content=raw, media_type=mime, headers={"Cache-Control": "private, max-age=3600"})
+        except ValueError:
+            pass
+    raise HTTPException(status_code=404, detail="Avatar belum diatur.")
 
 
 @router.get("/api/coordination")
@@ -523,7 +570,7 @@ def coordination() -> dict:
         tasks = [dict(r) for r in conn.execute(
             "SELECT t.id, t.room_id, t.title, t.status, t.code, a.name AS assignee "
             "FROM workspace_tasks t LEFT JOIN accounts a ON a.id = t.assignee_id "
-            "WHERE t.status NOT IN ('done') ORDER BY t.updated_at DESC LIMIT 50").fetchall()]
+            "WHERE t.status NOT IN ('done', 'rejected') ORDER BY t.updated_at DESC LIMIT 50").fetchall()]
         decisions = [dict(r) for r in conn.execute(
             "SELECT id, room_id, title, status FROM room_decisions "
             "WHERE status = 'proposed' ORDER BY created_at DESC LIMIT 20").fetchall()]
@@ -658,7 +705,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "6.7.0", "gateway_routes": sorted(ROUTES),
+    return {"version": "6.8.0", "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -720,10 +767,18 @@ async def evaluate_task(task_id: int, payload: EvaluateIn) -> dict:
     return {"task": task}
 
 
+class BroadcastIn(BaseModel):
+    text: str = Field(default="", max_length=4000)
+    title: str = Field(default="", max_length=4000)
+
+
 @router.post("/api/broadcast")
-async def broadcast(payload: DelegateIn) -> dict:
+async def broadcast(payload: BroadcastIn) -> dict:
     assert _hub_getter is not None
-    return _hub_getter().broadcast(payload.title)
+    message = (payload.text or payload.title).strip()
+    if not message:
+        raise HTTPException(status_code=422, detail="Pesan broadcast wajib diisi.")
+    return _hub_getter().broadcast(message)
 
 
 @router.get("/api/employees")

@@ -1036,40 +1036,86 @@ REFERRAL_CANDIDATE_PATHS = (
     "/api/referrals", "/api/referral", "/api/invite", "/api/invites",
     "/api/account/referral", "/api/referral-code", "/api/invite-code",
 )
+_REFERRAL_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{3,31}$")
+_REFERRAL_REJECT_WORDS = frozenset({
+    "ok", "true", "false", "null", "none", "error", "failed", "failure",
+    "success", "pending", "unknown", "invalid", "invalid_request",
+    "unauthorized", "forbidden", "not_found", "rate_limited", "timeout",
+})
 
 
-def parse_referral_payload(payload) -> dict | None:
-    """Extract invite code / remaining uses from a tolerant payload walk."""
-    found: dict = {}
-    def walk(node):
-        if isinstance(node, dict):
-            for key, value in node.items():
-                lk = str(key).lower()
-                if lk in ("code", "invite_code", "referral_code") and isinstance(value, str) and value.strip():
-                    found.setdefault("code", value.strip())
-                elif lk in ("uses_left", "remaining", "remaining_uses", "invites_left") and isinstance(value, (int, float)):
-                    found.setdefault("uses_left", int(value))
-                elif lk in ("reward", "reward_text", "offer") and isinstance(value, str) and value.strip():
-                    found.setdefault("reward", value.strip())
-                else:
-                    walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-    walk(payload)
+def _valid_referral_code(key: str, value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s or not _REFERRAL_CODE_RE.match(s) or s.lower() in _REFERRAL_REJECT_WORDS:
+        return None
+    # Generic "code" keys must not match error/status strings unless no error envelope exists.
+    if key == "code" and not any(ch.isdigit() or ch.isupper() for ch in s):
+        return None
+    return s
+
+
+def _walk_referral_entry(key: str, value: Any, found: dict[str, Any]) -> None:
+    lk = str(key).lower()
+    if lk in ("invite_code", "referral_code", "code"):
+        valid = _valid_referral_code(lk, value)
+        if valid:
+            found.setdefault("code", valid)
+        return
+    if lk in ("uses_left", "remaining", "remaining_uses", "invites_left"):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            found.setdefault("uses_left", int(value))
+        return
+    if lk in ("reward", "reward_text", "offer") and isinstance(value, str) and value.strip():
+        found.setdefault("reward", value.strip())
+        return
+    _walk_referral(value, found)
+
+
+def _walk_referral_dict(node: dict[str, Any], found: dict[str, Any]) -> None:
+    has_err = any(k in node for k in ("error", "detail"))
+    has_explicit = any(k in node for k in ("invite_code", "referral_code"))
+    if has_err and not has_explicit:
+        return
+    for key, value in node.items():
+        _walk_referral_entry(key, value, found)
+
+
+def _walk_referral(node: Any, found: dict[str, Any]) -> None:
+    if isinstance(node, dict):
+        _walk_referral_dict(node, found)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_referral(item, found)
+
+
+def parse_referral_payload(payload: Any) -> dict | None:
+    """Extract a validated invite code and optional uses/reward metadata."""
+    found: dict[str, Any] = {}
+    _walk_referral(payload, found)
     return found if found.get("code") else None
 
 
-def fetch_referral_direct(cookies: str, *, proxy_url: str = "") -> dict | None:
-    """Invite code straight from muse.ai with the account cookie; no tokens."""
+def fetch_referral_direct(
+    cookies: str,
+    *,
+    proxy_url: str = "",
+    region: str = "US",
+    on_cookie_refresh: Callable[[str], None] | None = None,
+) -> dict | None:
+    """Invite code straight from muse.ai with the account cookie; refreshes Set-Cookie."""
     for path in REFERRAL_CANDIDATE_PATHS:
         try:
-            r = _request_with_retry("GET", f"https://muse.ai{path}",
-                                    headers=_headers(cookies), proxies=_proxies(proxy_url), timeout=20)
+            r = _request_with_retry(
+                "GET", f"https://muse.ai{path}",
+                headers=_headers(cookies, region=region), proxies=_proxies(proxy_url), timeout=20,
+            )
         except Exception:
             continue
         if r.status_code != 200:
             continue
+        _apply_cookie_refresh(cookies, r, on_cookie_refresh)
         try:
             parsed = parse_referral_payload(r.json())
         except Exception:

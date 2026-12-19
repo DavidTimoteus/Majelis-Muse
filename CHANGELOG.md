@@ -2,6 +2,18 @@
 
 All notable changes to **Majelis Muse Studio** are documented here.
 
+## [6.8.0] - 2026-12-19
+
+### Audit Fixes for PRs #30–#32 (Referral, Remember Device, Avatar & Ruang Koordinasi)
+- **Fixed DB Migration Crash (`app/db.py`):** Moved `avatar_image` column migration from `rooms` to `accounts` in `_ensure_columns()` so existing v6.7 databases upgrade cleanly without `OperationalError`.
+- **Fixed Per-Account Auto-Approve (`app/db.py`, `app/hub.py`, `app/routes_workspace.py`):** Selected `a.auto_allow`, `a.org_role`, and `a.avatar_image` in `get_room_members()`, honored `member.auto_allow` inside `build_prompt()`, moved `/api/accounts/auto-allow-all` ahead of parametric routes, and added audit log events (`account.auto_allow`, `account.auto_allow_all`).
+- **Fixed Coordination Room Creation & Broadcast (`app/static/app.js`, `app/routes_workspace.py`):** Read `r.room?.id` from `POST /api/rooms`, sent `{ title }` matching `DelegateIn` on `POST /api/broadcast` with honest error handling, and excluded `rejected` tasks from `/api/coordination` `open_tasks`.
+- **Fixed Remember Device 30-Day Cookie (`app/static/app.js`, `app/routes_workspace.py`):** Forwarded `#rememberDevice` from `unlockStudio()` to `POST /api/auth/login` and respected `remember_device` on `POST /api/auth/setup` too.
+- **Expanded Mascot Schema (`app/main.py`):** Added `panda`, `dog`, `frog`, `dragon` to both `MuseAccountIn` and `LoginCompleteIn`.
+- **On-Disk Validated Avatar Storage (`app/avatar_utils.py`, `app/routes_workspace.py`, `app/hub.py`, `app/main.py`):** Strictly decodes base64 and verifies PNG/JPEG/WebP/GIF magic bytes, writes avatars to `data/avatars/<id>.<ext>`, serves them via `GET /api/accounts/{id}/avatar-image` (`Cache-Control: private, max-age=3600`), prevents multi-MB data URLs from bloating `/api/accounts` and `/api/rooms` SSE JSON, auto-saves generated avatar images & markdown-bold `**AVATAR:**` replies, and deletes avatar files on account removal.
+- **Hardened Referral Parser & Credential Box (`app/muse_client.py`, `app/routes_workspace.py`, `app/static/app.js`):** Rejected generic/error `"code"` strings, forwarded `on_cookie_refresh` during referral checks, sanitized `credential-box` connector names against prompt injection, and replaced `window.prompt()` with an inline connector form.
+- **UI & PWA Polish (`app/static/index.html`, `app/static/styles.css`, `app/static/app.js`, `app/static/sw.js`):** Replaced the dangerous `Auto-Approve Semua Akun` confirm-cancel footgun with explicit `Aktifkan Semua` / `Matikan Semua` controls, aligned `.org-grid.cols-2` (2×2) and `.mascot-picker` (5×2) with zero orphan buttons, split agent secondary actions into `.agent-sec-row`, rendered custom avatars in `renderStudioFloor()`, and bumped SW cache to `majelis-shell-v7`.
+
 ## [6.7.0] - 2026-12-18
 
 ### Core Resilience, Video Generation & Region-Lock Engine + Multi-WireGuard Bridge (Opsi 2)

@@ -240,12 +240,8 @@ class MuseStudioApp {
         document.getElementById("heroAddAgentBtn").addEventListener("click", () => this.openDrawer("agen"));
         document.getElementById("closeAgentsBtn").addEventListener("click", () => this.closeDrawer());
         document.getElementById("refreshUsageBtn").addEventListener("click", () => this.loadUsage());
-        document.getElementById("autoApproveAllBtn")?.addEventListener("click", async () => {
-            const on = window.confirm("Nyalakan Auto-Approve untuk SEMUA akun? Batal = matikan untuk semua.");
-            await this.api("/api/accounts/auto-allow-all", { method: "POST", body: JSON.stringify({ on }) })
-                .catch((e) => this.setDrawerStatus(e.message, true));
-            await this.loadAccounts();
-        });
+        document.getElementById("autoApproveAllOnBtn")?.addEventListener("click", () => this.setAllAutoApprove(true));
+        document.getElementById("autoApproveAllOffBtn")?.addEventListener("click", () => this.setAllAutoApprove(false));
         document.getElementById("dashboardBtn").addEventListener("click", () => this.loadDashboard());
         document.getElementById("coordinationBtn")?.addEventListener("click", () => this.loadCoordination());
         document.getElementById("addProxyBtn").addEventListener("click", () => this.addProxy());
@@ -494,10 +490,24 @@ class MuseStudioApp {
         if (badge) badge.textContent = enabled ? "AKTIF" : "NONAKTIF";
     }
 
+    async setAllAutoApprove(on) {
+        const msg = on
+            ? "Aktifkan Auto-Approve tindakan rutin untuk SEMUA akun? (bayar/kirim/hapus tetap ditolak)"
+            : "Matikan Auto-Approve untuk SEMUA akun?";
+        if (!window.confirm(msg)) return;
+        try {
+            const r = await this.api("/api/accounts/auto-allow-all", { method: "POST", body: JSON.stringify({ on }) });
+            this.setDrawerStatus(`Auto-Approve ${on ? "diaktifkan" : "dimatikan"} untuk ${r.accounts} akun.`);
+            await this.loadAccounts();
+        } catch (e) {
+            this.setDrawerStatus(e.message, true);
+        }
+    }
+
     async saveStudioLock() {
         const pw = document.getElementById("studioLockPw").value;
         try {
-            const r = await this.api("/api/auth/setup", { method: "POST", body: JSON.stringify({ password: pw, remember_device: document.getElementById("rememberDevice")?.checked ?? true }) });
+            const r = await this.api("/api/auth/setup", { method: "POST", body: JSON.stringify({ password: pw }) });
             document.getElementById("studioLockPw").value = "";
             this.updateLockBadge(Boolean(r.enabled));
             this.setDrawerStatus(r.enabled ? "Kunci password studio diaktifkan." : "Kunci password studio dinonaktifkan.");
@@ -533,10 +543,11 @@ class MuseStudioApp {
 
     async unlockStudio() {
         const pw = document.getElementById("unlockPwInput").value;
+        const remember = Boolean(document.getElementById("rememberDevice")?.checked);
         const err = document.getElementById("unlockErr");
         err.textContent = "";
         try {
-            await this.api("/api/auth/login", { method: "POST", body: JSON.stringify({ password: pw }) });
+            await this.api("/api/auth/login", { method: "POST", body: JSON.stringify({ password: pw, remember_device: remember }) });
             document.getElementById("unlockPwInput").value = "";
             this.closeModal("unlockModal");
             await this.bootWorkspace();
@@ -752,54 +763,94 @@ class MuseStudioApp {
                 });
                 featRow.append(b);
             }
-            const aaBtn = this.el("button", "btn soft sm", a.auto_allow ? "Auto-Approve: ON" : "Auto-Approve: OFF");
-            aaBtn.type = "button";
-            aaBtn.title = "Auto-approve tindakan rutin akun ini saja (bayar/kirim/hapus tetap ditolak)";
-            aaBtn.addEventListener("click", async () => {
-                await this.api(`/api/accounts/${encodeURIComponent(a.id)}/auto-allow`, {
-                    method: "POST", body: JSON.stringify({ on: !a.auto_allow }),
-                }).catch((e) => this.setDrawerStatus(e.message, true));
-                await this.loadAccounts();
-            });
-            const credBtn = this.el("button", "btn soft sm", "Kotak Kredensial");
-            credBtn.type = "button";
-            credBtn.title = "Minta akun ini membuka kotak keamanan kredensial untuk connector pilihan";
-            credBtn.addEventListener("click", async () => {
-                const connector = window.prompt("Connector untuk kotak kredensial akun ini (mis. Gmail, GitHub, Todoist):", "");
-                if (!connector) return;
-                try {
-                    await this.api(`/api/accounts/${encodeURIComponent(a.id)}/credential-box`, {
-                        method: "POST", body: JSON.stringify({ connector }),
-                    });
-                    this.setDrawerStatus(`Permintaan kotak kredensial ${connector} terkirim ke ${a.name}. Kotaknya dibuka agent itu sendiri.`);
-                } catch (e) { this.setDrawerStatus(e.message, true); }
-            });
-            const upBtn = this.el("button", "btn soft sm", "Foto Avatar");
-            upBtn.type = "button";
-            upBtn.title = "Pasang foto/gambar referensi sebagai wajah avatar akun ini";
-            upBtn.addEventListener("click", () => {
-                const input = document.createElement("input");
-                input.type = "file"; input.accept = "image/png,image/jpeg,image/webp,image/gif";
-                input.addEventListener("change", async () => {
-                    const file = input.files?.[0];
-                    if (!file) return;
-                    if (file.size > 650_000) { this.setDrawerStatus("Foto avatar maks 650 KB.", true); return; }
-                    const dataUrl = await new Promise((res) => {
-                        const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(file);
-                    });
-                    await this.api(`/api/accounts/${encodeURIComponent(a.id)}/avatar-image`, {
-                        method: "POST", body: JSON.stringify({ data_url: dataUrl }),
-                    }).catch((e) => this.setDrawerStatus(e.message, true));
-                    await this.loadAccounts();
-                });
-                input.click();
-            });
-            featRow.append(aaBtn, credBtn, upBtn);
             const topRow = this.el("div", "agent-card-top");
             topRow.append(left, acts);
-            card.append(topRow, featRow, featOut);
+            card.append(topRow, featRow, this.buildAgentSecondaryRow(a, featOut), featOut);
             box.append(card);
         });
+    }
+
+    openCredentialBoxForm(account, box) {
+        box.hidden = false;
+        const form = this.el("div", "cred-inline-form");
+        const input = document.createElement("input");
+        input.type = "text";
+        input.maxLength = 64;
+        input.placeholder = "Nama connector (mis. Gmail, GitHub)";
+        const send = this.el("button", "btn primary sm", "Buka Kotak");
+        send.type = "button";
+        send.addEventListener("click", async () => {
+            const connector = input.value.trim();
+            if (!connector) { this.setDrawerStatus("Isi nama connector dulu.", true); return; }
+            try {
+                await this.api(`/api/accounts/${encodeURIComponent(account.id)}/credential-box`, {
+                    method: "POST", body: JSON.stringify({ connector }),
+                });
+                box.hidden = true;
+                this.setDrawerStatus(`Permintaan kotak kredensial ${connector} terkirim ke ${account.name}.`);
+            } catch (e) {
+                this.setDrawerStatus(e.message, true);
+            }
+        });
+        form.append(input, send);
+        box.replaceChildren(
+            this.renderFeatureBoxHeader(box, `${account.name} — Kotak Kredensial`),
+            this.el("small", "muted", "Agen membuka kotak aman resmi Muse; jangan kirim password di chat."),
+            form,
+        );
+        input.focus();
+    }
+
+    buildAgentSecondaryRow(a, featOut) {
+        const row = this.el("div", "row-gap agent-sec-row");
+        const aaBtn = this.el("button", `btn sm ${a.auto_allow ? "primary" : "soft"}`, a.auto_allow ? "Auto-Approve: ON" : "Auto-Approve: OFF");
+        aaBtn.type = "button";
+        aaBtn.title = "Auto-approve tindakan rutin akun ini saja (bayar/kirim/hapus tetap ditolak)";
+        aaBtn.addEventListener("click", async () => {
+            try {
+                await this.api(`/api/accounts/${encodeURIComponent(a.id)}/auto-allow`, {
+                    method: "POST", body: JSON.stringify({ on: !a.auto_allow }),
+                });
+                await this.loadAccounts();
+            } catch (e) { this.setDrawerStatus(e.message, true); }
+        });
+        const credBtn = this.el("button", "btn soft sm", "Kotak Kredensial");
+        credBtn.type = "button";
+        credBtn.title = "Minta akun ini membuka kotak keamanan kredensial untuk connector pilihan";
+        credBtn.addEventListener("click", () => this.openCredentialBoxForm(a, featOut));
+        const upBtn = this.el("button", "btn soft sm", "Foto Avatar");
+        upBtn.type = "button";
+        upBtn.title = "Pasang foto/gambar referensi sebagai wajah avatar akun ini";
+        upBtn.addEventListener("click", () => this.pickAvatarFile(a));
+        row.append(aaBtn, credBtn, upBtn);
+        return row;
+    }
+
+    pickAvatarFile(a) {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = "image/png,image/jpeg,image/webp,image/gif";
+        input.addEventListener("change", async () => {
+            const file = input.files?.[0];
+            if (!file) return;
+            if (file.size > 650_000) { this.setDrawerStatus("Foto avatar maks 650 KB.", true); return; }
+            try {
+                const dataUrl = await new Promise((resolve, reject) => {
+                    const r = new FileReader();
+                    r.onload = () => resolve(String(r.result || ""));
+                    r.onerror = () => reject(new Error("Gagal membaca file gambar."));
+                    r.readAsDataURL(file);
+                });
+                await this.api(`/api/accounts/${encodeURIComponent(a.id)}/avatar-image`, {
+                    method: "POST", body: JSON.stringify({ data_url: dataUrl }),
+                });
+                this.setDrawerStatus(`Foto avatar ${a.name} diperbarui.`);
+                await this.loadAccounts();
+            } catch (e) {
+                this.setDrawerStatus(e.message, true);
+            }
+        });
+        input.click();
     }
 
     setDrawerStatus(text, isError = false) {
@@ -1029,7 +1080,7 @@ class MuseStudioApp {
             chip.type = "button";
             chip.title = `Klik untuk @${m.name} (${m.desk_role || "Agen Muse"})`;
             chip.append(
-                createMascotSVG(m.avatar_style || "cat", m.color || this.themeColor(idx), mood, 22),
+                this.avatarNode(m, idx, 22),
                 this.el("span", "", m.name),
                 this.el("span", "member-chip-state", stateText),
             );
@@ -1479,22 +1530,35 @@ class MuseStudioApp {
             if (!nameIn.value.trim() || !ids.length) {
                 this.setDrawerStatus("Isi nama ruang dan pilih minimal satu Muse.", true); return;
             }
-            const r = await this.api("/api/rooms", { method: "POST", body: JSON.stringify({
-                name: nameIn.value.trim(), kind: "group", member_ids: ids, auto_mode: modeSel.value,
-                brief: "Ruang koordinasi antar Muse: berbagi ide, membagi tugas, melaporkan hasil. Pemilik menentukan arah.",
-            }) }).catch((e) => { this.setDrawerStatus(e.message, true); return null; });
-            if (r) { this.closeDrawer(); await this.loadRooms(); await this.selectRoom(r.id || r.room_id); }
+            try {
+                const r = await this.api("/api/rooms", { method: "POST", body: JSON.stringify({
+                    name: nameIn.value.trim(), kind: "group", member_ids: ids, auto_mode: modeSel.value,
+                    brief: "Ruang koordinasi antar Muse: berbagi ide, membagi tugas, melaporkan hasil. Pemilik menentukan arah.",
+                }) });
+                const newId = r.room?.id || r.id || r.room_id;
+                if (newId) {
+                    this.closeDrawer();
+                    await this.loadRooms();
+                    await this.selectRoom(newId);
+                }
+            } catch (e) {
+                this.setDrawerStatus(e.message, true);
+            }
         });
         const bcIn = document.createElement("input");
         bcIn.placeholder = "Pesan broadcast ke semua akun Muse";
         const bcBtn = this.el("button", "btn soft sm", "Broadcast ke Semua");
         bcBtn.type = "button";
         bcBtn.addEventListener("click", async () => {
-            if (!bcIn.value.trim()) return;
-            await this.api("/api/broadcast", { method: "POST", body: JSON.stringify({ text: bcIn.value.trim() }) })
-                .catch((e) => this.setDrawerStatus(e.message, true));
-            bcIn.value = "";
-            this.setDrawerStatus("Broadcast terkirim ke ruang direct semua akun.");
+            const text = bcIn.value.trim();
+            if (!text) return;
+            try {
+                const r = await this.api("/api/broadcast", { method: "POST", body: JSON.stringify({ title: text }) });
+                bcIn.value = "";
+                this.setDrawerStatus(`Broadcast terkirim ke ${r.sent}/${r.accounts} ruang direct.`);
+            } catch (e) {
+                this.setDrawerStatus(`Broadcast gagal: ${e.message}`, true);
+            }
         });
         const diskusiBtn = this.el("button", "btn soft sm", "Diskusi Antar Agent");
         diskusiBtn.type = "button";

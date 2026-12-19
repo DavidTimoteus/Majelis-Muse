@@ -1,4 +1,4 @@
-"""Majelis Muse Studio v6.7.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
+"""Majelis Muse Studio v6.8.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from app import db
 from app.attachments import AttachmentError, AttachmentStore
 from app.auditlog import log_event
+from app.avatar_utils import delete_avatar_files
 from app.events import bus
 from app.hub import MuseHub, QueueFullError
 from app.keepalive import SessionKeepalive
@@ -59,7 +60,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-app = FastAPI(title="Majelis Muse Studio", version="6.7.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Majelis Muse Studio", version="6.8.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -81,7 +82,7 @@ class MuseAccountIn(BaseModel):
     name: str = Field(min_length=1, max_length=48)
     desk_role: str = Field(default="Agen Muse", max_length=48)
     role_prompt: str = Field(default="", max_length=3000)
-    avatar_style: Literal["cat", "fox", "owl", "bot", "bear", "bunny"] = "cat"
+    avatar_style: Literal["cat", "fox", "owl", "bot", "bear", "bunny", "panda", "dog", "frog", "dragon"] = "cat"
     proxy_url: str = Field(default="", max_length=300)
     secret: str | None = Field(default=None, max_length=60_000)
     enabled: bool = True
@@ -123,7 +124,7 @@ class LoginCompleteIn(BaseModel):
     name: str = Field(min_length=1, max_length=48)
     desk_role: str = Field(default="Agen Muse", max_length=48)
     role_prompt: str = Field(default="", max_length=3000)
-    avatar_style: str = Field(default="cat", max_length=16)
+    avatar_style: Literal["cat", "fox", "owl", "bot", "bear", "bunny", "panda", "dog", "frog", "dragon"] = "cat"
     proxy_url: str = Field(default="", max_length=300)
 
 
@@ -168,7 +169,7 @@ def index() -> FileResponse:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "mode": "pure-muse", "version": "6.7.0"}
+    return {"status": "ok", "mode": "pure-muse", "version": "6.8.0"}
 
 
 @app.get("/api/events")
@@ -273,6 +274,7 @@ async def remove_account(account_id: str) -> dict:
         if not db.delete_account(conn, account_id):
             raise HTTPException(status_code=404, detail="Agen Muse tidak ditemukan.")
     HUB.cleanup_account(account_id)
+    delete_avatar_files(db.DB_FILE.parent / "avatars", account_id)
     log_event("account.deleted", account_id=account_id)
     bus.publish("accounts.changed", {"account_id": account_id})
     return {"ok": True}
