@@ -1455,33 +1455,52 @@ class MuseStudioApp {
             ...d.pending_decisions.map((x) => `⚖️ Keputusan menunggu: ${x.title}`),
         ];
         const info = this.orgCard("Ruang Koordinasi Antar Muse", lines);
-        const acts = this.el("div", "row-gap");
-        const mk = (label, fn) => {
-            const b = this.el("button", "btn soft sm", label); b.type = "button";
-            b.addEventListener("click", fn); return b;
-        };
-        acts.append(
-            mk("Buat Ruang Koordinasi", async () => {
-                const name = window.prompt("Nama ruang koordinasi:", "Koordinasi Tim");
-                if (!name) return;
-                const mode = window.prompt("Mode: majelis (musyawarah 3 fase), discuss, relay, atau none:", "majelis") || "majelis";
-                const ids = this.accounts.filter((a) => a.enabled !== 0).map((a) => a.id);
-                const r = await this.api("/api/rooms", { method: "POST", body: JSON.stringify({
-                    name, kind: "group", member_ids: ids, auto_mode: mode,
-                    brief: "Ruang koordinasi antar Muse: berbagi ide, membagi tugas, melaporkan hasil. Pemilik menentukan arah.",
-                }) }).catch((e) => { this.setDrawerStatus(e.message, true); return null; });
-                if (r) { this.closeDrawer(); await this.loadRooms(); await this.selectRoom(r.id || r.room_id); }
-            }),
-            mk("Broadcast ke Semua", async () => {
-                const text = window.prompt("Pesan broadcast ke semua akun Muse:", "");
-                if (!text) return;
-                await this.api("/api/broadcast", { method: "POST", body: JSON.stringify({ text }) })
-                    .catch((e) => this.setDrawerStatus(e.message, true));
-                this.setDrawerStatus("Broadcast terkirim ke ruang direct semua akun.");
-            }),
-            mk("Diskusi Antar Agent", () => this.openDiskusiRoom()),
-        );
-        info.append(acts);
+        const form = this.el("div", "coord-form");
+        const nameIn = document.createElement("input");
+        nameIn.placeholder = "Nama ruang koordinasi"; nameIn.value = "Koordinasi Tim";
+        const modeSel = document.createElement("select");
+        for (const [v, label] of [["majelis", "Musyawarah Majelis 3 fase"], ["discuss", "Diskusi bebas"],
+                                  ["relay", "Relay bergiliran"], ["none", "Manual (@tag)"]]) {
+            const o = document.createElement("option"); o.value = v; o.textContent = label; modeSel.append(o);
+        }
+        const memberBox = this.el("div", "coord-members");
+        const checks = this.accounts.map((a) => {
+            const label = this.el("label", "remember-row");
+            const cb = document.createElement("input");
+            cb.type = "checkbox"; cb.checked = a.enabled !== 0; cb.value = a.id;
+            label.append(cb, this.el("span", "", a.name));
+            memberBox.append(label);
+            return cb;
+        });
+        const createBtn = this.el("button", "btn primary sm", "Buat Ruang Koordinasi");
+        createBtn.type = "button";
+        createBtn.addEventListener("click", async () => {
+            const ids = checks.filter((c) => c.checked).map((c) => c.value);
+            if (!nameIn.value.trim() || !ids.length) {
+                this.setDrawerStatus("Isi nama ruang dan pilih minimal satu Muse.", true); return;
+            }
+            const r = await this.api("/api/rooms", { method: "POST", body: JSON.stringify({
+                name: nameIn.value.trim(), kind: "group", member_ids: ids, auto_mode: modeSel.value,
+                brief: "Ruang koordinasi antar Muse: berbagi ide, membagi tugas, melaporkan hasil. Pemilik menentukan arah.",
+            }) }).catch((e) => { this.setDrawerStatus(e.message, true); return null; });
+            if (r) { this.closeDrawer(); await this.loadRooms(); await this.selectRoom(r.id || r.room_id); }
+        });
+        const bcIn = document.createElement("input");
+        bcIn.placeholder = "Pesan broadcast ke semua akun Muse";
+        const bcBtn = this.el("button", "btn soft sm", "Broadcast ke Semua");
+        bcBtn.type = "button";
+        bcBtn.addEventListener("click", async () => {
+            if (!bcIn.value.trim()) return;
+            await this.api("/api/broadcast", { method: "POST", body: JSON.stringify({ text: bcIn.value.trim() }) })
+                .catch((e) => this.setDrawerStatus(e.message, true));
+            bcIn.value = "";
+            this.setDrawerStatus("Broadcast terkirim ke ruang direct semua akun.");
+        });
+        const diskusiBtn = this.el("button", "btn soft sm", "Diskusi Antar Agent");
+        diskusiBtn.type = "button";
+        diskusiBtn.addEventListener("click", () => this.openDiskusiRoom());
+        form.append(nameIn, modeSel, memberBox, createBtn, bcIn, bcBtn, diskusiBtn);
+        info.append(form);
     }
 
     async loadSkillCenter() {
