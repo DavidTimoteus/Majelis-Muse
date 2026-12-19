@@ -722,7 +722,7 @@ class MuseStudioApp {
             const featOut = this.el("div", "agent-feature-out");
             featOut.hidden = true;
             const featRow = this.el("div", "row-gap");
-            for (const [action, label] of [["quota", "Kuota"], ["referral", "Referral"], ["status", "Status"], ["goals", "Goal"], ["schedules", "Jadwal"], ["health", "VM"]]) {
+            for (const [action, label] of [["quota", "Kuota"], ["referral", "Referral"], ["avatar", "Avatar"], ["status", "Status"], ["goals", "Goal"], ["schedules", "Jadwal"], ["health", "VM"]]) {
                 const b = this.el("button", "btn soft sm", label);
                 b.type = "button";
                 b.title = `Tampilkan ${label.toLowerCase()} ${a.name} langsung di bawah ini`;

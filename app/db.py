@@ -21,7 +21,7 @@ DB_FILE: Final[Path] = Path(__file__).parent.parent / "data" / "musehub.db"
 AUTO_MODES: Final[frozenset[str]] = frozenset({"none", "all", "discuss", "relay", "majelis"})
 DECISION_STATUSES: Final[frozenset[str]] = frozenset({"proposed", "approved", "rejected"})
 TASK_STATUSES: Final[frozenset[str]] = frozenset({"todo", "running", "done", "review", "stuck", "rejected"})
-AVATAR_STYLES: Final[tuple[str, ...]] = ("cat", "fox", "owl", "bot", "bear", "bunny")
+AVATAR_STYLES: Final[tuple[str, ...]] = ("cat", "fox", "owl", "bot", "bear", "bunny", "panda", "dog", "frog", "dragon")
 AVATAR_COLORS: Final[tuple[str, ...]] = (
     "#e06d53", "#3b9b7a", "#4f6ef7", "#d98a2b", "#a855c7", "#2b9eb3", "#d65d7a", "#5f8d4e",
 )
@@ -1076,6 +1076,13 @@ def get_skill_template(conn: sqlite3.Connection, template_id: int) -> dict | Non
     seed_skill_templates(conn)
     row = conn.execute("SELECT * FROM skill_templates WHERE id = ?", (template_id,)).fetchone()
     return dict(row) if row else None
+
+
+def set_avatar(conn: sqlite3.Connection, account_id: str, style: str) -> bool:
+    if style not in AVATAR_STYLES:
+        return False
+    return conn.execute("UPDATE accounts SET avatar_style = ?, updated_at = ? WHERE id = ?",
+                        (style, now_iso(), account_id)).rowcount > 0
 
 
 def set_org_role(conn: sqlite3.Connection, account_id: str, org_role: str) -> bool:

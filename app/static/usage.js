@@ -132,7 +132,7 @@ export function attachUsage(AppClass) {
         async runFeature(account, action, inlineBox) {
             const box = inlineBox || document.getElementById("usagePanel");
             if (!box) return;
-            const labels = { quota: "Kuota", referral: "Referral", status: "Status", goals: "Goal", schedules: "Jadwal", health: "VM" };
+            const labels = { quota: "Kuota", referral: "Referral", avatar: "Avatar", status: "Status", goals: "Goal", schedules: "Jadwal", health: "VM" };
             const label = labels[action] || action;
             box.hidden = false;
             box.replaceChildren(
@@ -140,6 +140,19 @@ export function attachUsage(AppClass) {
                 this.el("p", "muted", `Memuat ${label.toLowerCase()}…`),
             );
 
+            if (action === "avatar") {
+                try {
+                    await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
+                        method: "POST", body: JSON.stringify({ action: "avatar" }),
+                    });
+                    box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Avatar`),
+                        this.el("p", "muted", "Permintaan terkirim. Agent memilih wajahnya sendiri, avatar berubah sesudah ia membalas. Kamu juga bisa ganti manual lewat Edit Agen."));
+                } catch (e) {
+                    box.replaceChildren(this.renderFeatureBoxHeader(box, `${account.name} — Avatar`),
+                        this.el("p", "error-line", e.message));
+                }
+                return;
+            }
             if (action === "referral") {
                 try {
                     const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/referral`, { method: "POST" });

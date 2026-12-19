@@ -10,6 +10,10 @@ export const MASCOT_CATALOG = [
     { id: "bot", label: "Robot" },
     { id: "bear", label: "Beruang" },
     { id: "bunny", label: "Kelinci" },
+    { id: "panda", label: "Panda" },
+    { id: "dog", label: "Anjing" },
+    { id: "frog", label: "Katak" },
+    { id: "dragon", label: "Naga" },
 ];
 
 function svgEl(tag, attrs = {}) {
@@ -51,6 +55,21 @@ function addEars(g, style, color) {
         g.append(
             svgEl("line", { x1: 32, y1: 18, x2: 32, y2: 8, stroke: color, "stroke-width": 3, "stroke-linecap": "round" }),
             svgEl("circle", { cx: 32, cy: 7, r: 4, fill: "#fbbf24" }),
+        );
+    } else if (style === "panda" || style === "dog") {
+        g.append(
+            svgEl("circle", { cx: 17, cy: 18, r: 8, fill: color }),
+            svgEl("circle", { cx: 47, cy: 18, r: 8, fill: color }),
+        );
+    } else if (style === "frog") {
+        g.append(
+            svgEl("circle", { cx: 20, cy: 14, r: 6, fill: color }),
+            svgEl("circle", { cx: 44, cy: 14, r: 6, fill: color }),
+        );
+    } else if (style === "dragon") {
+        g.append(
+            svgEl("polygon", { points: "14,26 8,8 26,18", fill: color }),
+            svgEl("polygon", { points: "50,26 56,8 38,18", fill: color }),
         );
     } else if (style === "owl") {
         g.append(
