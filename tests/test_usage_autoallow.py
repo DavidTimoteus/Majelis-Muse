@@ -562,7 +562,7 @@ class CoordinationAuditTests(unittest.TestCase):
     def test_coordination_endpoint(self):
         with tempfile.TemporaryDirectory() as td, patch.object(db, "DB_FILE", Path(td) / "co.db"):
             db.init_db()
-            with TestClient(main.app) as client:
+            with TestClient(main.app, base_url="http://127.0.0.1:8765") as client:
                 r = client.get("/api/coordination")
                 self.assertEqual(r.status_code, 200)
                 body = r.json()
