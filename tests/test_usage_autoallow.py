@@ -529,3 +529,18 @@ class DeltaPromptTests(unittest.TestCase):
                     self.assertTrue(p.is_file())  # masih dipakai u2
                     self.assertEqual(client.delete(f"/api/rooms/{rid}/attachments/{u2['id']}").status_code, 200)
                     self.assertFalse(p.is_file())  # refcount 0 -> file dihapus
+
+
+class ReferralRememberAuditTests(unittest.TestCase):
+    def test_parse_referral(self):
+        from app.muse_client import parse_referral_payload
+        self.assertEqual(parse_referral_payload(
+            {"data": {"invite_code": "CII29K", "remaining_uses": 2}})["code"], "CII29K")
+        self.assertIsNone(parse_referral_payload({"code": 123}))
+        self.assertIsNone(parse_referral_payload(None))
+        self.assertIsNone(parse_referral_payload({"unrelated": "x"}))
+
+    def test_remember_device_ttl(self):
+        from app.security import make_session_cookie, verify_session_cookie
+        self.assertTrue(verify_session_cookie(make_session_cookie(30 * 24 * 3600)))
+        self.assertFalse(verify_session_cookie(make_session_cookie(-10)))
