@@ -650,3 +650,28 @@ input, textarea, select { border-radius: 11px; }
 @media (prefers-reduced-motion: reduce) {
     .agent-card, .btn { transition: none; }
 }
+
+/* Motion + color theme pass 19 Des */
+:root { --ease-out: cubic-bezier(.22,1,.36,1); --ease-spring: cubic-bezier(.34,1.56,.64,1); }
+* { transition-property: background-color, border-color, color; transition-duration: .35s; transition-timing-function: var(--ease-out); }
+.ambient-bg { animation: orbDrift 18s ease-in-out infinite alternate; }
+@keyframes orbDrift { from { transform: translate3d(0,0,0) scale(1); } to { transform: translate3d(2%, -2%, 0) scale(1.06); } }
+@keyframes riseIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+@keyframes popIn { from { opacity: 0; transform: scale(.96) translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+.agent-card, .org-grid .btn, .room-item { animation: riseIn .45s var(--ease-out) both; }
+.modal.open .modal-card { animation: popIn .32s var(--ease-spring) both; }
+.drawer { transition: transform .38s var(--ease-out), opacity .3s ease; }
+.msg, .message { animation: riseIn .35s var(--ease-out) both; }
+.btn.primary, .tab-pill.active {
+    background-image: linear-gradient(120deg, var(--accent), var(--cobalt), var(--accent));
+    background-size: 200% 100%;
+}
+.btn.primary:hover, .tab-pill.active:hover { animation: shimmer 1.6s linear infinite; }
+.avatar-img, .mascot-opt svg { transition: transform .25s var(--ease-spring); }
+.avatar-img:hover, .mascot-opt:hover svg { transform: scale(1.08) rotate(-2deg); }
+.quota-fill, .usage-bar, .exp-fill { transition: width .8s var(--ease-out); }
+:focus-visible { transition: outline-offset .15s ease; }
+@media (prefers-reduced-motion: reduce) {
+    *, .ambient-bg, .agent-card, .modal.open .modal-card, .msg { animation: none !important; transition: none !important; }
+}
