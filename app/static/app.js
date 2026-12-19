@@ -247,6 +247,7 @@ class MuseStudioApp {
             await this.loadAccounts();
         });
         document.getElementById("dashboardBtn").addEventListener("click", () => this.loadDashboard());
+        document.getElementById("coordinationBtn")?.addEventListener("click", () => this.loadCoordination());
         document.getElementById("addProxyBtn").addEventListener("click", () => this.addProxy());
         document.getElementById("importWgBtn")?.addEventListener("click", () => this.importWireGuard());
         document.getElementById("reloadWgBtn")?.addEventListener("click", () => this.reloadWireGuard());
@@ -1443,6 +1444,44 @@ class MuseStudioApp {
             ...d.accounts.map((a) => `${a.org_role === "mandor" ? "👑" : "🧑‍💼"} ${a.name} (${a.desk_role}) — ${a.status}${a.proxy ? " · proxy" : ""}${a.error ? " · " + a.error : ""}`),
         ];
         this.orgCard("Dashboard Monitoring", lines);
+    }
+
+    async loadCoordination() {
+        const d = await this.api("/api/coordination");
+        const lines = [
+            `${d.rooms.length} ruang · ${d.open_tasks.length} tugas terbuka · ${d.pending_decisions.length} keputusan menunggu`,
+            ...d.rooms.map((r) => `🏠 ${r.name} (${r.kind}/${r.auto_mode || "none"}${r.auto_allow ? ", auto-approve" : ""}): ${r.members.join(", ") || "-"}`),
+            ...d.open_tasks.slice(0, 10).map((t) => `📋 ${t.code || "#" + t.id} ${t.title} — ${t.status}${t.assignee ? " · " + t.assignee : ""}`),
+            ...d.pending_decisions.map((x) => `⚖️ Keputusan menunggu: ${x.title}`),
+        ];
+        const info = this.orgCard("Ruang Koordinasi Antar Muse", lines);
+        const acts = this.el("div", "row-gap");
+        const mk = (label, fn) => {
+            const b = this.el("button", "btn soft sm", label); b.type = "button";
+            b.addEventListener("click", fn); return b;
+        };
+        acts.append(
+            mk("Buat Ruang Koordinasi", async () => {
+                const name = window.prompt("Nama ruang koordinasi:", "Koordinasi Tim");
+                if (!name) return;
+                const mode = window.prompt("Mode: majelis (musyawarah 3 fase), discuss, relay, atau none:", "majelis") || "majelis";
+                const ids = this.accounts.filter((a) => a.enabled !== 0).map((a) => a.id);
+                const r = await this.api("/api/rooms", { method: "POST", body: JSON.stringify({
+                    name, kind: "group", member_ids: ids, auto_mode: mode,
+                    brief: "Ruang koordinasi antar Muse: berbagi ide, membagi tugas, melaporkan hasil. Pemilik menentukan arah.",
+                }) }).catch((e) => { this.setDrawerStatus(e.message, true); return null; });
+                if (r) { this.closeDrawer(); await this.loadRooms(); await this.selectRoom(r.id || r.room_id); }
+            }),
+            mk("Broadcast ke Semua", async () => {
+                const text = window.prompt("Pesan broadcast ke semua akun Muse:", "");
+                if (!text) return;
+                await this.api("/api/broadcast", { method: "POST", body: JSON.stringify({ text }) })
+                    .catch((e) => this.setDrawerStatus(e.message, true));
+                this.setDrawerStatus("Broadcast terkirim ke ruang direct semua akun.");
+            }),
+            mk("Diskusi Antar Agent", () => this.openDiskusiRoom()),
+        );
+        info.append(acts);
     }
 
     async loadSkillCenter() {
