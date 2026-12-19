@@ -1030,3 +1030,50 @@ class MuseAccountClient:
 
     async def close(self) -> None:
         self._drop_gw()
+
+
+REFERRAL_CANDIDATE_PATHS = (
+    "/api/referrals", "/api/referral", "/api/invite", "/api/invites",
+    "/api/account/referral", "/api/referral-code", "/api/invite-code",
+)
+
+
+def parse_referral_payload(payload) -> dict | None:
+    """Extract invite code / remaining uses from a tolerant payload walk."""
+    found: dict = {}
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                lk = str(key).lower()
+                if lk in ("code", "invite_code", "referral_code") and isinstance(value, str) and value.strip():
+                    found.setdefault("code", value.strip())
+                elif lk in ("uses_left", "remaining", "remaining_uses", "invites_left") and isinstance(value, (int, float)):
+                    found.setdefault("uses_left", int(value))
+                elif lk in ("reward", "reward_text", "offer") and isinstance(value, str) and value.strip():
+                    found.setdefault("reward", value.strip())
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+    walk(payload)
+    return found if found.get("code") else None
+
+
+def fetch_referral_direct(cookies: str, *, proxy_url: str = "") -> dict | None:
+    """Invite code straight from muse.ai with the account cookie; no tokens."""
+    for path in REFERRAL_CANDIDATE_PATHS:
+        try:
+            r = _request_with_retry("GET", f"https://muse.ai{path}",
+                                    headers=_headers(cookies), proxies=_proxies(proxy_url), timeout=20)
+        except Exception:
+            continue
+        if r.status_code != 200:
+            continue
+        try:
+            parsed = parse_referral_payload(r.json())
+        except Exception:
+            continue
+        if parsed:
+            return parsed
+    return None

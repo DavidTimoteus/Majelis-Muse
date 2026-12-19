@@ -89,8 +89,8 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
-def make_session_cookie() -> str:
-    exp = str(int(time.time()) + SESSION_TTL_SECONDS)
+def make_session_cookie(ttl_seconds: int = SESSION_TTL_SECONDS) -> str:
+    exp = str(int(time.time()) + ttl_seconds)
     sig = hmac.new(_SIGNING_SECRET, exp.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{exp}.{sig}"
 
