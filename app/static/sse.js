@@ -167,13 +167,22 @@ const sseMethods = {
             const { room_id, id, content } = JSON.parse(ev.data);
             if (room_id !== this.currentRoomId) return;
             const msg = this.messages.find((m) => m.id === id);
-            if (msg) {
-                msg.content = content;
-                const node = document.querySelector(`[data-msg-id="${id}"] .msg-text`);
-                if (node) {
-                    node.classList.add("is-streaming");
-                    node.replaceChildren(renderMarkdownDOM(content));
-                }
+            if (msg) msg.content = content;
+            this._deltaBuf = this._deltaBuf || new Map();
+            this._deltaBuf.set(id, content);
+            if (!this._deltaRaf) {
+                this._deltaRaf = requestAnimationFrame(() => {
+                    this._deltaRaf = 0;
+                    const entries = Array.from(this._deltaBuf.entries());
+                    this._deltaBuf.clear();
+                    for (const [mid, text] of entries) {
+                        const node = document.querySelector(`[data-msg-id="${mid}"] .msg-text`);
+                        if (node) {
+                            node.classList.add("is-streaming");
+                            node.replaceChildren(renderMarkdownDOM(text));
+                        }
+                    }
+                });
             }
             this._ensureStreamWatch();
         });

@@ -42,11 +42,14 @@ function appendQuotaDetails(app, container, a) {
         }
         return;
     }
-    if (a.quota_snapshot?.report) {
-        const ts = (a.quota_snapshot.created_at || "").slice(0, 16).replace("T", " ");
-        container.append(app.el("small", "", `Snapshot (${ts}): ${a.quota_snapshot.report.slice(0, 220)}`));
+    const raw = a.quota_raw_latest || a.quota_snapshot;
+    if (raw?.report) {
+        const det = app.el("details", "quota-raw-details");
+        det.append(app.el("summary", "", "Lihat teks balasan terakhir"));
+        det.append(app.el("pre", "mono", raw.report.slice(0, 600)));
+        container.append(app.el("span", "org-pill warn mono", "Perlu sync ulang"), det);
     } else {
-        container.append(app.el("small", "muted", "Belum ada snapshot kuota resmi. Klik Perbarui via Agent untuk cek."));
+        container.append(app.el("small", "muted", "Belum ada snapshot kuota resmi. Klik Sync Semua atau Cek via Agent."));
     }
 }
 
@@ -147,30 +150,39 @@ export function attachUsage(AppClass) {
         },
 
         buildUsageCard(a, compact = false) {
-            const card = this.el("div", "agent-card");
-            const info = this.el("div");
-            info.style.width = "100%";
-
+            const card = this.el("div", "agent-card quota-card-clean");
             const head = this.el("div", "row-between");
-            const nameWrap = this.el("div", "");
-            nameWrap.append(this.el("strong", "", a.name));
-            if (a.linked_email) {
-                nameWrap.append(this.el("small", "muted mono account-email-tag", a.linked_email));
+            const left = this.el("div", "quota-head-left");
+            const acct = (this.accounts || []).find((x) => x.id === (a.id || a.account_id));
+            if (!compact && acct && typeof this.avatarNode === "function") {
+                left.append(this.avatarNode(acct, 0, 32, { animated: false }));
             }
-            head.append(nameWrap);
+            const nameWrap = this.el("div", "");
+            const nameRow = this.el("div", "quota-name-row");
+            nameRow.append(this.el("strong", "", a.name));
+            if (a.quota?.plan) nameRow.append(this.el("span", "org-pill mono", a.quota.plan));
+            nameWrap.append(nameRow);
+            if (a.linked_email) nameWrap.append(this.el("small", "muted mono account-email-tag", a.linked_email));
+            left.append(nameWrap);
+
             const askBtn = this.el("button", "btn soft sm", "Cek via Agent");
             askBtn.type = "button";
             askBtn.title = `Minta ${a.name} melaporkan kuota resminya di chat 1-on-1`;
             askBtn.addEventListener("click", () => this.askAgentForQuota(a));
-            head.append(askBtn);
-            info.append(head);
+            head.append(left, askBtn);
 
-            info.append(this.el(
-                "small",
-                "muted",
-                `Hari ini ≈${this.fmtTokens(a.today.est_tokens)} · 7h ≈${this.fmtTokens(a.week.est_tokens)} · Total ≈${this.fmtTokens(a.total.est_tokens)} (${a.total.replies} balasan)`,
-            ));
+            const mini = this.el("div", "quota-mini-grid");
+            for (const [lbl, val] of [
+                ["Hari Ini", `≈${this.fmtTokens(a.today.est_tokens)}`],
+                ["7 Hari", `≈${this.fmtTokens(a.week.est_tokens)}`],
+                ["Total", `≈${this.fmtTokens(a.total.est_tokens)}`],
+            ]) {
+                const cell = this.el("div", "quota-mini-cell");
+                cell.append(this.el("small", "", lbl), this.el("strong", "mono", val));
+                mini.append(cell);
+            }
 
+            card.append(head, mini);
             if (!compact && a.daily_14d && a.daily_14d.length >= 2) {
                 const max = Math.max(...a.daily_14d.map((d) => d.est_tokens), 1);
                 const bars = this.el("div", "usage-spark-row");
@@ -180,10 +192,9 @@ export function attachUsage(AppClass) {
                     bar.title = `${d.date}: ≈${this.fmtTokens(d.est_tokens)}`;
                     bars.append(bar);
                 }
-                info.append(bars);
+                card.append(bars);
             }
-            appendQuotaDetails(this, info, a);
-            card.append(info);
+            appendQuotaDetails(this, card, a);
             return card;
         },
 
@@ -203,13 +214,14 @@ export function attachUsage(AppClass) {
                 const statusEl = document.getElementById("quotaSyncStatus");
                 if (forceSync && statusEl) {
                     statusEl.hidden = false;
-                    statusEl.textContent = "Menyinkronkan kode referral & mengecek kuota akun…";
+                    statusEl.textContent = "Menyinkronkan kuota & referral semua akun secara paralel (sesi terpisah)…";
                 }
                 const data = forceSync
-                    ? await this.api("/api/usage/sync", { method: "POST" }).catch(() => this.api("/api/usage"))
+                    ? await this.api("/api/usage/sync-agents", { method: "POST" }).catch(() => this.api("/api/usage/sync", { method: "POST" }))
                     : await this.api("/api/usage");
                 const list = data.accounts || [];
                 this.usageById = Object.fromEntries(list.map((a) => [a.id || a.account_id, a]));
+                this.usageTotals = data.totals || null;
                 await handleUsageSyncNotice(this, forceSync, data, list);
                 this.renderUsageInto("deskUsagePanel", list, true);
                 this.renderUsageInto("usagePanel", list, false);

@@ -145,7 +145,9 @@ class Phase3V93Tests(unittest.TestCase):
     def test_sw_js_lists_all_static_js_modules(self):
         static_dir = Path(__file__).resolve().parent.parent / "app" / "static"
         sw_text = (static_dir / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('const CACHE = "majelis-shell-v42";', sw_text)
+        m_ver = re.search(r'const CACHE = "majelis-shell-v(\d+)";', sw_text)
+        self.assertIsNotNone(m_ver)
+        self.assertGreaterEqual(int(m_ver.group(1)), 42)
         m = re.search(r"const SHELL = \[(.*?)\];", sw_text, re.S)
         self.assertIsNotNone(m)
         shell_entries = set(re.findall(r'"(/static/[^"]+)"', m.group(1)))

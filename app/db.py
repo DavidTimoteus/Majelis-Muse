@@ -1217,6 +1217,19 @@ def record_usage(conn, account_id, room_id, prompt_chars, reply_chars, ok=True):
     )
 
 
+def _select_best_quota_snap(conn, account_id: str) -> tuple[dict | None, dict | None, bool, dict | None]:
+    snaps = conn.execute(
+        "SELECT report, created_at FROM quota_snapshots WHERE account_id = ? ORDER BY id DESC LIMIT 10",
+        (account_id,),
+    ).fetchall()
+    raw_latest = dict(snaps[0]) if snaps else None
+    for s in snaps:
+        parsed = parse_quota_report(s["report"])
+        if is_valid_quota_report(parsed, s["report"]):
+            return dict(s), parsed, True, None
+    return raw_latest, None, False, raw_latest
+
+
 def usage_summary(conn) -> list[dict]:
     """Per-account estimated tokens: today / 7d / 30d / total + replies."""
     accounts = conn.execute(
@@ -1260,21 +1273,119 @@ def usage_summary(conn) -> list[dict]:
             (acct["id"],),
         ).fetchall()
         row["daily_14d"] = [{"date": r["d"], "est_tokens": int(r["t"] or 0)} for r in daily]
-        snap = conn.execute(
-            "SELECT report, created_at FROM quota_snapshots WHERE account_id = ? ORDER BY id DESC LIMIT 1",
-            (acct["id"],),
-        ).fetchone()
-        row["quota_snapshot"] = dict(snap) if snap else None
-        row["quota"] = parse_quota_report(snap["report"]) if snap else None
+        chosen_snap, chosen_quota, is_valid, unparsed_latest = _select_best_quota_snap(conn, acct["id"])
+        row["quota_snapshot"] = chosen_snap
+        row["quota"] = chosen_quota
+        row["quota_valid"] = is_valid
+        row["quota_raw_latest"] = unparsed_latest
         out.append(row)
     return out
 
 
-def save_quota_snapshot(conn, account_id, report):
+def save_quota_snapshot(conn, account_id, report, *, force: bool = False) -> bool:
+    clean = (report or "").strip()[:4000]
+    if not clean:
+        return False
+    if not force and not is_valid_quota_report(parse_quota_report(clean), clean):
+        return False
     conn.execute(
         "INSERT INTO quota_snapshots (account_id, report, created_at) VALUES (?, ?, ?)",
-        (account_id, report.strip()[:4000], now_iso()),
+        (account_id, clean, now_iso()),
     )
+    return True
+
+
+_PREAMBLE_HINTS = (
+    "akan cek", "saya akan", "aku akan", "memeriksa", "checking your", "checking now",
+    "pakai skill", "lapor format", "tunggu sebentar", "let me check", "i'll check",
+)
+_PROSE_PLAN_RE = re.compile(r"\b(Free|Pro|Plus|Team|Enterprise|Max)\b", re.I)
+_PROSE_PCT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+_PROSE_RESET_RE = re.compile(r"resets?\s*(?:on|at|:)?\s*([^\n.;]{4,40})", re.I)
+_PROSE_EXTRA_RE = re.compile(r"(?:sisa|remaining|left|bonus|tambahan|additional)[^\n\d]{0,28}?(\d+(?:[.,]\d+)?)\s*(b|bn|billion|miliar|mlr|m|jt|juta|million)\b", re.I)
+_TOKEN_VAL_RE = re.compile(r"([\d]+(?:[.,]\d+)?)\s*([bm])", re.I)
+
+
+def _prose_plan_pct(text: str, low: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    m_plan = _PROSE_PLAN_RE.search(text)
+    if m_plan and any(k in low for k in ("plan", "paket", "subscription", "langganan")):
+        out["plan"] = m_plan.group(1).title()
+    m_pct = _PROSE_PCT_RE.search(text)
+    if m_pct and any(k in low for k in ("weekly", "mingguan", "terpakai", "used", "limit", "kuota")):
+        try:
+            out["weekly_used_pct"] = max(0.0, min(100.0, float(m_pct.group(1).replace(",", "."))))
+        except ValueError:
+            pass
+    return out
+
+
+def _extract_prose_quota_fields(text: str) -> dict[str, Any]:
+    src = text or ""
+    out = _prose_plan_pct(src, src.lower())
+    m_rst = _PROSE_RESET_RE.search(src)
+    if m_rst:
+        out["weekly_reset"] = m_rst.group(1).strip()
+    m_ext = _PROSE_EXTRA_RE.search(src)
+    if m_ext:
+        short, lbl = _normalize_additional_left(f"{m_ext.group(1)} {m_ext.group(2)}")
+        out.update({"additional_left": short, "additional_left_short": short, "additional_left_label": lbl})
+    return out
+
+
+def is_valid_quota_report(parsed: dict | None, raw_report: str = "") -> bool:
+    """Reject conversational preamble replies that lack real quota numbers."""
+    if not isinstance(parsed, dict):
+        return False
+    low = (raw_report or "").lower()
+    has_numeric = (
+        parsed.get("weekly_used_pct") is not None
+        or parsed.get("additional_used_pct") is not None
+        or bool(parsed.get("additional_left"))
+    )
+    if has_numeric:
+        return True
+    if any(h in low for h in _PREAMBLE_HINTS):
+        return False
+    return bool(parsed.get("plan")) and "plan:" in low
+
+
+def parse_additional_token_value(raw: str | None) -> float:
+    if not raw:
+        return 0.0
+    m = _TOKEN_VAL_RE.search(str(raw))
+    if not m:
+        return 0.0
+    num = float(m.group(1).replace(",", "."))
+    return num * (1e9 if m.group(2).upper() == "B" else 1e6)
+
+
+def _format_extra_total(total_val: float) -> str:
+    if total_val <= 0:
+        return "—"
+    if total_val >= 1e9:
+        v = total_val / 1e9
+        s = f"{v:.1f}".rstrip("0").rstrip(".")
+        return f"{s}B ({s} Miliar)"
+    v = total_val / 1e6
+    s = f"{v:.1f}".rstrip("0").rstrip(".")
+    return f"{s}M ({s} Juta)"
+
+
+def _sum_usage_metric(accounts: list[dict], bucket: str, field: str) -> int:
+    return sum(int((a.get(bucket) or {}).get(field) or 0) for a in accounts)
+
+
+def usage_totals(accounts: list[dict]) -> dict:
+    extra_sum = sum(parse_additional_token_value((a.get("quota") or {}).get("additional_left")) for a in accounts)
+    return {
+        "total_est_tokens": _sum_usage_metric(accounts, "total", "est_tokens"),
+        "today_est_tokens": _sum_usage_metric(accounts, "today", "est_tokens"),
+        "week_est_tokens": _sum_usage_metric(accounts, "week", "est_tokens"),
+        "total_replies": _sum_usage_metric(accounts, "total", "replies"),
+        "total_extra_tokens": extra_sum,
+        "total_extra_label": _format_extra_total(extra_sum),
+    }
 
 
 _QUOTA_EMPTY_TOKENS = frozenset({
@@ -1328,22 +1439,23 @@ def _normalize_additional_left(raw: str) -> tuple[str | None, str | None]:
 
 
 def parse_quota_report(report: str) -> dict:
-    """Parse the structured quota report into normalized plan/weekly/additional fields."""
+    """Parse structured KEY: VALUE quota report with prose fallback (v9.4.0)."""
     fields: dict[str, str] = {}
     for line in (report or "").splitlines():
-        if ":" in line:
-            key, _, val = line.partition(":")
+        cleaned = re.sub(r"^\s*[-*•]\s*", "", line)
+        if ":" in cleaned:
+            key, _, val = cleaned.partition(":")
             fields[key.strip().strip("*` ").upper()] = val.strip()
 
     def pct(key: str) -> float | None:
-        raw = fields.get(key, "").rstrip("%").strip()
+        raw = fields.get(key, "").replace("%", "").strip().strip("*` ")
         try:
-            return max(0.0, min(100.0, float(raw)))
+            return max(0.0, min(100.0, float(raw.replace(",", "."))))
         except ValueError:
             return None
 
     add_short, add_label = _normalize_additional_left(fields.get("ADDITIONAL_LEFT", ""))
-    return {
+    parsed: dict[str, Any] = {
         "plan": _normalize_plan(fields.get("PLAN", "")),
         "weekly_used_pct": pct("WEEKLY_USED_PCT"),
         "weekly_reset": _clean_quota_val(fields.get("WEEKLY_RESET", "")),
@@ -1353,6 +1465,11 @@ def parse_quota_report(report: str) -> dict:
         "additional_left_short": add_short,
         "additional_expiry": _clean_quota_val(fields.get("ADDITIONAL_EXPIRY", "")),
     }
+    if parsed["weekly_used_pct"] is None and not parsed["additional_left"]:
+        for k, v in _extract_prose_quota_fields(report).items():
+            if not parsed.get(k) and v is not None:
+                parsed[k] = v
+    return parsed
 
 
 BUILTIN_SKILLS = [
@@ -1401,6 +1518,62 @@ def get_skill_template(conn: sqlite3.Connection, template_id: int) -> dict | Non
     seed_skill_templates(conn)
     row = conn.execute("SELECT * FROM skill_templates WHERE id = ?", (template_id,)).fetchone()
     return dict(row) if row else None
+
+
+def update_skill_template(
+    conn: sqlite3.Connection,
+    template_id: int,
+    *,
+    name: str,
+    category: str,
+    desk_role: str,
+    role_prompt: str,
+) -> dict | None:
+    cur = conn.execute(
+        "UPDATE skill_templates SET name = ?, category = ?, desk_role = ?, role_prompt = ? WHERE id = ?",
+        (name.strip()[:64], category.strip()[:32] or "umum", desk_role.strip()[:48] or "Agen Muse", role_prompt.strip()[:3000], template_id),
+    )
+    if cur.rowcount == 0:
+        return None
+    row = conn.execute("SELECT * FROM skill_templates WHERE id = ?", (template_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_skill_template(conn: sqlite3.Connection, template_id: int) -> bool:
+    return conn.execute("DELETE FROM skill_templates WHERE id = ?", (template_id,)).rowcount > 0
+
+
+def sync_account_name(conn: sqlite3.Connection, account_id: str, native_name: str) -> tuple[bool, str]:
+    """Sync account name from muse.ai, resolving UNIQUE collisions and updating its direct room."""
+    clean = " ".join((native_name or "").split())[:48]
+    if not clean:
+        return False, ""
+    row = conn.execute("SELECT name FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    if not row:
+        return False, ""
+    old_name = str(row["name"])
+    taken = {
+        str(r["name"]).lower()
+        for r in conn.execute("SELECT name FROM accounts WHERE id != ?", (account_id,)).fetchall()
+    }
+    candidate = clean
+    idx = 2
+    while candidate.lower() in taken:
+        suffix = f" ({idx})"
+        candidate = f"{clean[:48 - len(suffix)]}{suffix}"
+        idx += 1
+    if candidate == old_name:
+        return False, old_name
+    now = now_iso()
+    conn.execute("UPDATE accounts SET name = ?, updated_at = ? WHERE id = ?", (candidate, now, account_id))
+    direct = conn.execute(
+        "SELECT r.id, r.name FROM rooms r JOIN room_members rm ON rm.room_id = r.id "
+        "WHERE r.kind = 'direct' AND rm.account_id = ? LIMIT 1",
+        (account_id,),
+    ).fetchone()
+    if direct and str(direct["name"]).strip() == old_name.strip():
+        conn.execute("UPDATE rooms SET name = ?, updated_at = ? WHERE id = ?", (candidate, now, direct["id"]))
+    return True, candidate
 
 
 def set_avatar(conn: sqlite3.Connection, account_id: str, style: str) -> bool:

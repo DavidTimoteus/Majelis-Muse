@@ -100,10 +100,10 @@ function buildAgentTopologyCanvas(app, accounts, rooms) {
     const agNodes = buildAgentNodePositions(agList, 310, H);
     const rmNodes = buildAgentNodePositions(rmList, 540, H);
 
-    for (const ag of agNodes) drawCurvedEdge(svg, hubPt.x + 28, hubPt.y, ag.x - 24, ag.y, ag.item.status === "online");
+    for (const ag of agNodes) drawCurvedEdge(svg, hubPt.x + 28, hubPt.y, ag.x - 54, ag.y, ag.item.status === "online");
     for (const rm of rmNodes) {
         const src = agNodes.find((a) => (rm.item.members || []).includes(a.item.name)) || agNodes[0];
-        if (src) drawCurvedEdge(svg, src.x + 24, src.y, rm.x - 26, rm.y, rm.item.kind === "group");
+        if (src) drawCurvedEdge(svg, src.x + 54, src.y, rm.x - 26, rm.y, rm.item.kind === "group");
     }
 
     // Core Studio Node
@@ -119,17 +119,16 @@ function buildAgentTopologyCanvas(app, accounts, rooms) {
     core.append(coreTxt, coreSub);
     svg.append(core);
 
-    // Agent Nodes (clickable -> Agents view)
+    // Agent Nodes (clickable horizontal pills with full names, zero overlap)
     agNodes.forEach(({ item, x, y }) => {
         const g = svgEl("g", { transform: `translate(${x}, ${y})`, class: "topo-clickable" });
-        g.append(
-            svgEl("circle", { r: "22", class: item.status === "online" ? "topo-node-agent online" : "topo-node-agent" }),
-        );
-        const init = svgEl("text", { y: "4", "text-anchor": "middle", class: "topo-node-txt" });
-        init.textContent = (item.name || "A").slice(0, 2).toUpperCase();
-        const lbl = svgEl("text", { y: "36", "text-anchor": "middle", class: "topo-sub-label" });
-        lbl.textContent = (item.name || "Agen").slice(0, 14);
-        g.append(init, lbl);
+        const pill = svgEl("rect", {
+            x: "-54", y: "-14", width: "108", height: "28", rx: "14",
+            class: item.status === "online" ? "topo-node-agent online" : "topo-node-agent",
+        });
+        const lbl = svgEl("text", { y: "4", "text-anchor": "middle", class: "topo-node-txt" });
+        lbl.textContent = (item.name || "Agen").slice(0, 13);
+        g.append(pill, lbl);
         g.addEventListener("click", () => { app.selectedAgentId = item.id; app.switchView("agents"); });
         svg.append(g);
     });
@@ -699,48 +698,11 @@ const orgMethods = {
 
     async loadSkillCenter() {
         setOrgTabActive(this, "skills");
-        const box = document.getElementById("orgPanel");
-        const d = await this.api("/api/skills/templates");
-        const listCard = this.el("div", "bento-cell org-section-card");
-        listCard.append(this.el("h3", "sub-heading", "Template Skill Siap Pakai"));
-        for (const t of d.templates || []) {
-            const row = this.el("div", "skill-row");
-            const meta = this.el("div", "org-data-meta");
-            meta.append(this.el("strong", "", t.name), this.el("small", "muted", `${t.category} · ${t.desk_role}`));
-            const sel = document.createElement("select");
-            for (const a of this.accounts) { const opt = document.createElement("option"); opt.value = a.id; opt.textContent = a.name; sel.append(opt); }
-            const btn = this.el("button", "btn soft sm", "Terapkan");
-            btn.type = "button";
-            btn.addEventListener("click", async () => {
-                if (!sel.value) return;
-                await this.api(`/api/accounts/${encodeURIComponent(sel.value)}/apply-skill/${t.id}`, { method: "POST" });
-                btn.textContent = "Diterapkan ✓";
-                this.toast(`Skill ${t.name} diterapkan.`);
-            });
-            row.append(meta, sel, btn);
-            listCard.append(row);
+        if (typeof this.renderSkillCenterWorkbench === "function") {
+            await this.renderSkillCenterWorkbench();
+            return;
         }
-        const createCard = this.el("div", "bento-cell org-section-card");
-        createCard.append(this.el("h3", "sub-heading", "Buat Skill Kustom"));
-        const nameIn = makeTextInput("Mis. Riset Kompetitor", "", 64);
-        const promptIn = document.createElement("textarea");
-        promptIn.rows = 4;
-        promptIn.placeholder = "Instruksi peran & gaya kerja agen saat skill ini diterapkan…";
-        const createBtn = this.el("button", "btn primary sm btn-magnetic", "Simpan Skill");
-        createBtn.type = "button";
-        createBtn.addEventListener("click", async () => {
-            if (!nameIn.value.trim() || !promptIn.value.trim()) { this.toast("Isi nama skill dan instruksi peran.", true); return; }
-            await this.api("/api/skills/templates", {
-                method: "POST",
-                body: JSON.stringify({ name: nameIn.value.trim(), category: "kustom", desk_role: nameIn.value.trim(), role_prompt: promptIn.value.trim() }),
-            });
-            this.toast(`Skill ${nameIn.value.trim()} tersimpan.`);
-            this.loadSkillCenter();
-        });
-        const acts = this.el("div", "row-gap");
-        acts.append(createBtn);
-        createCard.append(makeLabeledField(this, "Nama Skill", nameIn), makeLabeledField(this, "Instruksi Peran", promptIn), acts);
-        box.replaceChildren(appSplit(this, listCard, createCard));
+        this.orgCard("Skill Center", ["Memuat modul Skill Center…"]);
     },
 
     async loadApprovals() {

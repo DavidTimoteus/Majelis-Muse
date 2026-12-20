@@ -194,7 +194,7 @@ class OrgFeatureTests(unittest.TestCase):
                     delegated = client.post(f"/api/rooms/{rid}/delegate", json={
                         "title": "Buat klip", "assignee_id": aid}).json()
                     self.assertEqual(delegated["task"]["title"], "Buat klip")
-                    self.assertEqual(client.get("/api/dev/info").json()["version"], "9.3.0")
+                    self.assertEqual(client.get("/api/dev/info").json()["version"], "9.4.0")
                     self.assertEqual(len(client.get("/api/account-creator/plan").json()["steps"]), 4)
                     proxy = client.post(f"/api/accounts/{aid}/proxy-test").json()
                     self.assertFalse(proxy["proxy"])

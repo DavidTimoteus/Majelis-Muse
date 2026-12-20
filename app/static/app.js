@@ -19,6 +19,7 @@ import { attachRoomsUI } from "/static/rooms_ui.js";
 import { attachNetworkUI } from "/static/network_ui.js";
 import { attachApprovalInbox } from "/static/approvals_inbox.js";
 import { attachAgentsMatrix } from "/static/matrix.js";
+import { attachSkillCenter } from "/static/skill_center.js";
 import { createIcon, setBtnIconLabel } from "/static/icons.js";
 
 const MODE_LABELS = {
@@ -236,6 +237,15 @@ class MuseStudioApp {
         document.getElementById("syncAllUsageBtn")?.addEventListener("click", () => this.loadUsage(true));
         document.getElementById("syncAllReferralsBtn")?.addEventListener("click", (e) => this.syncAllReferrals?.(e.currentTarget));
         document.getElementById("autoApproveAllOnBtn")?.addEventListener("click", () => this.setAllAutoApprove(true));
+        document.getElementById("syncAllNamesBtn")?.addEventListener("click", async (e) => {
+            const btn = e.currentTarget;
+            btn.disabled = true; btn.textContent = "Menyinkron…";
+            try {
+                const r = await this.api("/api/accounts/sync-names", { method: "POST" });
+                this.toast(`Nama tersinkron: ${r.changed} diubah dari ${r.synced}/${r.total} VM.`);
+                await Promise.all([this.loadAccounts(), this.loadRooms()]);
+            } catch (err) { this.toast(err.message, true); } finally { btn.disabled = false; btn.textContent = "Sync Nama Muse"; }
+        });
         document.getElementById("autoApproveAllOffBtn")?.addEventListener("click", () => this.setAllAutoApprove(false));
         document.getElementById("dashboardBtn").addEventListener("click", () => this.loadDashboard());
         document.getElementById("coordinationBtn")?.addEventListener("click", () => this.loadCoordination());
@@ -1598,11 +1608,13 @@ class MuseStudioApp {
     async toggleReaction(msgId, emoji) {
         if (!this.currentRoomId || !emoji) return;
         try {
+            const notifyAgent = localStorage.getItem("majelis.reactNotify") !== "0";
             const res = await this.api(
                 `/api/rooms/${encodeURIComponent(this.currentRoomId)}/messages/${msgId}/reactions`,
-                { method: "POST", body: JSON.stringify({ emoji }) },
+                { method: "POST", body: JSON.stringify({ emoji, notify_agent: notifyAgent }) },
             );
             if (res.message) this.upsertMessage(res.message, false);
+            if (res.notified_agent) this.toast?.(`Reaksi ${emoji} dikirim ke agen…`);
         } catch (e) {
             this.toast?.(`Gagal memberi reaksi: ${e.message}`, true);
         }
@@ -1653,7 +1665,13 @@ class MuseStudioApp {
             this.closeEmojiPicker();
             this.toggleReaction(msg.id, val);
         });
-        pop.append(grid, customRow);
+        const notifyRow = this.el("label", "emoji-notify-row");
+        const notifyCb = document.createElement("input");
+        notifyCb.type = "checkbox";
+        notifyCb.checked = localStorage.getItem("majelis.reactNotify") !== "0";
+        notifyCb.addEventListener("change", () => localStorage.setItem("majelis.reactNotify", notifyCb.checked ? "1" : "0"));
+        notifyRow.append(notifyCb, this.el("span", "", "Beri tahu agen (respon reaksi)"));
+        pop.append(grid, customRow, notifyRow);
         pop.addEventListener("click", (e) => e.stopPropagation());
         return pop;
     }
@@ -1692,7 +1710,8 @@ class MuseStudioApp {
             const mine = actors.includes("user");
             const pill = this.el("button", `reaction-pill${mine ? " is-active" : ""}`);
             pill.type = "button";
-            pill.title = mine ? `Hapus reaksi ${emoji}` : `Tambah reaksi ${emoji}`;
+            const who = actors.map((a) => (a === "user" ? "Kamu" : a)).join(", ");
+            pill.title = `${emoji} oleh ${who} — klik untuk ${mine ? "hapus" : "tambah"}`;
             pill.append(this.el("span", "reaction-emoji", emoji), this.el("span", "reaction-count mono", String(actors.length)));
             pill.addEventListener("click", () => this.toggleReaction(m.id, emoji));
             row.append(pill);
@@ -1968,6 +1987,7 @@ attachRoomsUI(MuseStudioApp);
 attachNetworkUI(MuseStudioApp);
 attachApprovalInbox(MuseStudioApp);
 attachAgentsMatrix(MuseStudioApp);
+attachSkillCenter(MuseStudioApp);
 
 document.addEventListener("DOMContentLoaded", () => {
     const app = new MuseStudioApp();

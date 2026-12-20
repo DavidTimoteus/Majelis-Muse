@@ -347,15 +347,21 @@ function renderQuotaKpis(app, sum) {
     sum.replaceChildren();
     const online = app.accounts.filter((a) => a.status === "online").length;
     const savedRefs = app.accounts.filter((a) => a.referral_code).length;
-    const todayTok = Object.values(app.usageById || {}).reduce((acc, u) => acc + (u.today?.est_tokens || 0), 0);
-    for (const [label, val] of [
-        ["Akun Terhubung", String(app.accounts.length)],
-        ["VM Online", String(online)],
-        ["Referral Tersimpan", `${savedRefs}/${app.accounts.length}`],
-        ["Token Hari Ini", `≈${app.fmtTokens(todayTok)}`],
+    const list = Object.values(app.usageById || {});
+    const totals = app.usageTotals || {};
+    const totalTok = totals.total_est_tokens ?? list.reduce((acc, u) => acc + (u.total?.est_tokens || 0), 0);
+    const totalRep = totals.total_replies ?? list.reduce((acc, u) => acc + (u.total?.replies || 0), 0);
+    const todayTok = totals.today_est_tokens ?? list.reduce((acc, u) => acc + (u.today?.est_tokens || 0), 0);
+    const extraLbl = totals.total_extra_label || "—";
+    for (const [label, val, sub] of [
+        ["Total Token Keseluruhan", `≈${app.fmtTokens(totalTok)}`, `${totalRep} balasan tercatat`],
+        ["Total Bonus Ekstra", extraLbl.split(" ")[0] || "—", extraLbl.includes("(") ? extraLbl.slice(extraLbl.indexOf("(") + 1, -1) : "Sisa bonus lintas akun"],
+        ["Token Hari Ini", `≈${app.fmtTokens(todayTok)}`, "Estimasi lalu lintas"],
+        ["VM Online", `${online}/${app.accounts.length}`, "Akun aktif"],
+        ["Referral Tersimpan", `${savedRefs}/${app.accounts.length}`, "Kode invite siap"],
     ]) {
         const chip = app.el("div", "kpi-chip");
-        chip.append(app.el("small", "muted", label), app.el("strong", "mono", val));
+        chip.append(app.el("small", "muted", label), app.el("strong", "mono", val), app.el("small", "kpi-sub", sub));
         sum.append(chip);
     }
 }
@@ -551,10 +557,20 @@ const viewMethods = {
         },
 
         buildReferralCard(account) {
-            const card = this.el("div", "detail-section referral-card");
+            const card = this.el("div", "detail-section referral-card ref-card-compact");
             const head = this.el("div", "row-between");
-            head.append(this.el("h4", "section-mini", `Kode Referral — ${account.name}`));
+            const titleWrap = this.el("div", "");
+            titleWrap.append(this.el("h4", "section-mini", account.name));
+            if (account.linked_email) titleWrap.append(this.el("small", "muted mono", account.linked_email));
+            const redeemed = Boolean(account.has_redeemed_invite);
+            head.append(titleWrap, this.el("span", `redeem-badge ${redeemed ? "is-done" : "is-eligible"}`, redeemed ? "Sudah Redeem" : "Bisa Redeem"));
+
             const codeVal = account.referral_code || "";
+            const codeRow = this.el("div", "ref-code-row");
+            const codeEl = codeVal
+                ? this.el("div", "referral-code mono", codeVal)
+                : this.el("p", "referral-empty muted", "Belum ada kode tersimpan");
+            codeRow.append(codeEl);
             if (codeVal) {
                 const copyBtn = this.el("button", "btn soft sm", "Salin");
                 copyBtn.type = "button";
@@ -563,26 +579,24 @@ const viewMethods = {
                     copyBtn.textContent = "Tersalin ✓";
                     setTimeout(() => { copyBtn.textContent = "Salin"; }, 1800);
                 });
-                head.append(copyBtn);
+                codeRow.append(copyBtn);
             }
-            const probeOut = this.el("div", "probe-out");
-            probeOut.hidden = true;
-            card.append(
-                head,
-                ...(account.linked_email ? [this.el("small", "muted mono", account.linked_email)] : []),
-                codeVal
-                    ? this.el("div", "referral-code mono", codeVal)
-                    : this.el("p", "referral-empty muted", "Belum ada kode tersimpan"),
-            );
+            card.append(head, codeRow);
             const metaLine = referralMetaText(account);
             if (metaLine) card.append(this.el("small", "muted", metaLine));
-            card.append(
-                this.el("small", "muted", "Aturan Muse: klaim kode invite di Settings → General dalam 48 jam setelah akun dibuat (bonus ~1B token)."),
+
+            const probeOut = this.el("div", "probe-out");
+            probeOut.hidden = true;
+            const det = this.el("details", "ref-manage-details");
+            const body = this.el("div", "ref-manage-body");
+            body.append(
                 buildInviteRedeemBox(this, account),
                 buildReferralActions(this, account, probeOut),
                 buildReferralManualForm(this, account, codeVal),
                 probeOut,
             );
+            det.append(this.el("summary", "", "Kelola & Redeem"), body);
+            card.append(det);
             return card;
         },
 
@@ -596,6 +610,7 @@ const viewMethods = {
                 box.append(this.el("p", "muted", "Belum ada akun muse.ai."));
                 return;
             }
+            box.append(this.el("div", "ref-rule-banner", "Aturan Muse: klaim kode invite di Settings → General dalam 48 jam setelah akun dibuat (bonus ~1B token)."));
             for (const a of this.accounts) box.append(this.buildReferralCard(a));
         },
 };

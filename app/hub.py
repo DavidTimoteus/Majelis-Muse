@@ -128,6 +128,51 @@ def _format_turn_instruction(mode: str, round_idx: int, prev_relay_output: str) 
     return ""
 
 
+_EMOJI_SEMANTICS: dict[str, str] = {
+    "👍": "setuju / lanjutkan",
+    "✅": "selesai / terkonfirmasi",
+    "❤️": "sangat suka / apresiasi",
+    "🔥": "mantap / sangat bagus",
+    "👏": "apresiasi / kerja bagus",
+    "🎉": "selamat / berhasil",
+    "😂": "lucu / tertawa",
+    "😮": "kaget / terkesan",
+    "😢": "sedih / kecewa",
+    "🙏": "terima kasih / mohon bantuan",
+    "🤔": "ragu / butuh penjelasan",
+    "❓": "bertanya / klarifikasi",
+    "👎": "kurang cocok / perlu revisi",
+    "❌": "batal / salah",
+}
+_AGENT_REACT_RE = re.compile(r"\s*\[REACT:\s*([^\s\]]{1,8})\s*\]\s*")
+
+
+def describe_reaction_emoji(emoji: str) -> str:
+    return _EMOJI_SEMANTICS.get((emoji or "").strip(), "memberi tanggapan emoticon")
+
+
+def extract_agent_react_tags(text: str) -> tuple[str, list[str]]:
+    """Strip [REACT:emoji] tags from agent reply text and return (clean_text, emojis)."""
+    found = [m.strip() for m in _AGENT_REACT_RE.findall(text or "") if m.strip()]
+    if not found:
+        return text, []
+    clean = _AGENT_REACT_RE.sub(" ", text or "").strip()
+    deduped = list(dict.fromkeys(found))[:3]
+    return clean, deduped
+
+
+def _format_reactions_suffix(msg: dict) -> str:
+    rmap = msg.get("reactions") or {}
+    if not isinstance(rmap, dict) or not rmap:
+        return ""
+    parts = []
+    for em, actors in rmap.items():
+        if isinstance(actors, list) and actors:
+            who = ", ".join("Kamu" if a == "user" else str(a) for a in actors[:4])
+            parts.append(f"{em}({who})")
+    return f" {{Reaksi: {', '.join(parts)}}}" if parts else ""
+
+
 def _build_delta_history_lines(member: dict, history: list[dict], user_text: str) -> list[str]:
     hist = list(history[-30:])
     if member.get("muse_session_id"):
@@ -140,7 +185,7 @@ def _build_delta_history_lines(member: dict, history: list[dict], user_text: str
     if hist and hist[-1].get("sender_kind") == "user" and (hist[-1].get("content") or "").strip() == user_text.strip():
         hist.pop()
     return [
-        f"[{msg['sender_name']}]: {msg['content']}"
+        f"[{msg['sender_name']}]: {msg['content']}{_format_reactions_suffix(msg)}"
         for msg in hist
         if msg.get("status") != "error" and (msg.get("content") or "").strip()
     ]
@@ -224,8 +269,9 @@ REFERRAL_MARKER = "[MAJELIS-REFERRAL]"
 
 FEATURE_PROMPTS = {
     "quota": (
-        QUOTA_MARKER + " Cek kuota/langganan Muse-mu sendiri dengan skill subscription-status "
-        "(perintah status), lalu laporkan PERSIS format ini, satu baris per field, tanpa tambahan lain:\n"
+        QUOTA_MARKER + " Jalankan skill subscription-status (perintah status) SEKARANG. "
+        "Jangan tulis pesan pembuka seperti 'Saya akan cek...' atau 'Checking...'. "
+        "Kirim SATU balasan final berisi PERSIS 6 baris berikut tanpa tambahan kalimat lain:\n"
         "PLAN: <nama paket atau Free jika tidak berlangganan>\n"
         "WEEKLY_USED_PCT: <angka persen terpakai limit mingguan>\n"
         "WEEKLY_RESET: <tanggal reset limit mingguan>\n"
@@ -350,6 +396,9 @@ class MuseHub:
         self._session_cache: dict[str, tuple[float, dict]] = {}
         self.max_open_tunnels: int = 10
         self._media_watch_sem: asyncio.Semaphore = asyncio.Semaphore(3)
+        self._quota_watch_sem: asyncio.Semaphore = asyncio.Semaphore(4)
+        self._warm_at: dict[str, float] = {}
+        self._reaction_timers: dict[tuple[str, int], asyncio.Task] = {}
         self._room_locks: dict[str, asyncio.Lock] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._tasks: dict[str, asyncio.Task] = {}
@@ -755,8 +804,191 @@ class MuseHub:
             db.set_avatar_image(conn, account_id, rel)
             if video_urls:
                 db.set_avatar_videos(conn, account_id, video_urls)
+            native_name = str(getattr(client, "_last_native_name", "") or "")
+            renamed, final_name = db.sync_account_name(conn, account_id, native_name) if native_name else (False, "")
         bus.publish("accounts.changed", {"account_id": account_id})
-        return {"avatar_image": rel, "avatar_videos": video_urls}
+        if renamed:
+            bus.publish("rooms.changed", {"account_id": account_id})
+        return {"avatar_image": rel, "avatar_videos": video_urls, "synced_name": final_name if renamed else ""}
+
+    async def sync_account_name_from_muse(self, account_id: str) -> dict:
+        """Pull native agent display name from Muse VM /api/identity or IDENTITY.md (0 tokens)."""
+        client = self._client_for(account_id)
+        if not hasattr(client, "fetch_native_identity"):
+            return {"ok": False, "detail": "Client tidak mendukung pembacaan identitas VM."}
+        info = await client.fetch_native_identity()
+        native = str((info or {}).get("name") or "").strip()
+        if not native:
+            return {"ok": False, "account_id": account_id, "detail": "Nama asli tidak ditemukan di VM muse.ai."}
+        with db.get_db() as conn:
+            changed, final_name = db.sync_account_name(conn, account_id, native)
+        if changed:
+            bus.publish("accounts.changed", {"account_id": account_id})
+            bus.publish("rooms.changed", {"account_id": account_id})
+        return {"ok": True, "account_id": account_id, "changed": changed, "name": final_name, "native_name": native}
+
+    async def sync_all_account_names(self) -> dict:
+        with db.get_db() as conn:
+            ids = [a["id"] for a in db.list_accounts(conn) if a.get("enabled", 1)]
+        results = await asyncio.gather(*(self.sync_account_name_from_muse(i) for i in ids), return_exceptions=True)
+        synced = sum(1 for r in results if isinstance(r, dict) and r.get("ok"))
+        changed = sum(1 for r in results if isinstance(r, dict) and r.get("changed"))
+        return {"ok": True, "synced": synced, "changed": changed, "total": len(ids)}
+
+    async def push_name_to_muse_vm(self, account_id: str, new_name: str) -> bool:
+        """Push local agent rename cleanly into Muse VM IDENTITY.md."""
+        from app.muse_client import update_identity_md_name
+        try:
+            current = await self.read_vm_file(account_id, "IDENTITY.md")
+        except Exception:
+            current = ""
+        updated = update_identity_md_name(current, new_name)
+        await self.write_vm_file(account_id, "IDENTITY.md", updated, append=False)
+        return True
+
+    def prewarm_account(self, account_id: str, session_id: str = "") -> None:
+        """Fire-and-forget Noise tunnel warm-up with a 15s cooldown per account (0 tokens)."""
+        import time as _t
+        now = _t.monotonic()
+        if (now - self._warm_at.get(account_id, 0.0)) < 15.0:
+            return
+        self._warm_at[account_id] = now
+
+        async def _go() -> None:
+            try:
+                client = self._client_for(account_id)
+                if hasattr(client, "warm"):
+                    await asyncio.wait_for(client.warm(session_id), timeout=20.0)
+            except Exception:
+                log.debug("prewarm skipped for %s", account_id, exc_info=True)
+
+        try:
+            task = asyncio.get_running_loop().create_task(_go())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        except RuntimeError:
+            pass
+
+    async def warm_room(self, room_id: str) -> dict:
+        """Speculatively warm Noise tunnels for all awake members of a room (0 tokens)."""
+        with db.get_db() as conn:
+            room = db.get_room(conn, room_id)
+        if not room:
+            return {"ok": False, "warmed": 0}
+        members = [m for m in (room.get("members") or []) if m.get("enabled", 1)]
+        for m in members:
+            self.prewarm_account(m["id"], m.get("muse_session_id") or "")
+        return {"ok": True, "warmed": len(members)}
+
+    async def _poll_quota_followup(self, client: Any, session_id: str, baseline_seq: int, window_s: float = 35.0) -> str:
+        import time as _t
+        deadline = _t.monotonic() + window_s
+        while _t.monotonic() < deadline:
+            await asyncio.sleep(2.5)
+            try:
+                if not hasattr(client, "fetch_session_messages"):
+                    break
+                msgs = await client.fetch_session_messages(session_id, limit=12)
+            except Exception:
+                continue
+            for m in reversed(msgs or []):
+                if m.get("sender_kind") == "user":
+                    continue
+                txt = str(m.get("content") or "").strip()
+                seq = int(m.get("created_at_ms") or m.get("seq") or 0)
+                if txt and seq >= 0 and db.is_valid_quota_report(db.parse_quota_report(txt), txt):
+                    return txt
+        return ""
+
+    async def sync_quota_via_agent(self, account_id: str) -> dict:
+        """Sync quota on an isolated session without polluting the user's Main 1-on-1 chat."""
+        with db.get_db() as conn:
+            acct = db.get_account(conn, account_id)
+        if not acct:
+            return {"account_id": account_id, "ok": False, "detail": "Akun tidak ditemukan."}
+        try:
+            client = self._get_client(acct)
+            acct_lock = self._account_locks.setdefault(account_id, asyncio.Lock())
+            async with self._quota_watch_sem, acct_lock:
+                res: ReplyResult = await asyncio.wait_for(
+                    client.reply(FEATURE_PROMPTS["quota"], session_id="", room_title="Quota Sync"),
+                    timeout=90.0,
+                )
+            text = (res.text or "").strip() if res.ok else ""
+            if res.ok and not db.is_valid_quota_report(db.parse_quota_report(text), text):
+                text = await self._poll_quota_followup(client, res.session_id, res.baseline_seq)
+            if not text:
+                return {"account_id": account_id, "name": acct["name"], "ok": False, "detail": res.error or "Balasan kuota kosong / masih preamble."}
+            with db.get_db() as conn:
+                saved = db.save_quota_snapshot(conn, account_id, text)
+            if saved:
+                bus.publish("usage.changed", {"account_id": account_id})
+                return {"account_id": account_id, "name": acct["name"], "ok": True, "quota": db.parse_quota_report(text)}
+            return {"account_id": account_id, "name": acct["name"], "ok": False, "detail": "Format kuota belum valid."}
+        except Exception as exc:
+            return {"account_id": account_id, "name": acct["name"], "ok": False, "detail": str(exc)[:180]}
+
+    async def sync_all_quotas_via_agents(self) -> dict:
+        with db.get_db() as conn:
+            ids = [a["id"] for a in db.list_accounts(conn) if a.get("enabled", 1)]
+        results = await asyncio.gather(*(self.sync_quota_via_agent(i) for i in ids)) if ids else []
+        synced = sum(1 for r in results if r.get("ok"))
+        return {"ok": True, "synced": synced, "total": len(ids), "results": list(results)}
+
+    def schedule_reaction_notice(self, room_id: str, msg_id: int, emoji: str) -> None:
+        """Debounce user emoji reactions (1.5s) and dispatch one contextual turn to the target agent."""
+        key = (room_id, msg_id)
+        old = self._reaction_timers.pop(key, None)
+        if old and not old.done():
+            old.cancel()
+
+        async def _fire() -> None:
+            try:
+                await asyncio.sleep(1.5)
+                await self._dispatch_reaction_turn(room_id, msg_id, emoji)
+            except asyncio.CancelledError:
+                return
+            finally:
+                self._reaction_timers.pop(key, None)
+
+        try:
+            task = asyncio.get_running_loop().create_task(_fire())
+            self._reaction_timers[key] = task
+        except RuntimeError:
+            pass
+
+    async def _dispatch_reaction_turn(self, room_id: str, msg_id: int, emoji: str) -> None:
+        with db.get_db() as conn:
+            room = db.get_room(conn, room_id)
+            target = db.get_message(conn, msg_id)
+        if not room or not target:
+            return
+        members = [m for m in (room.get("members") or []) if m.get("enabled", 1)]
+        if not members:
+            return
+        if target.get("sender_kind") == "muse":
+            member = next((m for m in members if m["id"] == target.get("sender_id")), None)
+        elif room.get("kind") == "direct":
+            member = members[0]
+        else:
+            return
+        if not member:
+            return
+        snippet = " ".join((target.get("content") or "(lampiran)").split())[:180]
+        meaning = describe_reaction_emoji(emoji)
+        prompt = (
+            f"[REAKSI EMOTICON PEMILIK] Pemilik baru saja memberi reaksi {emoji} ({meaning}) "
+            f'pada pesan: "{snippet}". '
+            "Tanggapilah secara singkat, natural, dan kontekstual seperti obrolan muse.ai. "
+            "Jika cocok, kamu juga boleh menempelkan reaksi emoticon balik di akhir dengan [REACT:emoji]."
+        )
+        lock = self._room_locks.setdefault(room_id, asyncio.Lock())
+        cancel_ev = asyncio.Event()
+        async with lock:
+            await self._run_single_reply(
+                room, member, prompt, mode="reaction", round_idx=1, total_rounds=1,
+                prev_relay_output="", attachments=None, cancel_ev=cancel_ev,
+            )
 
     async def sync_all_avatars(self) -> int:
         with db.get_db() as conn:
@@ -1121,61 +1353,92 @@ class MuseHub:
         finally:
             self._queue_depth[room_id] = max(0, self._queue_depth.get(room_id, 1) - 1)
 
+    def _group_plan_waves(self, plan: list[tuple[dict, int]], mode: str) -> list[list[tuple[dict, int]]]:
+        if mode == "relay":
+            return [[item] for item in plan]
+        waves: list[list[tuple[dict, int]]] = []
+        for member, round_idx in plan:
+            if waves and waves[-1][0][1] == round_idx:
+                waves[-1].append((member, round_idx))
+            else:
+                waves.append([(member, round_idx)])
+        return waves
+
+    async def _run_wave(
+        self, room: dict, wave: list[tuple[dict, int]], user_text: str, *, mode: str,
+        total_rounds: int, prev_output: str, prev_account_id: str, attachments: list[dict] | None,
+        cancel_ev: asyncio.Event, reply_preview: dict | None,
+    ) -> tuple[str, str, str]:
+        if len(wave) == 1:
+            member, round_idx = wave[0]
+            if prev_account_id and prev_account_id != member["id"]:
+                bus.publish("agent.relay", {"room_id": room["id"], "from_id": prev_account_id, "to_id": member["id"]})
+            out = await self._run_single_reply(
+                room, member, user_text, mode=mode, round_idx=round_idx, total_rounds=total_rounds,
+                prev_relay_output=prev_output, attachments=attachments if round_idx == 1 else None,
+                cancel_ev=cancel_ev, reply_preview=reply_preview,
+            )
+            return out or prev_output, out, member["id"]
+        outs = await asyncio.gather(*(
+            self._run_single_reply(
+                room, member, user_text, mode=mode, round_idx=round_idx, total_rounds=total_rounds,
+                prev_relay_output=prev_output, attachments=attachments if round_idx == 1 else None,
+                cancel_ev=cancel_ev, reply_preview=reply_preview,
+            )
+            for member, round_idx in wave
+        ))
+        non_empty = [o for o in outs if o]
+        return ("\n\n".join(non_empty) if non_empty else prev_output), (non_empty[-1] if non_empty else ""), wave[-1][0]["id"]
+
     async def _run_turn_locked(self, room_id, user_text, attachments, on_complete, *, reply_preview=None) -> None:
         last_output = ""
-        if True:
-            cancel_ev = asyncio.Event()
-            self._cancel_events[room_id] = cancel_ev
-            try:
-                with db.get_db() as conn:
-                    room = db.get_room(conn, room_id)
-                if not room:
-                    return
-                plan, mode = plan_responders(room, room.get("members", []), user_text, reply_preview=reply_preview)
-                if not plan:
-                    return
-                total_rounds = max(r for _, r in plan)
-                prev_output = ""
-                prev_account_id = ""
-                for member, round_idx in plan:
-                    if cancel_ev.is_set():
-                        break
-                    if prev_account_id and prev_account_id != member["id"]:
-                        bus.publish("agent.relay", {"room_id": room_id, "from_id": prev_account_id, "to_id": member["id"]})
-                    prev_output = await self._run_single_reply(
-                        room,
-                        member,
-                        user_text,
-                        mode=mode,
-                        round_idx=round_idx,
-                        total_rounds=total_rounds,
-                        prev_relay_output=prev_output,
-                        attachments=attachments if round_idx == 1 else None,
-                        cancel_ev=cancel_ev,
-                        reply_preview=reply_preview,
-                    )
-                    if prev_output:
-                        last_output = prev_output
-                    prev_account_id = member["id"]
-            finally:
-                self._cancel_events.pop(room_id, None)
-                bus.publish("typing", {"room_id": room_id, "active": False})
-                bus.publish("agent.state", {"room_id": room_id, "account_id": "", "state": "idle", "snippet": ""})
-                if on_complete is not None:
-                    try:
-                        on_complete(last_output)
-                    except Exception:
-                        log.debug('suppressed exception', exc_info=True)
+        cancel_ev = asyncio.Event()
+        self._cancel_events[room_id] = cancel_ev
+        try:
+            with db.get_db() as conn:
+                room = db.get_room(conn, room_id)
+            if not room:
+                return
+            plan, mode = plan_responders(room, room.get("members", []), user_text, reply_preview=reply_preview)
+            if not plan:
+                return
+            total_rounds = max(r for _, r in plan)
+            waves = self._group_plan_waves(plan, mode)
+            prev_output, prev_account_id = "", ""
+            for w_idx, wave in enumerate(waves):
+                if cancel_ev.is_set():
+                    break
+                if mode == "relay" and w_idx + 1 < len(waves):
+                    nxt = waves[w_idx + 1][0][0]
+                    self.prewarm_account(nxt["id"], nxt.get("muse_session_id") or "")
+                prev_output, wave_last, prev_account_id = await self._run_wave(
+                    room, wave, user_text, mode=mode, total_rounds=total_rounds,
+                    prev_output=prev_output, prev_account_id=prev_account_id,
+                    attachments=attachments, cancel_ev=cancel_ev, reply_preview=reply_preview,
+                )
+                if wave_last:
+                    last_output = wave_last
+        finally:
+            self._cancel_events.pop(room_id, None)
+            bus.publish("typing", {"room_id": room_id, "active": False})
+            bus.publish("agent.state", {"room_id": room_id, "account_id": "", "state": "idle", "snippet": ""})
+            if on_complete is not None:
+                try:
+                    on_complete(last_output)
+                except Exception:
+                    log.debug('suppressed exception', exc_info=True)
 
     async def _download_reply_media(self, room_id: str, msg_id: int, client: Any, res: ReplyResult) -> list[dict]:
         if not res.ok or not res.media_refs or not hasattr(client, "download_media"):
             return []
-        downloaded: list[tuple[bytes, str]] = []
-        for ref in res.media_refs:
-            try:
-                downloaded.append(await client.download_media(ref))
-            except Exception:
-                continue
+        sem = asyncio.Semaphore(3)
+
+        async def _one(ref: str):
+            async with sem:
+                return await client.download_media(ref)
+
+        results = await asyncio.gather(*(_one(r) for r in res.media_refs), return_exceptions=True)
+        downloaded = [r for r in results if isinstance(r, tuple) and len(r) == 2]
         return self._save_generated_files(room_id, msg_id, downloaded)
 
     def _finalize_reply_message(self, room_id: str, member: dict, msg_id: int, res: ReplyResult, saved_media: list[dict]) -> dict | None:
@@ -1302,7 +1565,8 @@ class MuseHub:
             if done_task:
                 bus.publish("tasks.changed", {"room_id": done_task["room_id"]})
         if QUOTA_MARKER in user_text and text.strip():
-            db.save_quota_snapshot(conn, member_id, text)
+            if db.save_quota_snapshot(conn, member_id, text):
+                bus.publish("usage.changed", {"account_id": member_id})
         if REFERRAL_MARKER in user_text and text.strip():
             if self._apply_referral_reply(conn, member_id, text):
                 bus.publish("accounts.changed", {"account_id": member_id})
@@ -1338,6 +1602,85 @@ class MuseHub:
             for rec in records:
                 db.record_approval(conn, member_id, rec.get("host", ""), rec.get("path", ""),
                                    rec.get("summary", ""), rec.get("decision", "allow_once"))
+
+    def _apply_agent_reactions(self, room_id: str, reply_msg_id: int, actor_name: str, emojis: list[str]) -> None:
+        if not emojis:
+            return
+        with db.get_db() as conn:
+            row = conn.execute(
+                "SELECT id FROM messages WHERE room_id = ? AND sender_kind = 'user' AND id < ? ORDER BY id DESC LIMIT 1",
+                (room_id, reply_msg_id),
+            ).fetchone()
+            if not row:
+                return
+            for em in emojis:
+                try:
+                    updated = db.toggle_message_reaction(conn, room_id, int(row["id"]), em, actor=actor_name)
+                    if updated:
+                        bus.publish("message.updated", {"room_id": room_id, "message": updated})
+                except ValueError:
+                    continue
+
+    def _spawn_late_quota_watch(self, room_id: str, msg_id: int, member_id: str, client: Any, res: ReplyResult) -> None:
+        async def _watch() -> None:
+            async with self._quota_watch_sem:
+                follow = await self._poll_quota_followup(client, res.session_id, res.baseline_seq)
+            if not follow:
+                return
+            with db.get_db() as conn:
+                saved = db.save_quota_snapshot(conn, member_id, follow)
+                updated = db.update_message(conn, msg_id, content=follow, status="done") if saved else None
+            if saved:
+                if updated:
+                    bus.publish("message.updated", {"room_id": room_id, "message": updated})
+                bus.publish("usage.changed", {"account_id": member_id})
+
+        task = asyncio.create_task(_watch())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _schedule_post_reply_tasks(self, room_id: str, msg_id: int, member_id: str, user_text: str, client: Any, res: ReplyResult) -> None:
+        if not res.ok:
+            return
+        if res.media_refs:
+            self._spawn_nonblocking_media_fetch(room_id, msg_id, client, res)
+        elif QUOTA_MARKER in user_text and not db.is_valid_quota_report(db.parse_quota_report(res.text), res.text):
+            self._spawn_late_quota_watch(room_id, msg_id, member_id, client, res)
+        else:
+            self._spawn_late_media_watch(room_id, msg_id, client, res, is_video=is_video_intent(user_text, res.text))
+
+    def _strip_and_apply_reactions(self, room_id: str, msg_id: int, actor_name: str, res: ReplyResult) -> ReplyResult:
+        if not (res.ok and res.text):
+            return res
+        clean_text, emojis = extract_agent_react_tags(res.text)
+        if not emojis:
+            return res
+        self._apply_agent_reactions(room_id, msg_id, actor_name, emojis)
+        return ReplyResult(
+            ok=res.ok, text=clean_text, error=res.error,
+            session_id=res.session_id, baseline_seq=res.baseline_seq, media_refs=res.media_refs,
+        )
+
+    def _spawn_nonblocking_media_fetch(self, room_id: str, msg_id: int, active_client: Any, res: ReplyResult) -> None:
+        async def _fetch() -> None:
+            try:
+                saved = await self._download_reply_media(room_id, msg_id, active_client, res)
+                if not saved:
+                    return
+                with db.get_db() as conn:
+                    msg = db.get_message(conn, msg_id)
+                if msg:
+                    bus.publish("message.updated", {"room_id": room_id, "message": msg})
+                bus.publish("media.ready", {
+                    "room_id": room_id, "message_id": msg_id,
+                    "count": len(saved), "filenames": [s["filename"] for s in saved],
+                })
+            except Exception:
+                log.debug("nonblocking media fetch failed", exc_info=True)
+
+        task = asyncio.create_task(_fetch())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     def _spawn_auto_allow(self, room: dict, member: dict, client: Any) -> asyncio.Task | None:
         if not ((room.get("auto_allow") or member.get("auto_allow")) and hasattr(client, "approve_pending")):
@@ -1453,17 +1796,20 @@ class MuseHub:
                 alt_acct, active_client, res = alt_pack
                 active_member = {**member, "id": alt_acct["id"], "name": alt_acct["name"]}
 
-        saved_media = await self._download_reply_media(room_id, placeholder["id"], active_client, res)
+        res = self._strip_and_apply_reactions(room_id, placeholder["id"], active_member["name"], res)
+        saved_media = (
+            await self._download_reply_media(room_id, placeholder["id"], active_client, res)
+            if (AVATAR_MARKER in user_text and res.ok and res.media_refs)
+            else []
+        )
         updated = self._finalize_reply_message(room_id, active_member, placeholder["id"], res, saved_media)
         self._record_reply_telemetry(room, active_member, user_text, prompt, res, saved_media)
         if mode == "majelis" and round_idx == 3 and res.ok and res.text.strip():
             self._record_majelis_synthesis(room, active_member, res.text)
         bus.publish("message.updated", {"room_id": room_id, "message": updated})
         bus.publish("agent.state", {"room_id": room_id, "account_id": active_member["id"], "name": active_member["name"], "state": "done" if res.ok else "error", "snippet": (res.text[:80] if res.ok else res.error[:60])})
-        if res.ok and not saved_media:
-            self._spawn_late_media_watch(
-                room_id, placeholder["id"], active_client, res, is_video=is_video_intent(user_text, res.text)
-            )
+        if not saved_media:
+            self._schedule_post_reply_tasks(room_id, placeholder["id"], active_member["id"], user_text, active_client, res)
         return res.text if res.ok else prev_relay_output
 
     async def aclose(self) -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Callable
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, File as _File, HTTPException, Request, Response, UploadFile as _UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
@@ -230,6 +230,7 @@ def export_room(room_id: str) -> PlainTextResponse:
 
 class MessageReactionIn(BaseModel):
     emoji: str = Field(min_length=1, max_length=16)
+    notify_agent: bool = True
 
 
 class DirectSessionSelectIn(BaseModel):
@@ -316,7 +317,19 @@ def toggle_room_message_reaction(room_id: str, msg_id: int, payload: MessageReac
     if not updated:
         raise HTTPException(status_code=404, detail="Pesan tidak ditemukan.")
     bus.publish("message.updated", {"room_id": room_id, "message": updated})
-    return {"ok": True, "message": updated}
+    added = "user" in ((updated.get("reactions") or {}).get(payload.emoji.strip()) or [])
+    notified = False
+    if added and payload.notify_agent and _hub_getter is not None:
+        _hub_getter().schedule_reaction_notice(room_id, msg_id, payload.emoji.strip())
+        notified = True
+    return {"ok": True, "message": updated, "added": added, "notified_agent": notified}
+
+
+@router.post("/api/rooms/{room_id}/warm")
+async def warm_room_route(room_id: str) -> dict:
+    """Speculatively warm Noise tunnels for awake room members (0 tokens)."""
+    assert _hub_getter is not None
+    return await _hub_getter().warm_room(room_id)
 
 
 @router.post("/api/rooms/{room_id}/messages/{msg_id}/retry")
@@ -453,8 +466,13 @@ def _decide(room_id: str, decision_id: int, status: str) -> dict:
 @router.get("/api/usage")
 def get_usage() -> dict:
     with db.get_db() as conn:
-        return {"accounts": db.usage_summary(conn),
-                "note": "est_tokens = estimasi lokal chars/4 dari lalu lintas Majelis; kuota resmi Muse dilaporkan terhadap jatah langganan, lihat quota_snapshot."}
+        accounts = db.usage_summary(conn)
+        totals = db.usage_totals(accounts)
+        return {
+            "accounts": accounts,
+            "totals": totals,
+            "note": "est_tokens = estimasi lokal chars/4 dari lalu lintas Majelis; kuota resmi Muse dilaporkan terhadap jatah langganan, lihat quota_snapshot.",
+        }
 
 
 class FeatureIn(BaseModel):
@@ -497,7 +515,36 @@ async def sync_usage() -> dict:
         + (" Endpoint kuota HTTP langsung tidak tersedia di muse.ai — gunakan 'Cek Kuota via Agent' untuk snapshot resmi." if synced == 0 else f" Kuota langsung: {synced} akun.")
     )
     with db.get_db() as conn:
-        return {"ok": True, "synced": synced, "synced_referrals": synced_refs, "note": note, "accounts": db.usage_summary(conn)}
+        accounts = db.usage_summary(conn)
+        return {"ok": True, "synced": synced, "synced_referrals": synced_refs, "note": note, "totals": db.usage_totals(accounts), "accounts": accounts}
+
+
+@router.post("/api/usage/sync-agents")
+async def sync_usage_via_agents() -> dict:
+    """Sync quota for all awake accounts in parallel on isolated sessions (no Main Chat clutter)."""
+    assert _hub_getter is not None
+    hub = _hub_getter()
+    res = await hub.sync_all_quotas_via_agents()
+    synced_refs = await hub.sync_all_referrals()
+    with db.get_db() as conn:
+        accounts = db.usage_summary(conn)
+        totals = db.usage_totals(accounts)
+    note = f"Kuota tersinkron: {res['synced']}/{res['total']} akun · Referral: {synced_refs} akun."
+    return {"ok": True, **res, "synced_referrals": synced_refs, "note": note, "totals": totals, "accounts": accounts}
+
+
+@router.post("/api/accounts/sync-names")
+async def sync_all_account_names_route() -> dict:
+    """Pull native agent display names from Muse VMs for every awake account."""
+    assert _hub_getter is not None
+    return await _hub_getter().sync_all_account_names()
+
+
+@router.post("/api/accounts/{account_id}/sync-name")
+async def sync_one_account_name_route(account_id: str) -> dict:
+    """Pull native agent display name from one Muse VM and sync direct room name."""
+    assert _hub_getter is not None
+    return await _hub_getter().sync_account_name_from_muse(account_id)
 
 
 class AccountEmailIn(BaseModel):
@@ -901,8 +948,84 @@ def create_skill_template(payload: SkillTemplateIn) -> dict:
     return {"template": tpl}
 
 
+class ApplySkillIn(BaseModel):
+    sync_vm: bool = False
+
+
+class ApplySkillBulkIn(BaseModel):
+    account_ids: list[str] = Field(min_length=1, max_length=30)
+    sync_vm: bool = False
+
+
+async def _plant_skill_on_vm(hub, account_id: str, tpl: dict) -> tuple[bool, str]:
+    from app.skill_import import render_vm_skill_markdown, slugify_skill
+    vm_path = f"skills/{slugify_skill(tpl['name'])}/SKILL.md"
+    try:
+        await hub.write_vm_file(account_id, vm_path, render_vm_skill_markdown(tpl), append=False)
+        return True, vm_path
+    except Exception:
+        return False, vm_path
+
+
+@router.put("/api/skills/templates/{template_id}")
+def update_skill_template_route(template_id: int, payload: SkillTemplateIn) -> dict:
+    with db.get_db() as conn:
+        tpl = db.update_skill_template(
+            conn, template_id,
+            name=payload.name, category=payload.category,
+            desk_role=payload.desk_role, role_prompt=payload.role_prompt,
+        )
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Template skill tidak ditemukan")
+    return {"ok": True, "template": tpl}
+
+
+@router.delete("/api/skills/templates/{template_id}")
+def delete_skill_template_route(template_id: int) -> dict:
+    with db.get_db() as conn:
+        ok = db.delete_skill_template(conn, template_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Template skill tidak ditemukan")
+    return {"ok": True}
+
+
+@router.post("/api/skills/templates/import")
+async def import_skill_templates_route(file: _UploadFile = _File(...)) -> dict:
+    from app.skill_import import MAX_SKILL_UPLOAD_BYTES, parse_skill_upload
+    raw = await file.read(MAX_SKILL_UPLOAD_BYTES + 1)
+    try:
+        items = parse_skill_upload(file.filename or "skill.md", raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    saved: list[dict] = []
+    with db.get_db() as conn:
+        for item in items:
+            saved.append(db.create_skill_template(
+                conn, item["name"], item["category"], item["desk_role"], item["role_prompt"]
+            ))
+    log_event("skill_template.import", count=len(saved))
+    return {"ok": True, "imported": len(saved), "templates": saved}
+
+
+@router.post("/api/skills/templates/{template_id}/apply-bulk")
+async def apply_skill_bulk_route(template_id: int, payload: ApplySkillBulkIn) -> dict:
+    import asyncio as _asyncio
+    with db.get_db() as conn:
+        tpl = db.get_skill_template(conn, template_id)
+        if not tpl:
+            raise HTTPException(status_code=404, detail="Template skill tidak ditemukan")
+        applied_ids = [aid for aid in payload.account_ids if db.apply_skill_template(conn, aid, tpl)]
+    vm_ok = 0
+    if payload.sync_vm and applied_ids and _hub_getter is not None:
+        hub = _hub_getter()
+        res = await _asyncio.gather(*(_plant_skill_on_vm(hub, aid, tpl) for aid in applied_ids))
+        vm_ok = sum(1 for ok, _p in res if ok)
+    bus.publish("accounts.changed", {})
+    return {"ok": True, "applied": len(applied_ids), "vm_synced": vm_ok, "template": tpl["name"]}
+
+
 @router.post("/api/accounts/{account_id}/apply-skill/{template_id}")
-def apply_skill(account_id: str, template_id: int) -> dict:
+async def apply_skill(account_id: str, template_id: int, payload: ApplySkillIn | None = None) -> dict:
     with db.get_db() as conn:
         tpl = db.get_skill_template(conn, template_id)
         if not tpl:
@@ -910,8 +1033,11 @@ def apply_skill(account_id: str, template_id: int) -> dict:
         ok = db.apply_skill_template(conn, account_id, tpl)
     if not ok:
         raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+    vm_synced, vm_path = False, ""
+    if payload and payload.sync_vm and _hub_getter is not None:
+        vm_synced, vm_path = await _plant_skill_on_vm(_hub_getter(), account_id, tpl)
     bus.publish("accounts.changed", {"account_id": account_id})
-    return {"ok": True, "template": tpl["name"]}
+    return {"ok": True, "template": tpl["name"], "vm_synced": vm_synced, "vm_path": vm_path}
 
 
 @router.post("/api/rooms/{room_id}/delegate")
@@ -1019,7 +1145,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "9.3.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
+    return {"version": "9.4.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -2028,7 +2154,7 @@ async def check_github_updates() -> dict:
     """Check public GitHub Releases/commits for DavidTimoteus/Majelis-Muse (zero token required)."""
     import asyncio as _asyncio
 
-    current = "9.3.0"
+    current = "9.4.0"
     try:
         return await _asyncio.wait_for(_asyncio.to_thread(_fetch_github_latest, current), timeout=12.0)
     except Exception as exc:

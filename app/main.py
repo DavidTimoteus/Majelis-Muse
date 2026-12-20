@@ -62,7 +62,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-APP_VERSION = "9.3.0"
+APP_VERSION = "9.4.0"
 app = FastAPI(title="Majelis Muse Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -92,6 +92,7 @@ class MuseAccountIn(BaseModel):
     linked_email: str | None = Field(default=None, max_length=160)
     secret: str | None = Field(default=None, max_length=60_000)
     enabled: bool = True
+    sync_name_to_vm: bool = False
 
 
 class RoomIn(BaseModel):
@@ -355,6 +356,10 @@ async def save_account(payload: MuseAccountIn) -> dict:
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai.") from exc
     await HUB.drop_client(aid)
+    if payload.sync_name_to_vm and existing:
+        asyncio.create_task(HUB.push_name_to_muse_vm(aid, payload.name))
+    elif not existing and payload.name.strip().lower() in ("muse", "agen muse", "agent", "default"):
+        asyncio.create_task(HUB.sync_account_name_from_muse(aid))
     bus.publish("accounts.changed", {"account_id": aid})
     return {"ok": True, "id": aid}
 

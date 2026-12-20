@@ -220,13 +220,67 @@ def _retry_sleep(resp: Any, attempt: int) -> None:
     time.sleep(delay)
 
 
-def _request_with_retry(method: str, url: str, **kwargs: Any):
-    rq = _rq()
-    fn = rq.get if method == "GET" else rq.post
+_SESSION_POOL: dict[str, Any] = {}
+_SESSION_POOL_LOCK = threading.Lock()
+_ACCESS_TOKEN_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+_ACCESS_TOKEN_TTL = 240.0
+
+
+def _get_http_session(proxy_url: str = ""):
+    key = proxy_url or "__direct__"
+    with _SESSION_POOL_LOCK:
+        sess = _SESSION_POOL.get(key)
+        if sess is not None:
+            return sess
+        rq = _rq()
+        sess = rq.Session(impersonate="chrome")
+        if len(_SESSION_POOL) >= 16:
+            old_key = next(iter(_SESSION_POOL))
+            old_sess = _SESSION_POOL.pop(old_key, None)
+            try:
+                if old_sess and hasattr(old_sess, "close"):
+                    old_sess.close()
+            except Exception:
+                pass
+        _SESSION_POOL[key] = sess
+        return sess
+
+
+def _invalidate_access_token(cookies: str, proxy_url: str = "") -> None:
+    import hashlib
+    ck = hashlib.sha256((cookies or "").encode("utf-8")).hexdigest()[:24]
+    with _SESSION_POOL_LOCK:
+        _ACCESS_TOKEN_CACHE.pop((ck, proxy_url or ""), None)
+
+
+def _pick_request_callable(method: str, proxy_url: str):
+    try:
+        sess = _get_http_session(proxy_url)
+        return sess.get if method == "GET" else sess.post
+    except Exception:
+        rq = _rq()
+        return rq.get if method == "GET" else rq.post
+
+
+def _request_with_retry(method: str, url: str, *, retries: int = 3, **kwargs: Any):
+    px = kwargs.get("proxies")
+    proxy_url = str(px.get("https") or px.get("http") or "") if isinstance(px, dict) else ""
+    fn = _pick_request_callable(method, proxy_url)
     last_resp = None
-    for attempt in range(3):
-        resp = fn(url, impersonate="chrome", **kwargs)
-        if resp.status_code not in RETRYABLE_HTTP or attempt == 2:
+    total = max(1, retries)
+    for attempt in range(total):
+        try:
+            resp = fn(url, impersonate="chrome", **kwargs)
+        except Exception:
+            with _SESSION_POOL_LOCK:
+                _SESSION_POOL.pop(proxy_url or "__direct__", None)
+            if attempt + 1 >= total:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+            rq = _rq()
+            fn = rq.get if method == "GET" else rq.post
+            continue
+        if resp.status_code not in RETRYABLE_HTTP or attempt + 1 >= total:
             return resp
         last_resp = resp
         _retry_sleep(resp, attempt)
@@ -288,7 +342,16 @@ def fetch_access_token(
     proxy_url: str = "",
     region: str = "US",
     on_cookie_refresh: Callable[[str], None] | None = None,
+    force_refresh: bool = False,
 ) -> str:
+    import hashlib
+    ck = hashlib.sha256((cookies or "").encode("utf-8")).hexdigest()[:24]
+    cache_key = (ck, proxy_url or "")
+    if not force_refresh:
+        with _SESSION_POOL_LOCK:
+            hit = _ACCESS_TOKEN_CACHE.get(cache_key)
+        if hit and (time.monotonic() - hit[0]) < _ACCESS_TOKEN_TTL:
+            return hit[1]
     r = _request_with_retry(
         "POST", "https://muse.ai/api/auth/check",
         headers=_headers(cookies, region=region), proxies=_proxies(proxy_url), data=b"", timeout=25,
@@ -296,13 +359,17 @@ def fetch_access_token(
     if r.status_code == 200:
         _apply_cookie_refresh(cookies, r, on_cookie_refresh)
     if r.status_code in (401, 403):
+        _invalidate_access_token(cookies, proxy_url)
         raise MuseError(f"Sesi Muse kedaluwarsa (/api/auth/check HTTP {r.status_code}).")
     if r.status_code != 200:
         raise MuseError(f"muse.ai /api/auth/check HTTP {r.status_code}.")
     token = (r.json() or {}).get("access_token") or ""
     if not token:
         raise MuseError("access_token kosong dari muse.ai.")
-    return str(token)
+    tok_s = str(token)
+    with _SESSION_POOL_LOCK:
+        _ACCESS_TOKEN_CACHE[cache_key] = (time.monotonic(), tok_s)
+    return tok_s
 
 
 def fetch_hatch_token(cookies: str, access_token: str, vm_id: str, *, proxy_url: str = "") -> str:
@@ -395,8 +462,8 @@ def fetch_usage_direct(cookies: str, *, proxy_url: str = "") -> dict | None:
     """
     for path in USAGE_CANDIDATE_PATHS:
         try:
-            r = _request_with_retry("GET", f"https://muse.ai{path}",
-                                    headers=_headers(cookies), proxies=_proxies(proxy_url), timeout=20)
+            r = _request_with_retry("GET", f"https://muse.ai{path}", retries=1,
+                                    headers=_headers(cookies), proxies=_proxies(proxy_url), timeout=6)
         except Exception:
             continue
         if r.status_code != 200:
@@ -1253,6 +1320,58 @@ def _download_avatar_videos(gw: MuseGateway, targets: list[tuple[str, str]]) -> 
     return videos
 
 
+_GENERIC_AGENT_NAMES = frozenset({"", "-", "none", "null", "unknown", "default", "agent", "muse agent", "ai"})
+_MD_NAME_RE = re.compile(r"^(\s*[-*]?\s*(?:\*\*)?(?:name|nama|agent\s*name)(?:\*\*)?\s*:\s*(?:\*\*)?\s*)(.+)$", re.I | re.M)
+_MD_H1_RE = re.compile(r"^\s*#\s+(.+)$", re.M)
+
+
+def _clean_native_name(raw: Any) -> str:
+    val = " ".join(str(raw or "").strip().strip("*`\"' ").split())[:48]
+    return "" if val.lower() in _GENERIC_AGENT_NAMES else val
+
+
+def extract_native_agent_name(
+    ident: dict[str, Any] | None = None,
+    identity_md: str = "",
+    session_info: dict[str, Any] | None = None,
+) -> str:
+    """Resolve real agent display name from /api/identity, IDENTITY.md, or /api/session."""
+    if isinstance(ident, dict):
+        for key in ("name", "agent_name", "display_name", "bot_name", "persona_name"):
+            found = _clean_native_name(ident.get(key))
+            if found:
+                return found
+    if identity_md:
+        m = _MD_NAME_RE.search(identity_md)
+        if m:
+            found = _clean_native_name(m.group(2))
+            if found:
+                return found
+        h = _MD_H1_RE.search(identity_md)
+        if h and "identity" not in h.group(1).lower():
+            found = _clean_native_name(h.group(1))
+            if found:
+                return found
+    if isinstance(session_info, dict):
+        for key in ("agent_name", "assistant_name", "bot_name", "display_name"):
+            found = _clean_native_name(session_info.get(key))
+            if found:
+                return found
+    return ""
+
+
+def update_identity_md_name(md_text: str, new_name: str) -> str:
+    """Replace or insert the Name field inside a Muse VM IDENTITY.md file."""
+    clean = " ".join((new_name or "").split())[:48]
+    if not clean:
+        return md_text
+    if not (md_text or "").strip():
+        return f"# Identity\n\n- **Name:** {clean}\n"
+    if _MD_NAME_RE.search(md_text):
+        return _MD_NAME_RE.sub(lambda m: f"{m.group(1)}{clean}", md_text, count=1)
+    return f"- **Name:** {clean}\n\n{md_text.lstrip()}"
+
+
 class MuseAccountClient:
     """Async per-account client for one muse.ai account with reconnect retry & media fetch."""
 
@@ -1603,6 +1722,35 @@ class MuseAccountClient:
             msgs[-1]["attachments"] = list(msgs[-1].get("attachments") or []) + pending_atts
         return msgs
 
+    async def fetch_native_identity(self) -> dict[str, Any]:
+        """Read native agent name (+ optional avatar dict) from VM /api/identity and IDENTITY.md."""
+        gw = await self._gw_live()
+        ident: dict[str, Any] = {}
+        try:
+            raw = await asyncio.to_thread(gw.call_json, "identity", body={}, timeout=10)
+            if isinstance(raw, dict):
+                ident = raw
+        except Exception:
+            ident = {}
+        name = extract_native_agent_name(ident)
+        if not name:
+            try:
+                md = await self.read_vm_file("IDENTITY.md")
+                name = extract_native_agent_name(ident, md)
+            except Exception:
+                pass
+        return {"name": name, "identity": ident}
+
+    async def warm(self, session_id: str = "") -> bool:
+        """Speculatively warm the Noise tunnel and cached baseline seq (0 tokens)."""
+        try:
+            gw = await self._gw_live()
+            if session_id:
+                await self._baseline_for(gw, session_id)
+            return True
+        except Exception:
+            return False
+
     async def _fetch_avatar_bundle_once(self) -> tuple[bytes, str, dict[str, bytes]]:
         gw = await self._gw_live()
         ident = await asyncio.to_thread(gw.call_json, "identity", body={}, timeout=10)
@@ -1610,6 +1758,7 @@ class MuseAccountClient:
         rel = str(av.get("image_path") or av.get("darkmode_image_path") or "").strip()
         if not rel:
             raise MuseError("Akun ini belum memiliki avatar aktif di muse.ai.")
+        self._last_native_name = extract_native_agent_name(ident)
         img_bytes, img_name = await asyncio.to_thread(gw.download_media, rel, timeout=30.0)
         videos = await asyncio.to_thread(_download_avatar_videos, gw, _avatar_video_targets(av))
         return img_bytes, img_name, videos

@@ -8,7 +8,7 @@
     <link rel="stylesheet" href="/static/styles.css">
     <link rel="manifest" href="/static/manifest.webmanifest">
     <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
-    <meta name="theme-color" content="#c96f4a">
+    <meta name="theme-color" content="#b8532f">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
 </head>
@@ -326,6 +326,7 @@
                     </div>
                     <div class="page-head-acts">
                         <button id="agentsViewModeBtn" class="btn soft sm" type="button">Tampilan: Kartu</button>
+                        <button id="syncAllNamesBtn" class="btn soft sm" type="button">Sync Nama Muse</button>
                         <button id="autoApproveAllOnBtn" class="btn soft sm" type="button">Auto-Approve Semua: ON</button>
                         <button id="autoApproveAllOffBtn" class="btn soft sm" type="button">Matikan Semua</button>
                         <button id="addAgentBtn" class="btn primary sm" type="button">+ Tambah Agen</button>
@@ -352,7 +353,7 @@
                         <button id="syncAllUsageBtn" class="btn primary sm btn-magnetic" type="button">Sync Semua</button>
                     </div>
                 </header>
-                <div id="quotaSummaryStrip" class="kpi-strip"></div>
+                <div id="quotaSummaryStrip" class="kpi-strip kpi-strip-5"></div>
                 <div id="quotaSyncStatus" class="sync-notice" hidden></div>
                 <div class="page-split-2">
                     <div>
@@ -515,7 +516,7 @@
                                 <div class="ledger-row"><span class="muted">Cookie &amp; Kredensial</span><span class="org-pill mono ok">AES-256-GCM</span></div>
                                 <div class="ledger-row"><span class="muted">Anti DNS Leak</span><span class="org-pill mono ok">socks5h:// Auto</span></div>
                                 <div class="ledger-row"><span class="muted">Mode Workspace</span><span class="org-pill mono">Pure muse.ai</span></div>
-                                <div class="ledger-row"><span class="muted">Cache Offline PWA</span><span id="pwaCacheLabel" class="org-pill mono">majelis-shell-v42</span></div>
+                                <div class="ledger-row"><span class="muted">Cache Offline PWA</span><span id="pwaCacheLabel" class="org-pill mono">majelis-shell-v44</span></div>
                                 <div class="ledger-row"><span class="muted">Notifikasi Browser</span><button id="notifOptInBtn" class="btn soft sm" type="button" aria-pressed="false">Aktifkan Notifikasi Browser</button></div>
                             </div>
                         </div>

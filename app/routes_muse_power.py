@@ -37,11 +37,18 @@ def bind_power_hub(getter: Callable) -> APIRouter:
     return router
 
 
+import re as _re
+
+_VM_SKILL_PATH_RE = _re.compile(r"^skills/[a-z0-9][a-z0-9_-]{0,47}/SKILL\.md$")
+
+
 def _safe_vm_md_path(raw: str) -> str:
     p = (raw or "").strip().lstrip("/").replace("\\", "/")
     if p in _VM_CORE_SET:
         return p
     if p.startswith("memory/") and p.endswith(".md") and p.count("/") == 1 and ".." not in p:
+        return p
+    if _VM_SKILL_PATH_RE.match(p):
         return p
     raise HTTPException(status_code=422, detail=f"Path file VM tidak diizinkan: {raw!r}")
 

@@ -132,6 +132,7 @@ const roomsMethods = {
         this.renderRoomHeader();
         this.renderStudioFloor();
         this.renderTaskAssigneeOptions();
+        this.api(`/api/rooms/${encodeURIComponent(roomId)}/warm`, { method: "POST" }).catch(() => {});
         const room = this.currentRoom();
         document.getElementById("briefInput").value = room?.brief || "";
         this.syncDirectSessionsVisibility?.(room);
