@@ -51,9 +51,19 @@ UA = (
 )
 GATEWAY_HOST = "hatch.metaaivm.com"
 HATCH_APP_ID = "hatch-web"
-IDLE_CLOSE_SECONDS = 900.0
+IDLE_CLOSE_SECONDS = 120.0
 INLINE_IMAGE_MAX_BYTES = 3_500_000
 RETRYABLE_HTTP = (429, 502, 503, 504)
+_WS_TRANSPORT_HINTS = (
+    "ws_recv", "ws_send", "curl: (56)", "curl: (43)", "curl: (35)", "curl: (52)",
+    "curl: (55)", "connection closed abruptly", "connection was reset", "recv failure",
+    "broken pipe", "eof", "stream reset", "timeout menunggu frame", "socket is closed",
+)
+
+
+def _is_ws_transport_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return any(h in msg for h in _WS_TRANSPORT_HINTS)
 _SANDBOX_RE = re.compile(r"sandbox://([^\s\"'<>)\]]+)")
 _MEDIA_RAW_RE = re.compile(r"/media/raw/([^\s\"'<>)\]]+)")
 
@@ -123,6 +133,8 @@ ROUTES: dict[str, dict[str, Any]] = {
     "voice.active.save": {"http": "POST", "path": "/api/voice/active-voice"},
     "voice.available": {"http": "GET", "path": "/api/voice/available-voices"},
     "voice.catalog": {"http": "GET", "path": "/api/voice/catalog"},
+    "avatar.videos": {"http": "GET", "path": "/avatar/videos"},
+    "avatar.assets": {"http": "GET", "path": "/avatar/assets"},
 }
 
 DIRECT_FEATURES = {
@@ -881,6 +893,15 @@ def prepare_stream_items(
     return items
 
 
+def _close_ws_quietly(ws: Any) -> None:
+    if ws is None:
+        return
+    try:
+        ws.close()
+    except Exception:
+        pass
+
+
 class MuseGateway:
     """Thread-safe Noise_XX + multi-chunk protobuf tunnel to one muse.ai VM."""
 
@@ -899,6 +920,7 @@ class MuseGateway:
         self._chunks: dict[int, dict[int, bytes]] = {}
         self._stream_id = 1
         self._lock = threading.Lock()
+        self._dead = False
 
         if transport_factory is not None:
             self.ws = transport_factory("wss://mock/noise", timeout)
@@ -921,6 +943,7 @@ class MuseGateway:
 
         last_exc: Exception | None = None
         for attempt in range(3):
+            ws = None
             try:
                 ws = WebSocket()
                 ws_kw: dict[str, Any] = {
@@ -936,9 +959,10 @@ class MuseGateway:
                 return ws
             except Exception as exc:
                 last_exc = exc
+                _close_ws_quietly(ws)
                 if attempt == 0:
                     wake_vm(self.cookies, access, self.vm_id, proxy_url=self.proxy_url)
-                time.sleep(2.0 + attempt)
+                time.sleep(1.5 + attempt)
         raise MuseError(f"Gagal membuka tunnel Muse VM ({type(last_exc).__name__}).")
 
     def _handshake(self, timeout: float) -> None:
@@ -984,38 +1008,56 @@ class MuseGateway:
             tf = P["NoiseTransportFrame"](chunk_id=chunk_id, chunk_index=idx, total_chunks=total, payload=part)
             self.ws.send_bytes(self.noise.encrypt(tf.SerializeToString()))
 
+    def _mark_dead_and_close(self) -> None:
+        self._dead = True
+        self._chunks.clear()
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+    def _consume_raw_frame(self, sf: Any, collected: bytearray) -> tuple[int, bool]:
+        kind = sf.WhichOneof("kind")
+        if kind == "response":
+            collected.extend(sf.response.body)
+            return sf.response.status, bool(sf.response.end_body)
+        if kind == "body_chunk":
+            collected.extend(sf.body_chunk.data)
+            return -1, bool(sf.body_chunk.end_body)
+        if kind == "reset":
+            raise MuseError(f"Muse stream reset: {sf.reset.reason}")
+        return -1, False
+
+    def _call_raw_unlocked(self, verb: str, path: str, body: bytes, timeout: float, service: int) -> tuple[int, bytes]:
+        sid = self._stream_id
+        self._stream_id += 2
+        self._send_req(sid, verb, path, body, service=service)
+        collected = bytearray()
+        status = 200
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            sf = self._read_service_frame(max(1.0, deadline - time.monotonic()))
+            if sf.stream_id != sid:
+                continue
+            new_status, done = self._consume_raw_frame(sf, collected)
+            if new_status >= 0:
+                status = new_status
+            if done:
+                break
+        return status, bytes(collected)
+
     def call_raw(
         self, verb: str, path: str, body: bytes = b"", timeout: float = 40.0, *, service: int = 0
     ) -> tuple[int, bytes]:
-        P = get_proto_classes()
         with self._lock:
-            sid = self._stream_id
-            self._stream_id += 2
-            self._send_req(sid, verb, path, body, service=service)
-            collected = bytearray()
-            status = 200
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                raw_sr = self._read_reassembled(max(1.0, deadline - time.monotonic()))
-                sr = P["ServiceResponse"]()
-                sr.ParseFromString(raw_sr)
-                sf = P["ServiceFrame"]()
-                sf.ParseFromString(sr.payload)
-                if sf.stream_id != sid:
-                    continue
-                kind = sf.WhichOneof("kind")
-                if kind == "response":
-                    status = sf.response.status
-                    collected.extend(sf.response.body)
-                    if sf.response.end_body:
-                        break
-                elif kind == "body_chunk":
-                    collected.extend(sf.body_chunk.data)
-                    if sf.body_chunk.end_body:
-                        break
-                elif kind == "reset":
-                    raise MuseError(f"Muse stream reset: {sf.reset.reason}")
-            return status, bytes(collected)
+            if self._dead:
+                raise MuseError("Muse WebSocket tunnel sudah tertutup.")
+            try:
+                return self._call_raw_unlocked(verb, path, body, timeout, service)
+            except Exception as exc:
+                if _is_ws_transport_error(exc):
+                    self._mark_dead_and_close()
+                raise
 
     def call_json(
         self,
@@ -1148,6 +1190,38 @@ class MuseGateway:
                 break
         return cs_error
 
+    def _finalize_stream_reply(
+        self, cs_error: str, tracker: _SubscribeTracker, is_cancelled: Callable[[], bool] | None
+    ) -> tuple[str, list[str], int]:
+        if cs_error and not tracker.current_text() and not tracker.refs:
+            raise MuseError(cs_error)
+        if is_cancelled and is_cancelled() and not tracker.current_text():
+            return "(Dihentikan)", tracker.refs, tracker.last_seq
+        return tracker.current_text(), tracker.refs, tracker.last_seq
+
+    def _stream_reply_unlocked(
+        self,
+        session_id: str,
+        body: dict[str, Any],
+        after_seq: int,
+        on_delta: Callable[[str], None] | None,
+        on_activity: Callable[[dict[str, str]], None] | None,
+        is_cancelled: Callable[[], bool] | None,
+        timeout: float,
+    ) -> tuple[str, list[str], int] | None:
+        sub_id = self._open_subscribe_unlocked(session_id, after_seq, min(8.0, timeout))
+        if sub_id is None:
+            return None
+        cs_id = self._stream_id
+        self._stream_id += 2
+        self._send_req(cs_id, "POST", ROUTES["chat.stream"]["path"], json.dumps(body).encode("utf-8"), service=0)
+        tracker = _SubscribeTracker(session_id, after_seq=after_seq)
+        try:
+            cs_error = self._read_subscribe_loop(sub_id, cs_id, tracker, on_delta, is_cancelled, timeout, on_activity)
+        finally:
+            self._cancel_stream_unlocked(sub_id)
+        return self._finalize_stream_reply(cs_error, tracker, is_cancelled)
+
     def stream_reply(
         self,
         session_id: str,
@@ -1161,22 +1235,14 @@ class MuseGateway:
     ) -> tuple[str, list[str], int] | None:
         """Open /chat/subscribe NDJSON stream, dispatch /chat/stream, return immediately on done."""
         with self._lock:
-            sub_id = self._open_subscribe_unlocked(session_id, after_seq, min(8.0, timeout))
-            if sub_id is None:
-                return None
-            cs_id = self._stream_id
-            self._stream_id += 2
-            self._send_req(cs_id, "POST", ROUTES["chat.stream"]["path"], json.dumps(body).encode("utf-8"), service=0)
-            tracker = _SubscribeTracker(session_id, after_seq=after_seq)
+            if self._dead:
+                raise MuseError("Muse WebSocket tunnel sudah tertutup.")
             try:
-                cs_error = self._read_subscribe_loop(sub_id, cs_id, tracker, on_delta, is_cancelled, timeout, on_activity)
-            finally:
-                self._cancel_stream_unlocked(sub_id)
-            if cs_error and not tracker.current_text() and not tracker.refs:
-                raise MuseError(cs_error)
-            if is_cancelled and is_cancelled() and not tracker.current_text():
-                return "(Dihentikan)", tracker.refs, tracker.last_seq
-            return tracker.current_text(), tracker.refs, tracker.last_seq
+                return self._stream_reply_unlocked(session_id, body, after_seq, on_delta, on_activity, is_cancelled, timeout)
+            except Exception as exc:
+                if _is_ws_transport_error(exc):
+                    self._mark_dead_and_close()
+                raise
 
     def upload_file(self, rel_path: str, data: bytes) -> None:
         self.call_json(
@@ -1201,10 +1267,7 @@ class MuseGateway:
         return data, filename
 
     def close(self) -> None:
-        try:
-            self.ws.close()
-        except Exception:
-            pass
+        self._mark_dead_and_close()
 
 
 def _is_missing_session_error(exc: Exception) -> bool:
@@ -1414,6 +1477,7 @@ class MuseAccountClient:
         self.proxy_url = proxy_url
         self._on_cookie_refresh = on_cookie_refresh
         self._lock = asyncio.Lock()
+        self._gw_lock = asyncio.Lock()
         self._gw: MuseGateway | None = None
         self._last_used = 0.0
         self._session_seq: dict[str, int] = {}
@@ -1425,14 +1489,47 @@ class MuseAccountClient:
             self._on_cookie_refresh(updated_cookies)
 
     async def _gw_live(self) -> MuseGateway:
-        if self._gw is not None and (time.monotonic() - self._last_used) > IDLE_CLOSE_SECONDS:
-            self._gw.close()
-            self._gw = None
-        if self._gw is None:
-            self._gw = await asyncio.to_thread(MuseGateway, self.cookies, vm_id=self.vm_id, proxy_url=self.proxy_url)
-            self.vm_id = self._gw.vm_id
-        self._last_used = time.monotonic()
-        return self._gw
+        async with self._gw_lock:
+            stale = self._gw is not None and (
+                getattr(self._gw, "_dead", False) or (time.monotonic() - self._last_used) > IDLE_CLOSE_SECONDS
+            )
+            if stale:
+                self._drop_gw()
+            if self._gw is None:
+                self._gw = await asyncio.to_thread(MuseGateway, self.cookies, vm_id=self.vm_id, proxy_url=self.proxy_url)
+                self.vm_id = self._gw.vm_id
+            self._last_used = time.monotonic()
+            return self._gw
+
+    async def _recover_dead_gw(self, gw: MuseGateway, wake_on_retry: bool) -> None:
+        async with self._gw_lock:
+            if self._gw is gw:
+                self._drop_gw()
+        if wake_on_retry:
+            try:
+                await self.wake()
+            except Exception:
+                pass
+        await asyncio.sleep(0.35)
+
+    async def _with_gw_retry(self, fn: Callable[[MuseGateway], Any], *, wake_on_retry: bool = True) -> Any:
+        for attempt in range(2):
+            gw = await self._gw_live()
+            try:
+                return await fn(gw)
+            except Exception as exc:
+                if attempt == 0 and _is_ws_transport_error(exc):
+                    await self._recover_dead_gw(gw, wake_on_retry)
+                    continue
+                raise
+
+    async def _gw_json(self, method: str, **kwargs: Any) -> Any:
+        return await self._with_gw_retry(lambda gw: asyncio.to_thread(gw.call_json, method, **kwargs))
+
+    async def _gw_raw(self, verb: str, path: str, body: bytes = b"", timeout: float = 40.0, *, service: int = 0) -> tuple[int, bytes]:
+        return await self._with_gw_retry(
+            lambda gw: asyncio.to_thread(gw.call_raw, verb, path, body, timeout, service=service)
+        )
 
     def _drop_gw(self) -> None:
         if self._gw is not None:
@@ -1464,47 +1561,45 @@ class MuseAccountClient:
         "hapus", "remove", "credential", "password", "secret", "webhook",
     )
 
-    async def approve_pending(self, *, skip_keywords: tuple[str, ...] | None = None) -> list[dict]:
-        """Auto-allow: approve pending egress approvals once, skipping risky ones.
+    def _is_safe_approval_row(self, row: Any, skip_keywords: tuple[str, ...]) -> tuple[str, str] | None:
+        if not isinstance(row, dict) or row.get("status") not in (None, "pending"):
+            return None
+        aid = str(row.get("approval_id") or "")
+        text = " ".join(str(row.get(k) or "") for k in ("host", "path", "purpose_summary", "short_explanation", "action_description")).strip().lower()
+        method = str(row.get("method") or row.get("http_method") or "").upper()
+        if not aid or not text or (method and method not in ("GET", "HEAD")) or any(k in text for k in skip_keywords):
+            return None
+        return aid, text
 
-        Fail closed: an approval we cannot describe, or a non-GET request,
-        is left for the owner. The pending queue is VM-wide, so it can hold
-        approvals from work outside this Majelis room.
-        """
+    def _approval_decision_body(self, row: Any, skip_keywords: tuple[str, ...]) -> tuple[str, dict[str, Any], dict[str, str]] | None:
+        safe = self._is_safe_approval_row(row, skip_keywords)
+        if safe is None:
+            return None
+        aid, text = safe
+        kinds = [str(o.get("kind")) for o in (row.get("decision_options") or []) if isinstance(o, dict)]
+        if kinds and "allow_once" not in kinds:
+            return None
+        body: dict[str, Any] = {"approval_id": aid, "decision": "allow_once", "notification_channel": "ui"}
+        rev = row.get("message_revision")
+        if isinstance(rev, (int, float)) and rev >= 0:
+            body["expected_message_revision"] = rev
+        return aid, body, {"host": str(row.get("host") or ""), "path": str(row.get("path") or ""), "summary": text[:200], "decision": "allow_once"}
+
+    async def approve_pending(self, *, skip_keywords: tuple[str, ...] | None = None) -> list[dict]:
+        """Auto-allow: approve pending egress approvals once, skipping risky ones."""
         skip_keywords = skip_keywords or self.RISKY_KEYWORDS
+        data = await self._gw_json("egress.approvals", body={}, timeout=10)
+        rows = (data.get("pending_approvals") or data.get("pending") or []) if isinstance(data, dict) else []
         gw = await self._gw_live()
-        data = await asyncio.to_thread(gw.call_json, "egress.approvals", body={}, timeout=10)
-        rows = []
-        if isinstance(data, dict):
-            rows = data.get("pending_approvals") or data.get("pending") or []
         approved: list[dict] = []
         for row in rows if isinstance(rows, list) else []:
-            if not isinstance(row, dict) or row.get("status") not in (None, "pending"):
+            item = self._approval_decision_body(row, skip_keywords)
+            if item is None:
                 continue
-            aid = str(row.get("approval_id") or "")
-            if not aid:
-                continue
-            text = " ".join(str(row.get(k) or "") for k in
-                            ("host", "path", "purpose_summary", "short_explanation", "action_description")).strip().lower()
-            method = str(row.get("method") or row.get("http_method") or "").upper()
-            if not text or (method and method not in ("GET", "HEAD")):
-                continue
-            if any(k in text for k in skip_keywords):
-                continue
-            opts = row.get("decision_options") or []
-            kinds = [str(o.get("kind")) for o in opts if isinstance(o, dict)]
-            decision = "allow_once" if (not kinds or "allow_once" in kinds) else None
-            if not decision:
-                continue
-            body = {"approval_id": aid, "decision": decision, "notification_channel": "ui"}
-            rev = row.get("message_revision")
-            if isinstance(rev, (int, float)) and rev >= 0:
-                body["expected_message_revision"] = rev
+            aid, body, rec = item
             try:
-                await asyncio.to_thread(gw.call_json, "egress.approval.decide",
-                                        path_params={"approval_id": aid}, body=body)
-                approved.append({"host": str(row.get("host") or ""), "path": str(row.get("path") or ""),
-                                 "summary": text[:200], "decision": decision})
+                await asyncio.to_thread(gw.call_json, "egress.approval.decide", path_params={"approval_id": aid}, body=body)
+                approved.append(rec)
             except Exception:
                 continue
         return approved
@@ -1527,19 +1622,17 @@ class MuseAccountClient:
 
     async def voice_info(self) -> dict:
         """Read the agent's active Muse voice and available voice library."""
-        gw = await self._gw_live()
-        active = await asyncio.to_thread(gw.call_json, "voice.active", body={}, timeout=10)
-        avail = await asyncio.to_thread(gw.call_json, "voice.available", body={}, timeout=10)
+        active = await self._gw_json("voice.active", body={}, timeout=10)
+        avail = await self._gw_json("voice.available", body={}, timeout=10)
         voices = avail.get("voices", []) if isinstance(avail, dict) else []
         return {"active": active if isinstance(active, dict) else {}, "voices": voices}
 
     async def set_active_voice(self, voice_id: str, voice_name: str = "") -> dict:
         """Persist a new active Muse voice on the account's VM."""
-        gw = await self._gw_live()
         body: dict[str, str] = {"voice_id": voice_id.strip()}
         if voice_name.strip():
             body["voice_name"] = voice_name.strip()
-        res = await asyncio.to_thread(gw.call_json, "voice.active.save", body=body, timeout=12)
+        res = await self._gw_json("voice.active.save", body=body, timeout=12)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def speak(self, text: str, *, voice_id: str = "") -> bytes:
@@ -1547,12 +1640,11 @@ class MuseAccountClient:
         clean = clean_text_for_speech(text)
         if not clean:
             raise MuseError("Teks untuk suara kosong.")
-        gw = await self._gw_live()
         body: dict[str, str] = {"text": clean}
         if voice_id.strip():
             body["voice_id"] = voice_id.strip()
         raw = json.dumps(body).encode("utf-8")
-        status, data = await asyncio.to_thread(gw.call_raw, "POST", "/api/voice/speak", raw, 25.0)
+        status, data = await self._gw_raw("POST", "/api/voice/speak", raw, 25.0)
         if status >= 400 or not data:
             raise MuseError(f"Muse voice HTTP {status}: {data.decode('utf-8', 'replace')[:180]}")
         if data[:4] == b"RIFF":
@@ -1561,26 +1653,25 @@ class MuseAccountClient:
 
     async def read_vm_file(self, path: str) -> str:
         """Read a UTF-8 markdown file directly from the Muse VM root or memory/."""
-        gw = await self._gw_live()
-        chunks: list[bytes] = []
-        offset = 0
-        while offset < 512_000:
-            res = await asyncio.to_thread(
-                gw.call_json, "fs.read", body={"path": path, "offset": offset, "len": 65536}, timeout=12
-            )
-            b64 = str((res or {}).get("data_base64") or "")
-            if b64:
-                chunks.append(base64.b64decode(b64))
-            if not res or res.get("eof", True) or not b64:
-                break
-            offset += int(res.get("len") or 65536)
-        return b"".join(chunks).decode("utf-8", "replace")
+        async def _op(gw: MuseGateway) -> str:
+            chunks: list[bytes] = []
+            offset = 0
+            while offset < 512_000:
+                res = await asyncio.to_thread(
+                    gw.call_json, "fs.read", body={"path": path, "offset": offset, "len": 65536}, timeout=12
+                )
+                b64 = str((res or {}).get("data_base64") or "")
+                if b64:
+                    chunks.append(base64.b64decode(b64))
+                if not res or res.get("eof", True) or not b64:
+                    break
+                offset += int(res.get("len") or 65536)
+            return b"".join(chunks).decode("utf-8", "replace")
+        return await self._with_gw_retry(_op)
 
     async def write_vm_file(self, path: str, text: str, *, append: bool = False) -> dict:
-        gw = await self._gw_live()
         raw = (text or "").encode("utf-8")
-        res = await asyncio.to_thread(
-            gw.call_json,
+        res = await self._gw_json(
             "fs.write",
             body={
                 "path": path,
@@ -1632,27 +1723,21 @@ class MuseAccountClient:
         return {"written": written, "reindexed": reindexed}
 
     async def get_permissions_panel(self) -> dict:
-        gw = await self._gw_live()
-        perms = await asyncio.to_thread(gw.call_json, "egress.permissions", body={}, timeout=10)
-        approvals = await asyncio.to_thread(gw.call_json, "egress.approvals", body={}, timeout=10)
+        perms = await self._gw_json("egress.permissions", body={}, timeout=10)
+        approvals = await self._gw_json("egress.approvals", body={}, timeout=10)
         return {"permissions": perms, "approvals": approvals}
 
     async def set_hitl_mode(self, mode: str) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "egress.permissions.hitl", body={"mode": mode}, timeout=10)
+        res = await self._gw_json("egress.permissions.hitl", body={"mode": mode}, timeout=10)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def decide_approval(self, approval_id: str, decision: str = "allow_once") -> dict:
-        gw = await self._gw_live()
         body = {"approval_id": approval_id, "decision": decision, "notification_channel": "ui"}
-        res = await asyncio.to_thread(
-            gw.call_json, "egress.approval.decide", path_params={"approval_id": approval_id}, body=body, timeout=10
-        )
+        res = await self._gw_json("egress.approval.decide", path_params={"approval_id": approval_id}, body=body, timeout=10)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def list_credentials(self) -> dict:
-        gw = await self._gw_live()
-        return await asyncio.to_thread(gw.call_json, "credentials.list", body={}, timeout=10)
+        return await self._gw_json("credentials.list", body={}, timeout=10)
 
     async def register_credential(
         self,
@@ -1680,12 +1765,10 @@ class MuseAccountClient:
         return res if isinstance(res, dict) else {"ok": True}
 
     async def delete_credential(self, name: str) -> dict:
-        gw = await self._gw_live()
-        return await asyncio.to_thread(gw.call_json, "credentials.delete", body={"name": name}, timeout=10)
+        return await self._gw_json("credentials.delete", body={"name": name}, timeout=10)
 
     async def list_connectors(self) -> dict:
-        gw = await self._gw_live()
-        return await asyncio.to_thread(gw.call_json, "connectors.list", body={}, timeout=15)
+        return await self._gw_json("connectors.list", body={}, timeout=15)
 
     async def connector_action(self, connector_id: str, action: str) -> dict:
         gw = await self._gw_live()
@@ -1705,18 +1788,15 @@ class MuseAccountClient:
         return res if isinstance(res, dict) else {"ok": True}
 
     async def browser_context(self) -> dict:
-        gw = await self._gw_live()
-        return await asyncio.to_thread(gw.call_json, "computer.context", body={}, timeout=10)
+        return await self._gw_json("computer.context", body={}, timeout=10)
 
     async def browser_action(self, task_id: str, action: str) -> dict:
         method = {"takeover": "browser.takeover", "release": "browser.release", "stop": "browser.stop"}[action]
-        gw = await self._gw_live()
-        return await asyncio.to_thread(gw.call_json, method, path_params={"task_id": task_id}, body={}, timeout=15)
+        return await self._gw_json(method, path_params={"task_id": task_id}, body={}, timeout=15)
 
     async def list_sessions(self) -> list[dict]:
         """List Main chat and Side chats straight from the agent's Muse VM."""
-        gw = await self._gw_live()
-        raw = await asyncio.to_thread(gw.call_json, "sessions.list", body=None, timeout=12)
+        raw = await self._gw_json("sessions.list", body=None, timeout=12)
         items = raw.get("sessions", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
         out = [n for n in (_normalize_session_item(s) for s in items) if n is not None]
         out.sort(key=lambda x: (0 if x["is_primary"] else 1, 0 if x["pinned"] else 1, -x["updated_at"]))
@@ -1724,76 +1804,72 @@ class MuseAccountClient:
 
     async def create_side_chat(self, title: str = "") -> str:
         """Start a fresh persistent Side chat session on the agent's Muse VM."""
-        gw = await self._gw_live()
-        sid = await asyncio.to_thread(_start_fresh_session, gw)
-        if not sid:
-            raise MuseError("Gagal membuat side chat baru di VM Muse.")
-        clean_title = (title or "").strip()[:80]
-        if clean_title:
-            try:
-                await asyncio.to_thread(
-                    gw.call_json, "session.rename", body={"session_id": sid, "title": clean_title}, timeout=10
-                )
-            except Exception:
-                pass
-        return sid
+        async def _op(gw: MuseGateway) -> str:
+            sid = await asyncio.to_thread(_start_fresh_session, gw)
+            if not sid:
+                raise MuseError("Gagal membuat side chat baru di VM Muse.")
+            clean_title = (title or "").strip()[:80]
+            if clean_title:
+                try:
+                    await asyncio.to_thread(
+                        gw.call_json, "session.rename", body={"session_id": sid, "title": clean_title}, timeout=10
+                    )
+                except Exception:
+                    pass
+            return sid
+        return await self._with_gw_retry(_op)
 
     async def rename_side_chat(self, session_id: str, title: str) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(
-            gw.call_json, "session.rename", body={"session_id": session_id, "title": (title or "").strip()[:80]}, timeout=10
+        res = await self._gw_json(
+            "session.rename", body={"session_id": session_id, "title": (title or "").strip()[:80]}, timeout=10
         )
         return res if isinstance(res, dict) else {"ok": True}
 
     async def delete_side_chat(self, session_id: str) -> dict:
-        gw = await self._gw_live()
-        mode = "delete"
-        try:
-            await asyncio.to_thread(
-                gw.call_json, "session.delete", body={"method": "/api/session/delete", "session_id": session_id}, timeout=12
-            )
-        except Exception as exc:
-            msg = str(exc).lower()
-            if not any(k in msg for k in ("404", "405", "not found", "unknown", "disabled")):
-                raise
-            mode = "archive"
-            await asyncio.to_thread(
-                gw.call_json, "session.archive", body={"method": "/api/session/archive", "session_id": session_id}, timeout=12
-            )
+        async def _op(gw: MuseGateway) -> str:
+            try:
+                await asyncio.to_thread(
+                    gw.call_json, "session.delete", body={"method": "/api/session/delete", "session_id": session_id}, timeout=12
+                )
+                return "delete"
+            except Exception as exc:
+                msg = str(exc).lower()
+                if _is_ws_transport_error(exc) or not any(k in msg for k in ("404", "405", "not found", "unknown", "disabled")):
+                    raise
+                await asyncio.to_thread(
+                    gw.call_json, "session.archive", body={"method": "/api/session/archive", "session_id": session_id}, timeout=12
+                )
+                return "archive"
+        mode = await self._with_gw_retry(_op)
         self._session_seq.pop(session_id, None)
         self._seen_media_by_session.pop(session_id, None)
         return {"ok": True, "session_id": session_id, "mode": mode}
 
     def is_tunnel_open(self) -> bool:
-        return self._gw is not None
+        return self._gw is not None and not getattr(self._gw, "_dead", False)
 
     async def list_vm_files(self, path: str = "") -> list[dict]:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "fs.list", body={"path": path}, timeout=12)
+        res = await self._gw_json("fs.list", body={"path": path}, timeout=12)
         if isinstance(res, dict):
             return list(res.get("entries") or res.get("files") or [])
         return list(res) if isinstance(res, list) else []
 
     async def delete_vm_file(self, path: str) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "fs.delete", body={"path": path}, timeout=12)
+        res = await self._gw_json("fs.delete", body={"path": path}, timeout=12)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def search_memory(self, query: str, limit: int = 12) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(
-            gw.call_json, "memory.search", body={"query": (query or "").strip()[:300], "limit": max(1, min(limit, 50))}, timeout=15
+        res = await self._gw_json(
+            "memory.search", body={"query": (query or "").strip()[:300], "limit": max(1, min(limit, 50))}, timeout=15
         )
         return res if isinstance(res, dict) else {"results": res if isinstance(res, list) else []}
 
     async def consolidate_memory(self) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "memory.consolidate", body={}, timeout=25)
+        res = await self._gw_json("memory.consolidate", body={}, timeout=25)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def reindex_memory(self) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "memory.reindex", body={}, timeout=25)
+        res = await self._gw_json("memory.reindex", body={}, timeout=25)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def _call_optional(self, gw: MuseGateway, method: str, **kwargs: Any) -> Any:
@@ -1803,94 +1879,89 @@ class MuseAccountClient:
             return None
 
     async def get_vm_health_bundle(self) -> dict:
-        gw = await self._gw_live()
-        health = await self._call_optional(gw, "vm.health", body=None, timeout=10)
-        enroll = await self._call_optional(gw, "vm.enrollment_health", body=None, timeout=10)
-        return {"health": health, "enrollment": enroll}
+        async def _op(gw: MuseGateway) -> dict:
+            health = await asyncio.to_thread(gw.call_json, "vm.health", body=None, timeout=10)
+            enroll = await self._call_optional(gw, "vm.enrollment_health", body=None, timeout=10)
+            return {"health": health, "enrollment": enroll}
+        return await self._with_gw_retry(_op)
 
     async def get_vm_activity(self, limit: int = 25) -> dict:
-        gw = await self._gw_live()
-        act = await self._call_optional(gw, "activity.list", query={"limit": limit}, timeout=12)
-        if act is None:
-            act = await self._call_optional(gw, "activity.list", body=None, timeout=12)
-        cfg = await self._call_optional(gw, "config.get", body=None, timeout=10)
-        return {"activity": act, "config": cfg}
+        async def _op(gw: MuseGateway) -> dict:
+            act = await self._call_optional(gw, "activity.list", query={"limit": limit}, timeout=12)
+            if act is None:
+                act = await self._call_optional(gw, "activity.list", body=None, timeout=12)
+            cfg = await self._call_optional(gw, "config.get", body=None, timeout=10)
+            return {"activity": act, "config": cfg}
+        return await self._with_gw_retry(_op)
 
     async def get_subagents_state(self) -> dict:
-        gw = await self._gw_live()
-        items = await self._call_optional(gw, "subagents.list", body=None, timeout=10)
-        status = await self._call_optional(gw, "subagents.status", body=None, timeout=10)
-        return {"subagents": items, "status": status}
+        async def _op(gw: MuseGateway) -> dict:
+            items = await self._call_optional(gw, "subagents.list", body=None, timeout=10)
+            status = await self._call_optional(gw, "subagents.status", body=None, timeout=10)
+            return {"subagents": items, "status": status}
+        return await self._with_gw_retry(_op)
 
     async def get_permissions_full(self) -> dict:
         base = await self.get_permissions_panel()
-        gw = await self._gw_live()
-        active = await self._call_optional(gw, "egress.permissions.active", body=None, timeout=10)
-        history = await self._call_optional(gw, "egress.approvals.history", body=None, timeout=10)
-        return {**base, "active": active, "history": history}
+        async def _op(gw: MuseGateway) -> dict:
+            active = await self._call_optional(gw, "egress.permissions.active", body=None, timeout=10)
+            history = await self._call_optional(gw, "egress.approvals.history", body=None, timeout=10)
+            return {"active": active, "history": history}
+        extra = await self._with_gw_retry(_op)
+        return {**base, **extra}
 
     async def revoke_permission(self, payload: dict) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "egress.permissions.revoke", body=payload, timeout=12)
+        res = await self._gw_json("egress.permissions.revoke", body=payload, timeout=12)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def reset_permissions(self) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "egress.permissions.reset", body={}, timeout=12)
+        res = await self._gw_json("egress.permissions.reset", body={}, timeout=12)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def connector_reconnect(self, connector_id: str) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "connectors.reconnect", path_params={"id": connector_id}, body={}, timeout=15)
+        res = await self._gw_json("connectors.reconnect", path_params={"id": connector_id}, body={}, timeout=15)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def connector_accounts(self, connector_id: str) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "connectors.accounts", path_params={"id": connector_id}, body=None, timeout=12)
+        res = await self._gw_json("connectors.accounts", path_params={"id": connector_id}, body=None, timeout=12)
         return res if isinstance(res, dict) else {"accounts": res if isinstance(res, list) else []}
 
     async def list_vm_skills(self) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "skills.list", body=None, timeout=12)
+        res = await self._gw_json("skills.list", body=None, timeout=12)
         return res if isinstance(res, dict) else {"skills": res if isinstance(res, list) else []}
 
     async def set_vm_skill_disabled(self, skill_id: str, disabled: bool) -> dict:
-        gw = await self._gw_live()
         body = {"skill_id": skill_id, "name": skill_id, "disabled": bool(disabled)}
-        res = await asyncio.to_thread(gw.call_json, "skills.set_disabled", body=body, timeout=12)
+        res = await self._gw_json("skills.set_disabled", body=body, timeout=12)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def list_vm_goals(self) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "goals.list", body=None, timeout=12)
+        res = await self._gw_json("goals.list", body=None, timeout=12)
         return res if isinstance(res, dict) else {"goals": res if isinstance(res, list) else []}
 
     async def delete_vm_goal(self, goal_id: str) -> dict:
-        gw = await self._gw_live()
-        res = await asyncio.to_thread(gw.call_json, "goals.delete", path_params={"id": goal_id}, body=None, timeout=12)
+        res = await self._gw_json("goals.delete", path_params={"id": goal_id}, body=None, timeout=12)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def list_vm_tasks(self) -> dict:
-        gw = await self._gw_live()
-        tasks = await asyncio.to_thread(gw.call_json, "tasks.list", body=None, timeout=12)
-        runs = await self._call_optional(gw, "tasks.runs", body={}, timeout=10)
-        return {"tasks": tasks, "runs": runs}
+        async def _op(gw: MuseGateway) -> dict:
+            tasks = await asyncio.to_thread(gw.call_json, "tasks.list", body=None, timeout=12)
+            runs = await self._call_optional(gw, "tasks.runs", body={}, timeout=10)
+            return {"tasks": tasks, "runs": runs}
+        return await self._with_gw_retry(_op)
 
     async def act_vm_task(self, job_id: str, action: str) -> dict:
-        gw = await self._gw_live()
-        method_map = {"run": "tasks.run", "pause": "tasks.pause", "resume": "tasks.resume", "delete": "tasks.delete"}
-        method = method_map[action]
+        method = {"run": "tasks.run", "pause": "tasks.pause", "resume": "tasks.resume", "delete": "tasks.delete"}[action]
         body = {"job_id": job_id} if action == "run" else None
-        res = await asyncio.to_thread(gw.call_json, method, path_params={"job_id": job_id}, body=body, timeout=15)
+        res = await self._gw_json(method, path_params={"job_id": job_id}, body=body, timeout=15)
         return res if isinstance(res, dict) else {"ok": True}
 
     async def fetch_session_history(
         self, session_id: str, *, limit: int = 50, agent_id: str = "", agent_name: str = "Muse", room_id: str = ""
     ) -> list[dict]:
         """Convert Muse VM /chat/history events for a session into display message dicts (incl. media)."""
-        gw = await self._gw_live()
-        hist = await asyncio.to_thread(
-            gw.call_json, "chat.history", query={"session_id": session_id, "limit": min(max(limit, 1), 100)}, timeout=15
+        hist = await self._gw_json(
+            "chat.history", query={"session_id": session_id, "limit": min(max(limit, 1), 100)}, timeout=15
         )
         msgs: list[dict] = []
         pending_atts: list[dict] = []
@@ -1903,23 +1974,19 @@ class MuseAccountClient:
         return msgs
 
     async def fetch_native_identity(self) -> dict[str, Any]:
-        """Read native agent name (+ optional avatar dict) from VM /api/identity and IDENTITY.md."""
-        gw = await self._gw_live()
-        ident: dict[str, Any] = {}
-        try:
-            raw = await asyncio.to_thread(gw.call_json, "identity", body={}, timeout=10)
-            if isinstance(raw, dict):
-                ident = raw
-        except Exception:
-            ident = {}
-        name = extract_native_agent_name(ident)
+        """Read native agent name (+ optional avatar dict) from VM /identity and IDENTITY.md."""
+        ident = await self._with_gw_retry(
+            lambda gw: self._call_optional(gw, "identity", body={}, timeout=10)
+        )
+        ident_dict = ident if isinstance(ident, dict) else {}
+        name = extract_native_agent_name(ident_dict)
         if not name:
             try:
                 md = await self.read_vm_file("IDENTITY.md")
-                name = extract_native_agent_name(ident, md)
+                name = extract_native_agent_name(ident_dict, md)
             except Exception:
                 pass
-        return {"name": name, "identity": ident}
+        return {"name": name, "identity": ident_dict}
 
     async def warm(self, session_id: str = "") -> bool:
         """Speculatively warm the Noise tunnel and cached baseline seq (0 tokens)."""
@@ -1931,33 +1998,31 @@ class MuseAccountClient:
         except Exception:
             return False
 
-    async def _fetch_avatar_bundle_once(self) -> tuple[bytes, str, dict[str, bytes]]:
-        gw = await self._gw_live()
-        ident = await asyncio.to_thread(gw.call_json, "identity", body={}, timeout=10)
+    async def _merge_extra_avatar_targets(self, gw: MuseGateway, targets: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        if len(targets) >= 2:
+            return targets
+        extra_v = await self._call_optional(gw, "avatar.videos", body=None, timeout=10)
+        if not isinstance(extra_v, dict):
+            return targets
+        seen_k = {k for k, _ in targets}
+        sub = extra_v.get("avatar") if isinstance(extra_v.get("avatar"), dict) else extra_v
+        return targets + [(k, p) for k, p in _avatar_video_targets(sub) if k not in seen_k]
+
+    async def _fetch_avatar_bundle_once(self, gw: MuseGateway) -> tuple[bytes, str, dict[str, bytes]]:
+        ident = await asyncio.to_thread(gw.call_json, "identity", body=None, timeout=12)
         av = ident.get("avatar") if isinstance(ident, dict) and isinstance(ident.get("avatar"), dict) else {}
         rel = str(av.get("image_path") or av.get("darkmode_image_path") or "").strip()
         if not rel:
             raise MuseError("Akun ini belum memiliki avatar aktif di muse.ai.")
         self._last_native_name = extract_native_agent_name(ident)
+        targets = await self._merge_extra_avatar_targets(gw, _avatar_video_targets(av))
         img_bytes, img_name = await asyncio.to_thread(gw.download_media, rel, timeout=30.0)
-        videos = await asyncio.to_thread(_download_avatar_videos, gw, _avatar_video_targets(av))
+        videos = await asyncio.to_thread(_download_avatar_videos, gw, targets)
         return img_bytes, img_name, videos
 
     async def fetch_native_avatar_bundle(self) -> tuple[bytes, str, dict[str, bytes]]:
         """Download active native avatar image + interactive MP4 state videos from Muse VM /identity."""
-        last_exc: Exception | None = None
-        for attempt in range(2):
-            try:
-                return await self._fetch_avatar_bundle_once()
-            except MuseError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                self._drop_gw()
-                if attempt == 0:
-                    await asyncio.sleep(0.4)
-        assert last_exc is not None
-        raise last_exc
+        return await self._with_gw_retry(self._fetch_avatar_bundle_once)
 
     async def fetch_native_avatar(self) -> tuple[bytes, str]:
         """Download the account's active native avatar image straight from Muse VM /identity."""
@@ -2169,8 +2234,7 @@ class MuseAccountClient:
 
     async def download_media(self, ref: str) -> tuple[bytes, str]:
         async with self._lock:
-            gw = await self._gw_live()
-            return await asyncio.to_thread(gw.download_media, ref)
+            return await self._with_gw_retry(lambda gw: asyncio.to_thread(gw.download_media, ref))
 
     async def _download_new_refs(self, gw: MuseGateway, refs: list[str], seen: set[str]) -> list[tuple[bytes, str]]:
         out: list[tuple[bytes, str]] = []

@@ -63,7 +63,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-APP_VERSION = "9.5.0"
+APP_VERSION = "9.6.0"
 app = FastAPI(title="Majelis Muse Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -235,6 +235,21 @@ def _parse_batch_line(raw: str, idx: int) -> tuple[str, str, str]:
     return f"Muse-Batch-{idx}", text, ""
 
 
+def _schedule_batch_avatars(results: list[dict]) -> None:
+    for r in results:
+        if r.get("ok") and r.get("id"):
+            HUB.schedule_avatar_sync(r["id"])
+
+
+def _after_save_account(aid: str, existing: dict | None, payload: MuseAccountIn) -> None:
+    if payload.sync_name_to_vm and existing:
+        asyncio.create_task(HUB.push_name_to_muse_vm(aid, payload.name))
+    elif not existing and payload.name.strip().lower() in ("muse", "agen muse", "agent", "default"):
+        asyncio.create_task(HUB.sync_account_name_from_muse(aid))
+    if not existing or not existing.get("avatar_image"):
+        HUB.schedule_avatar_sync(aid)
+
+
 def _import_one_batch_account(
     conn, label: str, raw_cookie: str, linked_email: str, payload: BatchAccountImportIn, norm_proxy: str, skill_role: str, skill_prompt: str
 ) -> dict:
@@ -293,6 +308,7 @@ async def batch_import_accounts(payload: BatchAccountImportIn) -> dict:
             results.append(_import_one_batch_account(conn, label, raw_cookie, email_part, payload, norm_proxy, skill_role, skill_prompt))
     imported = sum(1 for r in results if r.get("ok"))
     if imported:
+        _schedule_batch_avatars(results)
         bus.publish("accounts.changed", {"batch_imported": imported})
     log_event("account.batch_import", status="ok" if imported else "empty", count=imported)
     return {"ok": True, "imported": imported, "total": len(results), "results": results}
@@ -359,10 +375,7 @@ async def save_account(payload: MuseAccountIn) -> dict:
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai.") from exc
     await HUB.drop_client(aid)
-    if payload.sync_name_to_vm and existing:
-        asyncio.create_task(HUB.push_name_to_muse_vm(aid, payload.name))
-    elif not existing and payload.name.strip().lower() in ("muse", "agen muse", "agent", "default"):
-        asyncio.create_task(HUB.sync_account_name_from_muse(aid))
+    _after_save_account(aid, existing, payload)
     bus.publish("accounts.changed", {"account_id": aid})
     return {"ok": True, "id": aid}
 
@@ -466,6 +479,7 @@ async def muse_login_complete(payload: LoginCompleteIn) -> dict:
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai. Ganti nama lalu klik Selesaikan lagi.") from exc
     LOGIN_MANAGER.consume_completed(payload.session_id)
+    HUB.schedule_avatar_sync(aid)
     bus.publish("accounts.changed", {"account_id": aid})
     return {"ok": True, "needs_more": False, "id": aid}
 

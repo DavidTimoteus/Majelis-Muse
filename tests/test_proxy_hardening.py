@@ -48,7 +48,12 @@ class ProxyUtilsUnitTests(unittest.TestCase):
         ws_opts = build_ws_curl_options("http://user:pw@proxy.local:8080")
         self.assertIsNotNone(ws_opts)
         self.assertIn(1, ws_opts.values())
-        self.assertIsNone(build_ws_curl_options("socks5://127.0.0.1:1080"))
+        from curl_cffi import CurlOpt
+
+        socks_opts = build_ws_curl_options("socks5://127.0.0.1:1080")
+        self.assertIsNotNone(socks_opts)
+        self.assertIn(CurlOpt.TCP_KEEPALIVE, socks_opts)
+        self.assertNotIn(CurlOpt.HTTPPROXYTUNNEL, socks_opts)
 
         with self.assertRaises(ValueError):
             normalize_proxy_url("ftp://bad.example:21")

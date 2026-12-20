@@ -23,6 +23,23 @@ import { attachSkillCenter } from "/static/skill_center.js";
 import { attachAgentOps } from "/static/agent_ops.js";
 import { createIcon, setBtnIconLabel } from "/static/icons.js";
 
+const AVATAR_VIDEO_PRIORITY = {
+    light: {
+        working: ["working", "making_something", "dark_working", "idle", "dark_idle"],
+        making: ["making_something", "working", "dark_making_something", "idle", "dark_idle"],
+        react: ["waking", "making_something", "working", "idle", "dark_idle"],
+        call_idle: ["call_idle", "idle", "dark_idle"],
+        idle: ["idle", "dark_idle", "waking"],
+    },
+    dark: {
+        working: ["dark_working", "working", "dark_making_something", "making_something", "dark_idle", "idle"],
+        making: ["dark_making_something", "making_something", "dark_working", "working", "dark_idle", "idle"],
+        react: ["waking", "dark_making_something", "making_something", "dark_working", "dark_idle", "idle"],
+        call_idle: ["call_idle", "dark_idle", "idle"],
+        idle: ["dark_idle", "idle", "waking"],
+    },
+};
+
 const MODE_LABELS = {
     majelis: "Majelis 3 Fase",
     discuss: "Diskusi 2x",
@@ -118,27 +135,49 @@ class MuseStudioApp {
         this.connectSSE();
     }
 
+    _avatarStateKey(state) {
+        if (state === "typing" || state === "thinking" || state === "working") return "working";
+        if (state === "making_something") return "making";
+        if (state === "waking" || state === "wave" || state === "react") return "react";
+        return state === "call_idle" ? "call_idle" : "idle";
+    }
+
     _pickAvatarVideoUrl(account, state = "idle") {
         const vids = account?.avatar_videos;
         if (!vids || typeof vids !== "object") return "";
-        const isDark = (document.documentElement.dataset.theme || "twilight") === "twilight";
-        const wanted = state === "typing" || state === "thinking" || state === "working"
-            ? (isDark ? ["dark_working", "working", "dark_making_something", "making_something", "dark_idle", "idle"]
-                      : ["working", "making_something", "idle"])
-            : state === "call_idle"
-                ? ["call_idle", ...(isDark ? ["dark_idle", "idle"] : ["idle"])]
-                : (isDark ? ["dark_idle", "idle"] : ["idle"]);
-        for (const k of wanted) {
-            if (vids[k]) return vids[k];
-        }
-        return "";
+        const pal = (document.documentElement.dataset.theme || "daylight") === "twilight" ? AVATAR_VIDEO_PRIORITY.dark : AVATAR_VIDEO_PRIORITY.light;
+        const keys = pal[this._avatarStateKey(state)] || pal.idle;
+        return keys.map((k) => vids[k]).find(Boolean) || "";
     }
 
-    _makeAvatarVideo(src, poster, size, alt) {
+    _swapAvatarVidSrc(el, url) {
+        if (!url || el.tagName !== "VIDEO" || el.getAttribute("src") === url) return;
+        el.src = url;
+        el.play?.().catch(() => {});
+    }
+
+    _bindAvatarReaction(el, account, baseState) {
+        if (!el || !account) return;
+        el.addEventListener("click", (ev) => {
+            if (!el.isConnected) return;
+            ev.stopPropagation();
+            el.classList.remove("is-reacting");
+            void el.offsetWidth;
+            el.classList.add("is-reacting");
+            this._swapAvatarVidSrc(el, this._pickAvatarVideoUrl(account, "react"));
+            clearTimeout(el._reactTimer);
+            el._reactTimer = setTimeout(() => {
+                el.classList.remove("is-reacting");
+                if (el.isConnected) this._swapAvatarVidSrc(el, this._pickAvatarVideoUrl(account, baseState));
+            }, 2600);
+        });
+    }
+
+    _makeAvatarVideo(src, poster, size, alt, account = null, state = "idle", interactive = true) {
         const vid = document.createElement("video");
         vid.src = src;
         if (poster) vid.poster = poster;
-        vid.className = "avatar-img avatar-video";
+        vid.className = "avatar-img avatar-video has-live-avatar";
         vid.width = size;
         vid.height = size;
         vid.muted = true;
@@ -147,40 +186,66 @@ class MuseStudioApp {
         vid.playsInline = true;
         vid.preload = "metadata";
         vid.setAttribute("aria-label", alt);
+        if (account?.id) vid.dataset.accountId = String(account.id);
+        vid.dataset.avatarState = state;
+        vid.dataset.avatarSize = String(size);
+        vid.addEventListener("canplay", () => { vid.play?.().catch(() => {}); }, { once: true });
         vid.addEventListener("error", () => {
             if (poster) {
                 const img = document.createElement("img");
-                img.src = poster; img.alt = alt; img.className = "avatar-img"; img.width = size; img.height = size;
+                img.src = poster; img.alt = alt; img.className = "avatar-img avatar-alive"; img.width = size; img.height = size;
                 vid.replaceWith(img);
             }
         });
+        if (interactive && account) this._bindAvatarReaction(vid, account, state);
         return vid;
+    }
+
+    refreshAvatarThemes() {
+        const vids = document.querySelectorAll("video.avatar-video[data-account-id]");
+        for (const vid of vids) {
+            const acct = (this.accounts || []).find((a) => a.id === vid.dataset.accountId);
+            if (!acct) continue;
+            const nextUrl = this._pickAvatarVideoUrl(acct, vid.dataset.avatarState || "idle");
+            if (nextUrl && vid.getAttribute("src") !== nextUrl) {
+                vid.src = nextUrl;
+                vid.play?.().catch(() => {});
+            }
+        }
+    }
+
+    _makeAvatarImg(account, size, alt, videoUrl, state, opts, interactive) {
+        const img = document.createElement("img");
+        img.src = account.avatar_image;
+        img.alt = alt;
+        img.className = `avatar-img avatar-alive${videoUrl ? " has-live-avatar" : ""}`;
+        img.width = size; img.height = size;
+        const wantHover = opts.hoverAnimate !== undefined ? opts.hoverAnimate : true;
+        if (videoUrl && wantHover) {
+            img.addEventListener("mouseenter", () => {
+                if (!img.isConnected) return;
+                const v = this._makeAvatarVideo(videoUrl, account.avatar_image, size, alt, account, state, interactive);
+                v.addEventListener("mouseleave", () => { if (v.isConnected) v.replaceWith(img); });
+                img.replaceWith(v);
+            });
+        } else if (interactive) {
+            this._bindAvatarReaction(img, account, state);
+        }
+        return img;
     }
 
     avatarNode(account, idx, size, opts = {}) {
         const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         const alt = account?.name || "avatar";
         const state = opts.state || "idle";
+        const interactive = opts.interactive !== false && !reduced;
         const videoUrl = !reduced ? this._pickAvatarVideoUrl(account, state) : "";
-        const wantsLive = opts.animated !== undefined ? opts.animated : size >= 36;
+        const wantsLive = opts.animated !== undefined ? opts.animated : size >= 28;
         if (videoUrl && wantsLive) {
-            return this._makeAvatarVideo(videoUrl, account?.avatar_image || "", size, alt);
+            return this._makeAvatarVideo(videoUrl, account?.avatar_image || "", size, alt, account, state, interactive);
         }
         if (account?.avatar_image) {
-            const img = document.createElement("img");
-            img.src = account.avatar_image;
-            img.alt = alt;
-            img.className = `avatar-img${videoUrl ? " has-live-avatar" : ""}`;
-            img.width = size; img.height = size;
-            if (videoUrl && opts.hoverAnimate) {
-                img.addEventListener("mouseenter", () => {
-                    if (!img.isConnected) return;
-                    const v = this._makeAvatarVideo(videoUrl, account.avatar_image, size, alt);
-                    v.addEventListener("mouseleave", () => { if (v.isConnected) v.replaceWith(img); });
-                    img.replaceWith(v);
-                });
-            }
-            return img;
+            return this._makeAvatarImg(account, size, alt, videoUrl, state, opts, interactive);
         }
         return createMascotSVG(account?.avatar_style || "cat", account?.color || this.themeColor(idx),
                                account?.status === "error" ? "error" : "idle", size);
@@ -246,6 +311,15 @@ class MuseStudioApp {
                 this.toast(`Nama tersinkron: ${r.changed} diubah dari ${r.synced}/${r.total} VM.`);
                 await Promise.all([this.loadAccounts(), this.loadRooms()]);
             } catch (err) { this.toast(err.message, true); } finally { btn.disabled = false; btn.textContent = "Sync Nama Muse"; }
+        });
+        document.getElementById("syncAllAvatarsBtn")?.addEventListener("click", async (e) => {
+            const btn = e.currentTarget;
+            btn.disabled = true; btn.textContent = "Menyinkron…";
+            try {
+                const r = await this.api("/api/accounts/sync-avatars", { method: "POST" });
+                this.toast(`Avatar & animasi Muse tersinkron: ${r.synced || 0} akun.`);
+                await Promise.all([this.loadAccounts(), this.loadRooms()]);
+            } catch (err) { this.toast(err.message, true); } finally { btn.disabled = false; btn.textContent = "Sync Avatar Muse"; }
         });
         document.getElementById("autoApproveAllOffBtn")?.addEventListener("click", () => this.setAllAutoApprove(false));
         document.getElementById("dashboardBtn").addEventListener("click", () => this.loadDashboard());
@@ -955,7 +1029,7 @@ class MuseStudioApp {
             const roleNote = m.room_role ? `${m.desk_role} · khusus ruang` : (m.desk_role || "Agen Muse");
             chip.title = `Klik untuk @${m.name} (${roleNote})${errHint}`;
             chip.append(
-                this.avatarNode(acct, idx, 22, { state: mood, animated: Boolean(isWorking) }),
+                this.avatarNode(acct, idx, 22, { state: mood, animated: Boolean(isWorking), hoverAnimate: true }),
                 this.el("span", "", m.name),
                 ...(m.room_role ? [this.el("span", "member-chip-role", m.room_role)] : []),
                 ...(isWorking ? [this.el("span", "member-work-dot")] : []),
@@ -1774,9 +1848,10 @@ class MuseStudioApp {
         if (isUser) av.textContent = (m.sender_name || "B").trim().slice(0, 1).toUpperCase();
         else {
             const acct = byId[m.sender_id];
+            const isLatestBot = m.id === this.messages[this.messages.length - 1]?.id;
             av.append(this.avatarNode(acct, 0, 30, {
                 state: m.status === "streaming" ? "working" : "idle",
-                animated: m.status === "streaming",
+                animated: m.status === "streaming" || isLatestBot,
                 hoverAnimate: true,
             }));
         }

@@ -37,7 +37,7 @@ const roomsMethods = {
         const acct = this.accounts.find((a) => a.id === memberId) || r.members[0];
         const sleeping = acct && acct.enabled === 0;
         if (sleeping) wrap.classList.add("is-sleeping");
-        wrap.append(this.avatarNode(acct, idx, 32, { animated: false }));
+        wrap.append(this.avatarNode(acct, idx, 32, { animated: !sleeping && acct?.status === "online", hoverAnimate: true }));
         if (!sleeping && acct?.status === "online") wrap.append(this.el("span", "room-online-dot"));
         return wrap;
     },

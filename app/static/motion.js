@@ -121,6 +121,7 @@ const motionMethods = {
             localStorage.setItem("muse_studio_theme", next);
             this.renderWelcomeMascots?.();
             this.renderMascotPicker?.();
+            this.refreshAvatarThemes?.();
         }, trigger);
     },
 

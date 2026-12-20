@@ -149,22 +149,23 @@ def build_curl_proxies(proxy_url: str | None) -> dict[str, str] | None:
     return {"http": p, "https": p, "ws": p, "wss": p, "all": p}
 
 
-def build_ws_curl_options(proxy_url: str | None) -> dict[Any, Any] | None:
-    """Force HTTP CONNECT tunneling on wss:// when using an HTTP/HTTPS proxy."""
-    raw = (proxy_url or "").strip()
-    if not raw:
-        return None
-    p = normalize_proxy_url(raw)
-    if p.startswith(("http://", "https://")):
-        try:
-            from curl_cffi import CurlOpt
+def _curl_opt_map(curl_opt_cls: Any, is_http_proxy: bool) -> dict[Any, Any]:
+    pairs = [("TCP_KEEPALIVE", 1), ("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 15)]
+    if is_http_proxy:
+        pairs.append(("HTTPPROXYTUNNEL", 1))
+    return {getattr(curl_opt_cls, k): v for k, v in pairs if getattr(curl_opt_cls, k, None) is not None}
 
-            opt = getattr(CurlOpt, "HTTPPROXYTUNNEL", None)
-            if opt is not None:
-                return {opt: 1}
-        except Exception:
-            return None
-    return None
+
+def build_ws_curl_options(proxy_url: str | None) -> dict[Any, Any] | None:
+    """Enable TCP keepalive on every wss:// socket and HTTP CONNECT tunneling on HTTP/HTTPS proxies."""
+    raw = (proxy_url or "").strip()
+    is_http = bool(raw) and normalize_proxy_url(raw).startswith(("http://", "https://"))
+    try:
+        from curl_cffi import CurlOpt
+
+        return _curl_opt_map(CurlOpt, is_http) or None
+    except Exception:
+        return None
 
 
 def region_to_browser_profile(region: str | None) -> tuple[str, str]:

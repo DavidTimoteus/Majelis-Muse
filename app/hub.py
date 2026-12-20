@@ -1359,6 +1359,43 @@ class MuseHub:
                 prev_relay_output="", attachments=None, cancel_ev=cancel_ev,
             )
 
+    def schedule_avatar_sync(self, account_id: str) -> None:
+        """Fire-and-forget native Muse avatar + interactive MP4 clip sync (0 tokens)."""
+        async def _go() -> None:
+            try:
+                await asyncio.wait_for(self.sync_avatar_from_muse(account_id), timeout=90.0)
+            except Exception:
+                log.debug("auto avatar sync skipped for %s", account_id, exc_info=True)
+
+        try:
+            task = asyncio.get_running_loop().create_task(_go())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        except RuntimeError:
+            pass
+
+    async def backfill_missing_avatars(self) -> int:
+        """Sync native avatar image + MP4 clips for any enabled account missing either."""
+        with db.get_db() as conn:
+            targets = [
+                a["id"] for a in db.list_accounts(conn)
+                if a.get("enabled", 1) and (not a.get("avatar_image") or not a.get("avatar_videos"))
+            ]
+        if not targets:
+            return 0
+        sem = asyncio.Semaphore(2)
+
+        async def _one(aid: str) -> bool:
+            async with sem:
+                try:
+                    await self.sync_avatar_from_muse(aid)
+                    return True
+                except Exception:
+                    return False
+
+        results = await asyncio.gather(*(_one(i) for i in targets))
+        return sum(1 for ok in results if ok)
+
     async def sync_all_avatars(self) -> int:
         with db.get_db() as conn:
             ids = [a["id"] for a in db.list_accounts(conn) if a.get("enabled", 1)]

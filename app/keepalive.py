@@ -32,6 +32,18 @@ class SessionKeepalive:
         self.jitter_max_seconds = jitter_max_seconds
         self._task: asyncio.Task | None = None
         self._last_ping: dict[str, dict] = {}
+        self._avatar_tried: dict[str, float] = {}
+
+    def _maybe_backfill_avatar(self, acct: dict) -> None:
+        aid = acct["id"]
+        if acct.get("avatar_image") and acct.get("avatar_videos"):
+            return
+        now = time.monotonic()
+        if (now - self._avatar_tried.get(aid, 0.0)) < 1800.0:
+            return
+        self._avatar_tried[aid] = now
+        if hasattr(self.hub, "schedule_avatar_sync"):
+            self.hub.schedule_avatar_sync(aid)
 
     def get_last_ping(self, account_id: str) -> dict | None:
         return self._last_ping.get(account_id)
@@ -113,6 +125,7 @@ class SessionKeepalive:
                     db.set_latency(conn, aid, lat_ms)
                 self._last_ping[aid] = {"at": db.now_iso(), "ok": True, "latency_ms": lat_ms, "error": "", "vm_id": vm_id}
                 await self.hub.sync_usage(aid)
+                self._maybe_backfill_avatar(acct)
                 return True
             except Exception as exc:
                 lat_ms = int((time.monotonic() - _t0) * 1000)

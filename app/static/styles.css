@@ -1985,6 +1985,26 @@ html[data-theme="daylight"] .power-md-preview { background: #f8f6f2; border-colo
     background: var(--surface-3);
 }
 .avatar-img.has-live-avatar { cursor: pointer; }
+@keyframes avatarReactBounce {
+    0% { transform: scale(1); box-shadow: 0 0 0 0 color-mix(in oklch, var(--accent) 55%, transparent); }
+    35% { transform: scale(1.16) rotate(-4deg); box-shadow: 0 0 0 6px color-mix(in oklch, var(--accent) 22%, transparent); }
+    70% { transform: scale(0.95) rotate(3deg); box-shadow: 0 0 0 3px color-mix(in oklch, var(--accent) 12%, transparent); }
+    100% { transform: scale(1) rotate(0); box-shadow: 0 0 0 0 transparent; }
+}
+@keyframes avatarAliveBreath {
+    0%, 100% { transform: translateY(0) scale(1); }
+    50% { transform: translateY(-1px) scale(1.025); }
+}
+.avatar-img.is-reacting,
+.avatar-video.is-reacting {
+    animation: avatarReactBounce 560ms var(--ease-spring) !important;
+    outline: 2px solid color-mix(in oklch, var(--accent) 60%, transparent);
+}
+.avatar-alive { animation: avatarAliveBreath 4.2s ease-in-out infinite; }
+.avatar-alive:hover, .avatar-video:hover { transform: scale(1.08); }
+@media (prefers-reduced-motion: reduce) {
+    .avatar-alive, .avatar-img.is-reacting, .avatar-video.is-reacting { animation: none !important; }
+}
 .member-chip.is-active .avatar-img {
     box-shadow: 0 0 0 2px var(--accent);
 }

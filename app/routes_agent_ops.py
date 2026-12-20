@@ -83,6 +83,14 @@ async def sync_single_account_usage(account_id: str) -> dict:
     return res
 
 
+@router.post("/api/accounts/sync-avatars")
+async def sync_all_avatars_route() -> dict:
+    """Pull native Muse avatars and interactive MP4 clips for every awake account (0 tokens)."""
+    assert _hub_getter is not None
+    synced = await _hub_getter().sync_all_avatars()
+    return {"ok": True, "synced": synced}
+
+
 # ---------------------------------------------------------------------------
 # Per-Agent Watchdog Diagnostics & Recovery
 # ---------------------------------------------------------------------------
