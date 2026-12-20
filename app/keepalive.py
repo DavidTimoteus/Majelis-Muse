@@ -76,7 +76,7 @@ class SessionKeepalive:
             return False
         async with sem:
             if self.jitter_max_seconds > 0:
-                await asyncio.sleep(random.uniform(0.0, self.jitter_max_seconds))
+                await asyncio.sleep(random.uniform(0.0, self.jitter_max_seconds))  # noqa: S311 jitter
             try:
                 cookies = self.hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
                 real_proxy = self.hub.resolve_proxy(acct)

@@ -21,8 +21,8 @@ from app.events import bus
 from app.hub import FEATURE_PROMPTS, QueueFullError, format_room_markdown
 from app.security import (
     AUTH_KV_KEY,
-    LOCK_DISABLED_KV_KEY,
     COOKIE_NAME,
+    LOCK_DISABLED_KV_KEY,
     SESSION_TTL_SECONDS,
     hash_password,
     invalidate_lock_cache,
@@ -1745,3 +1745,17 @@ def admin_db_maintain() -> dict:
         res = db_maintenance.run_maintenance(conn)
     log_event("db.maintain", status="ok")
     return {"ok": True, **res}
+
+@router.get("/api/update/check")
+def update_check() -> dict:
+    """Cek rilis GitHub terbaru tanpa token; gagal jaringan = jujur unknown."""
+    import json as _json
+    import urllib.request as _u
+    try:
+        req = _u.Request("https://api.github.com/repos/DavidTimoteus/Majelis-Muse/releases/latest",
+                         headers={"Accept": "application/vnd.github+json", "User-Agent": "MajelisMuse"})
+        with _u.urlopen(req, timeout=8) as r:  # noqa: S310 URL https tetap
+            d = _json.load(r)
+        return {"latest": d.get("tag_name", ""), "url": d.get("html_url", ""), "rollback": "git checkout v6.10.0"}
+    except Exception as e:
+        return {"latest": "", "error": type(e).__name__, "rollback": "git checkout v6.10.0"}

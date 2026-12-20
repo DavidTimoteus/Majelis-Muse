@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import unittest
-from unittest.mock import patch
 
 from app.muse_client import (
     IDLE_CLOSE_SECONDS,
     MuseAccountClient,
-    _SubscribeTracker,
     _drain_ndjson,
+    _SubscribeTracker,
     is_event_completed,
 )
 

@@ -26,7 +26,6 @@ from app.keepalive import SessionKeepalive
 from app.muse_cookies import CookieParseError, mask_cookies, parse_cookies
 from app.muse_login import BrowserLoginError, BrowserLoginManager
 from app.proxy_utils import is_masked_proxy, mask_proxy_url, normalize_proxy_url
-from app.routes_workspace import bind_hub_getter
 from app.routes_muse_power import bind_power_hub
 from app.routes_workspace import bind_hub_getter, bind_wg_bridge, reload_wg_from_db
 from app.scheduler import DiscussionScheduler, ScheduleError, compute_next_run
@@ -265,7 +264,7 @@ def _import_one_batch_account(
 async def batch_import_accounts(payload: BatchAccountImportIn) -> dict:
     """Import up to 20 muse.ai accounts (`label | cookie` or raw cookie per line)."""
     norm_proxy = _validate_proxy((payload.proxy_url or "").strip())
-    raw_lines = [l for l in payload.lines.splitlines() if l.strip() and not l.strip().startswith("#")]
+    raw_lines = [ln for ln in payload.lines.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if not raw_lines:
         raise HTTPException(status_code=422, detail="Tidak ada baris cookie untuk diimpor.")
     if len(raw_lines) > 20:
