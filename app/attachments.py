@@ -16,10 +16,12 @@ MAX_UPLOAD_BYTES: Final[int] = 25 * 1024 * 1024
 MAX_GENERATED_MEDIA_BYTES: Final[int] = 150 * 1024 * 1024
 ALLOWED_EXTENSIONS: Final[frozenset[str]] = frozenset(
     {
-        ".png", ".jpg", ".jpeg", ".gif", ".webp",
-        ".mp4", ".webm", ".mov", ".m4v",
-        ".mp3", ".wav", ".m4a", ".ogg", ".aac",
-        ".pdf", ".txt", ".md", ".csv", ".json", ".zip", ".docx", ".xlsx", ".pptx",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif",
+        ".mp4", ".webm", ".mov", ".m4v", ".mkv",
+        ".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac",
+        ".pdf", ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".xml", ".sql", ".log", ".rtf",
+        ".py", ".js", ".ts", ".css",
+        ".zip", ".tar", ".gz", ".7z", ".rar", ".docx", ".xlsx", ".pptx",
     }
 )
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._\- ]+")

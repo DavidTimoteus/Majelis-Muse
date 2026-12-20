@@ -50,6 +50,7 @@ const roomsMethods = {
         const row = this.el("div", `room-row${active ? " active" : ""}${isGroup ? " is-group-row" : " is-direct-row"}${isSleeping ? " is-sleeping" : ""}`);
         const btn = this.el("button", "room-item");
         btn.type = "button";
+        btn.dataset.roomId = r.id;
         btn.title = isGroup
             ? `Diskusi grup: ${r.name} (${r.members.length} agen)`
             : `Chat 1-on-1: ${r.name}${isSleeping ? " (Tidur)" : ""}`;

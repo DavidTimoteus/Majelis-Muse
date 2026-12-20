@@ -21,6 +21,7 @@ import { attachApprovalInbox } from "/static/approvals_inbox.js";
 import { attachAgentsMatrix } from "/static/matrix.js";
 import { attachSkillCenter } from "/static/skill_center.js";
 import { attachAgentOps } from "/static/agent_ops.js";
+import { attachChatDrop } from "/static/chat_drop.js";
 import { createIcon, setBtnIconLabel } from "/static/icons.js";
 
 const AVATAR_VIDEO_PRIORITY = {
@@ -460,15 +461,19 @@ class MuseStudioApp {
             this.updateMentionMenu();
         });
         input.addEventListener("paste", async (e) => {
+            const files = [];
             for (const item of Array.from(e.clipboardData?.items || [])) {
-                if (item.kind === "file") { const f = item.getAsFile(); if (f) await this.uploadFile(f); }
+                if (item.kind === "file") { const f = item.getAsFile(); if (f) files.push(f); }
             }
+            if (files.length) await this.uploadFilesBatch(files);
         });
         document.getElementById("attachBtn").addEventListener("click", () => document.getElementById("fileInput").click());
         document.getElementById("fileInput").addEventListener("change", async (e) => {
-            for (const f of Array.from(e.target.files || [])) await this.uploadFile(f);
+            const files = Array.from(e.target.files || []);
             e.target.value = "";
+            if (files.length) await this.uploadFilesBatch(files);
         });
+        this.initChatDropUI?.();
         document.getElementById("stopBtn").addEventListener("click", () => this.stopRoom());
         document.getElementById("modeSelect")?.addEventListener("change", (e) => this.setQuickMode(e.target.value));
     }
@@ -1962,11 +1967,12 @@ class MuseStudioApp {
     }
 
     async uploadFile(file) {
-        if (!this.currentRoomId) return;
+        if (!this.currentRoomId) return false;
         if (file.size > 25 * 1024 * 1024) {
-            document.getElementById("composerError").textContent =
-                `File ${(file.size / (1024 * 1024)).toFixed(1)} MB melebihi batas lampiran Muse 25 MB.`;
-            return;
+            const msg = `${file.name}: ${(file.size / (1024 * 1024)).toFixed(1)} MB melebihi batas lampiran 25 MB.`;
+            document.getElementById("composerError").textContent = msg;
+            this.toast?.(msg, true);
+            return false;
         }
         const fd = new FormData();
         fd.append("file", file);
@@ -1974,51 +1980,72 @@ class MuseStudioApp {
             const r = await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/attachments`, { method: "POST", body: fd });
             this.pendingAttachments.push(r.attachment);
             this.renderAttachTray();
+            return true;
         } catch (err) {
-            document.getElementById("composerError").textContent = err.message;
+            const msg = `${file.name}: ${err.message}`;
+            document.getElementById("composerError").textContent = msg;
+            this.toast?.(msg, true);
+            return false;
         }
+    }
+
+    _attachKindLabel(mime, filename) {
+        if (mime.startsWith("audio/")) return "AUDIO";
+        if (mime === "application/pdf") return "PDF";
+        const ext = String(filename || "").split(".").pop()?.toUpperCase() || "";
+        return (ext && ext !== String(filename || "").toUpperCase()) ? ext.slice(0, 5) : "FILE";
+    }
+
+    _buildAttachChip(att) {
+        const chip = this.el("span", "attach-chip");
+        const mime = att.mime_type || "";
+        if (mime.startsWith("image/")) {
+            const img = document.createElement("img");
+            img.src = att.url; img.alt = att.filename; img.className = "attach-thumb";
+            chip.append(img);
+        } else if (mime.startsWith("video/")) {
+            const vid = document.createElement("video");
+            vid.src = att.url; vid.className = "attach-thumb"; vid.muted = true;
+            chip.append(vid);
+        } else {
+            chip.append(this.el("span", "attach-kind-badge mono", this._attachKindLabel(mime, att.filename)));
+        }
+        const mb = ((att.size_bytes || 0) / (1024 * 1024)).toFixed(1);
+        chip.append(this.el("span", "", `${att.filename} · ${mb} MB`));
+        const del = this.el("button", "attach-del");
+        del.append(createIcon("x", 13));
+        del.type = "button";
+        del.title = `Hapus lampiran ${att.filename}`;
+        del.setAttribute("aria-label", del.title);
+        del.addEventListener("click", async () => {
+            await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/attachments/${encodeURIComponent(att.id)}`,
+                { method: "DELETE" }).catch(() => {});
+            this.pendingAttachments = this.pendingAttachments.filter((a) => a.id !== att.id);
+            this.renderAttachTray();
+        });
+        chip.append(del);
+        return chip;
     }
 
     renderAttachTray() {
         const tray = document.getElementById("attachTray");
         tray.replaceChildren();
-        tray.hidden = !this.pendingAttachments.length;
-        for (const att of this.pendingAttachments) {
-            const chip = this.el("span", "attach-chip");
-            const mime = att.mime_type || "";
-            if (mime.startsWith("image/")) {
-                const img = document.createElement("img");
-                img.src = att.url; img.alt = att.filename; img.className = "attach-thumb";
-                chip.append(img);
-            } else if (mime.startsWith("video/")) {
-                const vid = document.createElement("video");
-                vid.src = att.url; vid.className = "attach-thumb"; vid.muted = true;
-                chip.append(vid);
-            }
-            const mb = ((att.size_bytes || 0) / (1024 * 1024)).toFixed(1);
-            chip.append(this.el("span", "", `${att.filename} · ${mb} MB / 25 MB`));
-            const del = this.el("button", "attach-del");
-            del.append(createIcon("x", 13));
-            del.type = "button";
-            del.title = `Hapus lampiran ${att.filename}`;
-            del.setAttribute("aria-label", del.title);
-            del.addEventListener("click", async () => {
-                await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/attachments/${encodeURIComponent(att.id)}`,
-                    { method: "DELETE" }).catch(() => {});
-                this.pendingAttachments = this.pendingAttachments.filter((a) => a.id !== att.id);
-                this.renderAttachTray();
-            });
-            chip.append(del);
-            tray.append(chip);
-        }
+        const uploading = this._uploadingCount || 0;
+        tray.hidden = !this.pendingAttachments.length && uploading <= 0;
+        for (const att of this.pendingAttachments) tray.append(this._buildAttachChip(att));
+        if (uploading > 0) tray.append(this.el("span", "attach-chip is-uploading", `Mengunggah ${uploading} file…`));
     }
 
     async sendMessage() {
         const input = document.getElementById("composerInput");
         const err = document.getElementById("composerError");
         err.textContent = "";
-        const text = input.value.trim();
-        if (!text || !this.currentRoomId) return;
+        let text = input.value.trim();
+        if (!this.currentRoomId || (!text && !this.pendingAttachments.length)) return;
+        if (!text && this.pendingAttachments.length) {
+            const names = this.pendingAttachments.map((a) => a.filename).slice(0, 3).join(", ");
+            text = `Tolong lihat lampiran ini: ${names}`;
+        }
         try {
             const payload = { text, attachments: this.pendingAttachments };
             if (typeof this.replyTarget?.id === "number") payload.reply_to_id = this.replyTarget.id;
@@ -2065,6 +2092,7 @@ attachApprovalInbox(MuseStudioApp);
 attachAgentsMatrix(MuseStudioApp);
 attachSkillCenter(MuseStudioApp);
 attachAgentOps(MuseStudioApp);
+attachChatDrop(MuseStudioApp);
 
 document.addEventListener("DOMContentLoaded", () => {
     const app = new MuseStudioApp();
