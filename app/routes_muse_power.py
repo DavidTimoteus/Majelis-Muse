@@ -314,6 +314,7 @@ async def sync_avatar_from_muse_route(account_id: str) -> dict:
 def serve_avatar_video(account_id: str, variant: str) -> Response:
     """Serve cached interactive MP4 avatar clip for one account state."""
     from fastapi.responses import FileResponse
+
     from app.avatar_utils import find_avatar_video_file
 
     path = find_avatar_video_file(db.DB_FILE.parent / "avatars", account_id, variant)

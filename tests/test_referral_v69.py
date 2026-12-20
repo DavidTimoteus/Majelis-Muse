@@ -186,6 +186,7 @@ class ReferralAndShellV69Tests(unittest.TestCase):
 
     def test_reply_once_recovers_from_missing_session_404(self):
         import asyncio
+
         from app.muse_client import MuseAccountClient, MuseError
 
         calls = []
@@ -230,6 +231,7 @@ class ReferralAndShellV69Tests(unittest.TestCase):
 
     def test_linked_email_crud_and_api(self):
         from fastapi.testclient import TestClient
+
         from app import main
 
         with tempfile.TemporaryDirectory() as td:

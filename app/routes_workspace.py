@@ -21,8 +21,8 @@ from app.events import bus
 from app.hub import FEATURE_PROMPTS, QueueFullError, format_room_markdown
 from app.security import (
     AUTH_KV_KEY,
-    LOCK_DISABLED_KV_KEY,
     COOKIE_NAME,
+    LOCK_DISABLED_KV_KEY,
     SESSION_TTL_SECONDS,
     hash_password,
     invalidate_lock_cache,
@@ -1749,7 +1749,8 @@ def admin_db_maintain() -> dict:
 @router.get("/api/update/check")
 def update_check() -> dict:
     """Cek rilis GitHub terbaru tanpa token; gagal jaringan = jujur unknown."""
-    import json as _json, urllib.request as _u
+    import json as _json
+    import urllib.request as _u
     try:
         req = _u.Request("https://api.github.com/repos/DavidTimoteus/Majelis-Muse/releases/latest",
                          headers={"Accept": "application/vnd.github+json", "User-Agent": "MajelisMuse"})

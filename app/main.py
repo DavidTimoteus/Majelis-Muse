@@ -26,7 +26,6 @@ from app.keepalive import SessionKeepalive
 from app.muse_cookies import CookieParseError, mask_cookies, parse_cookies
 from app.muse_login import BrowserLoginError, BrowserLoginManager
 from app.proxy_utils import is_masked_proxy, mask_proxy_url, normalize_proxy_url
-from app.routes_workspace import bind_hub_getter
 from app.routes_muse_power import bind_power_hub
 from app.routes_workspace import bind_hub_getter, bind_wg_bridge, reload_wg_from_db
 from app.scheduler import DiscussionScheduler, ScheduleError, compute_next_run
