@@ -6,6 +6,15 @@ import { renderMarkdownDOM } from "/static/markdown.js";
 import { attachUsage } from "/static/usage.js";
 import { attachViews } from "/static/views.js";
 import { attachPalette } from "/static/palette.js";
+import { attachOrgViews } from "/static/org.js";
+import { attachMotion } from "/static/motion.js";
+import { attachVoice } from "/static/voice.js";
+import { attachMusePower } from "/static/muse_power.js";
+import { attachDirectSessions } from "/static/sessions.js";
+import { attachFilePreview, classifyAttachment, isSelectableGallery, formatFileSize } from "/static/preview.js";
+import { attachRoles } from "/static/roles.js";
+import { attachHandoff } from "/static/handoff.js";
+import { createIcon, setBtnIconLabel } from "/static/icons.js";
 
 const MODE_LABELS = {
     majelis: "Majelis 3 Fase",
@@ -27,6 +36,8 @@ class MuseStudioApp {
         this.tasks = [];
         this.artifacts = [];
         this.pendingAttachments = [];
+        this.replyTarget = null;
+        this._openPickerEl = null;
         this.liveStates = {};      // account_id -> { state, snippet, round, total_rounds }
         this.selectedMascot = "cat";
         this.editingAccountId = null;
@@ -70,9 +81,11 @@ class MuseStudioApp {
 
     async init() {
         this.restoreTheme();
+        this.initMotionLayer();
         this.renderWelcomeMascots();
         this.renderMascotPicker();
         this.bindEvents();
+        this.initDirectSessionsUI?.();
         const auth = await this.api("/api/auth/status").catch(() => ({ enabled: false, unlocked: true }));
         this.updateLockBadge(Boolean(auth.enabled));
         if (auth.setup_required) {
@@ -92,27 +105,68 @@ class MuseStudioApp {
         this.connectSSE();
     }
 
-    restoreTheme() {
-        const saved = localStorage.getItem("muse_studio_theme") || "daylight";
-        document.documentElement.setAttribute("data-theme", saved);
+    _pickAvatarVideoUrl(account, state = "idle") {
+        const vids = account?.avatar_videos;
+        if (!vids || typeof vids !== "object") return "";
+        const isDark = (document.documentElement.dataset.theme || "twilight") === "twilight";
+        const wanted = state === "typing" || state === "thinking" || state === "working"
+            ? (isDark ? ["dark_working", "working", "dark_making_something", "making_something", "dark_idle", "idle"]
+                      : ["working", "making_something", "idle"])
+            : state === "call_idle"
+                ? ["call_idle", ...(isDark ? ["dark_idle", "idle"] : ["idle"])]
+                : (isDark ? ["dark_idle", "idle"] : ["idle"]);
+        for (const k of wanted) {
+            if (vids[k]) return vids[k];
+        }
+        return "";
     }
 
-    toggleTheme() {
-        const cur = document.documentElement.getAttribute("data-theme") || "daylight";
-        const next = cur === "daylight" ? "twilight" : "daylight";
-        document.documentElement.setAttribute("data-theme", next);
-        localStorage.setItem("muse_studio_theme", next);
-        this.renderWelcomeMascots();
-        this.renderMascotPicker();
+    _makeAvatarVideo(src, poster, size, alt) {
+        const vid = document.createElement("video");
+        vid.src = src;
+        if (poster) vid.poster = poster;
+        vid.className = "avatar-img avatar-video";
+        vid.width = size;
+        vid.height = size;
+        vid.muted = true;
+        vid.loop = true;
+        vid.autoplay = true;
+        vid.playsInline = true;
+        vid.preload = "metadata";
+        vid.setAttribute("aria-label", alt);
+        vid.addEventListener("error", () => {
+            if (poster) {
+                const img = document.createElement("img");
+                img.src = poster; img.alt = alt; img.className = "avatar-img"; img.width = size; img.height = size;
+                vid.replaceWith(img);
+            }
+        });
+        return vid;
     }
 
-    avatarNode(account, idx, size) {
+    avatarNode(account, idx, size, opts = {}) {
+        const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        const alt = account?.name || "avatar";
+        const state = opts.state || "idle";
+        const videoUrl = !reduced ? this._pickAvatarVideoUrl(account, state) : "";
+        const wantsLive = opts.animated !== undefined ? opts.animated : size >= 36;
+        if (videoUrl && wantsLive) {
+            return this._makeAvatarVideo(videoUrl, account?.avatar_image || "", size, alt);
+        }
         if (account?.avatar_image) {
             const img = document.createElement("img");
             img.src = account.avatar_image;
-            img.alt = account.name || "avatar";
-            img.className = "avatar-img";
+            img.alt = alt;
+            img.className = `avatar-img${videoUrl ? " has-live-avatar" : ""}`;
             img.width = size; img.height = size;
+            if (videoUrl && opts.hoverAnimate) {
+                img.addEventListener("mouseenter", () => {
+                    if (!img.isConnected) return;
+                    const v = this._makeAvatarVideo(videoUrl, account.avatar_image, size, alt);
+                    v.addEventListener("mouseleave", () => { if (v.isConnected) v.replaceWith(img); });
+                    img.replaceWith(v);
+                });
+            }
             return img;
         }
         return createMascotSVG(account?.avatar_style || "cat", account?.color || this.themeColor(idx),
@@ -159,6 +213,22 @@ class MuseStudioApp {
         if (this._es) this._es.close();
         const es = new EventSource("/api/events");
         this._es = es;
+        es.onopen = () => {
+            if (this._sseHasOpened) {
+                this.loadAccounts();
+                this.loadRooms();
+                if (this.currentRoomId) this.reconcileActiveRoom();
+            }
+            this._sseHasOpened = true;
+        };
+        if (!this._visBound) {
+            this._visBound = true;
+            document.addEventListener("visibilitychange", () => {
+                if (document.visibilityState === "visible" && this.currentRoomId) {
+                    this.reconcileActiveRoom();
+                }
+            });
+        }
         es.addEventListener("accounts.changed", () => this.loadAccounts());
         es.addEventListener("rooms.changed", async () => {
             await this.loadRooms();
@@ -191,14 +261,20 @@ class MuseStudioApp {
                 msg.content = content;
                 const node = document.querySelector(`[data-msg-id="${id}"] .msg-text`);
                 if (node) {
+                    node.classList.add("is-streaming");
                     node.replaceChildren(renderMarkdownDOM(content));
                 }
             }
+            this._ensureStreamWatch();
         });
         es.addEventListener("message.updated", (ev) => {
             const { room_id, message } = JSON.parse(ev.data);
             this.scheduleRoomsRefresh();
-            if (room_id === this.currentRoomId && message) this.upsertMessage(message, true);
+            if (room_id === this.currentRoomId && message) {
+                this.upsertMessage(message, true);
+                this.renderStudioFloor();
+                this._ensureStreamWatch();
+            }
         });
         es.addEventListener("agent.state", (ev) => {
             const { room_id, account_id, state, snippet, round, total_rounds } = JSON.parse(ev.data);
@@ -247,22 +323,31 @@ class MuseStudioApp {
         document.querySelectorAll("[data-view]").forEach((btn) => {
             btn.addEventListener("click", () => this.switchView(btn.dataset.view));
         });
+        document.getElementById("openTalkRailBtn")?.addEventListener("click", () => this.openTalkModal?.());
+        document.getElementById("roomTalkBtn")?.addEventListener("click", () => {
+            const room = this.rooms.find((r) => r.id === this.currentRoomId);
+            const first = room?.members?.[0] || null;
+            this.openTalkModal?.(first);
+        });
         document.getElementById("paletteBtn")?.addEventListener("click", () => this.openPalette());
         document.getElementById("mobilePaletteBtn")?.addEventListener("click", () => this.openPalette());
         document.getElementById("paletteInput")?.addEventListener("input", () => { this._paletteIndex = 0; this.renderPaletteList(); });
         document.getElementById("paletteInput")?.addEventListener("keydown", (e) => this.handlePaletteKey(e));
-        document.getElementById("openAgentsBtn").addEventListener("click", () => this.switchView("agents"));
+        document.getElementById("openAgentsBtn").addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); this.switchView("agents"); });
         document.getElementById("addAgentBtn")?.addEventListener("click", () => this.openAgentFormDrawer(null));
         document.getElementById("statusBtn").addEventListener("click", () => this.switchView("security"));
         document.getElementById("heroAddAgentBtn").addEventListener("click", () => this.openAgentFormDrawer(null));
         document.getElementById("closeAgentsBtn").addEventListener("click", () => this.closeDrawer());
         document.getElementById("refreshUsageBtn").addEventListener("click", () => this.loadUsage(false));
         document.getElementById("syncAllUsageBtn")?.addEventListener("click", () => this.loadUsage(true));
+        document.getElementById("syncAllReferralsBtn")?.addEventListener("click", (e) => this.syncAllReferrals?.(e.currentTarget));
         document.getElementById("autoApproveAllOnBtn")?.addEventListener("click", () => this.setAllAutoApprove(true));
         document.getElementById("autoApproveAllOffBtn")?.addEventListener("click", () => this.setAllAutoApprove(false));
         document.getElementById("dashboardBtn").addEventListener("click", () => this.loadDashboard());
         document.getElementById("coordinationBtn")?.addEventListener("click", () => this.loadCoordination());
         document.getElementById("addProxyBtn").addEventListener("click", () => this.addProxy());
+        document.getElementById("checkAllProxiesBtn")?.addEventListener("click", () => this.checkAllProxies());
+        document.getElementById("pruneProxiesBtn")?.addEventListener("click", () => this.pruneDeadProxies());
         document.getElementById("importWgBtn")?.addEventListener("click", () => this.importWireGuard());
         document.getElementById("reloadWgBtn")?.addEventListener("click", () => this.reloadWireGuard());
         document.getElementById("skillCenterBtn").addEventListener("click", () => this.loadSkillCenter());
@@ -361,8 +446,18 @@ class MuseStudioApp {
         document.getElementById("unlockPwInput").addEventListener("keydown", (e) => { if (e.key === "Enter") this.unlockStudio(); });
 
         document.getElementById("rKind").addEventListener("change", () => {
-            document.getElementById("rModeWrap").hidden = document.getElementById("rKind").value === "direct";
+            const isDirect = document.getElementById("rKind").value === "direct";
+            document.getElementById("rModeWrap").hidden = isDirect;
+            const pWrap = document.getElementById("rPresetsWrap");
+            if (pWrap) pWrap.hidden = isDirect;
+            this.updateNewRoomSynthesizerHint?.();
         });
+        document.getElementById("rMode")?.addEventListener("change", () => this.updateNewRoomSynthesizerHint?.());
+        document.getElementById("rMemberChecks")?.addEventListener("change", () => this.updateNewRoomSynthesizerHint?.());
+        document.getElementById("editRoomMode")?.addEventListener("change", () => this.updateEditRoomSynthesizerHint?.());
+        document.getElementById("editSynthesizer")?.addEventListener("change", () => this.updateEditRoomSynthesizerHint?.());
+        document.getElementById("roomHandoffBtn")?.addEventListener("click", () => this.openHandoffModal?.());
+        document.getElementById("hoSubmitBtn")?.addEventListener("click", () => this.submitHandoff?.());
         document.getElementById("createRoomBtn").addEventListener("click", () => this.createRoom());
         document.getElementById("saveRoomBtn").addEventListener("click", () => this.saveRoomSettings());
         document.getElementById("deleteRoomBtn").addEventListener("click", () => this.deleteRoom());
@@ -375,6 +470,7 @@ class MuseStudioApp {
         document.getElementById("composer").addEventListener("submit", (e) => { e.preventDefault(); this.sendMessage(); });
         input.addEventListener("keydown", (e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); this.sendMessage(); }
+            else if (e.key === "Escape" && this.replyTarget) { this.clearReplyTarget(); }
         });
         input.addEventListener("input", () => {
             input.style.height = "auto";
@@ -605,7 +701,8 @@ class MuseStudioApp {
             const fill = this.el("div", `mini-quota-fill${pct >= 85 ? " crit" : (pct >= 60 ? " warn" : "")}`);
             fill.style.width = `${pct}%`;
             track.append(fill);
-            const left = q.additional_left ? ` · ${q.additional_left}` : "";
+            const shortLeft = q.additional_left_short || q.additional_left || "";
+            const left = shortLeft ? ` · ${shortLeft}` : "";
             wrap.append(track, this.el("span", "mini-quota-text mono", `Kuota ${pct}%${left}`));
             return wrap;
         }
@@ -622,6 +719,8 @@ class MuseStudioApp {
         document.getElementById("agentFormHeading").textContent = `Edit Agen: ${acct.name}`;
         document.getElementById("cancelEditAgentBtn").hidden = false;
         document.getElementById("cName").value = acct.name || "";
+        const cEmail = document.getElementById("cEmail");
+        if (cEmail) cEmail.value = acct.linked_email || "";
         document.getElementById("cDeskRole").value = acct.desk_role || "";
         document.getElementById("cRolePrompt").value = acct.role_prompt || "";
         document.getElementById("cProxy").value = acct.proxy_url || "";
@@ -636,6 +735,8 @@ class MuseStudioApp {
         document.getElementById("agentFormHeading").textContent = "Tambah Agen muse.ai Baru";
         document.getElementById("cancelEditAgentBtn").hidden = true;
         document.getElementById("cName").value = "";
+        const cEmail = document.getElementById("cEmail");
+        if (cEmail) cEmail.value = "";
         document.getElementById("cDeskRole").value = "";
         document.getElementById("cRolePrompt").value = "";
         document.getElementById("cProxy").value = "";
@@ -787,6 +888,7 @@ class MuseStudioApp {
             const payload = {
                 id: this.editingAccountId || null,
                 name: document.getElementById("cName").value.trim(),
+                linked_email: document.getElementById("cEmail")?.value.trim() ?? "",
                 desk_role: document.getElementById("cDeskRole").value.trim() || "Agen Muse",
                 role_prompt: document.getElementById("cRolePrompt").value.trim(),
                 avatar_style: this.selectedMascot,
@@ -877,6 +979,77 @@ class MuseStudioApp {
         this.renderRooms();
     }
 
+    _formatRoomPreview(r) {
+        if (!r.last_message) return r.members.map((m) => m.name).join(", ") || "Kosong";
+        const content = String(r.last_message.content || "").trim();
+        if (content.startsWith("[MAJELIS-QUOTA]")) return "Cek kuota langganan";
+        if (content.startsWith("[MAJELIS-REFERRAL]")) return "Cek kode referral";
+        if (content.startsWith("[MAJELIS-AVATAR]")) return "Ganti avatar agen";
+        return `${r.last_message.sender_name}: ${content}`;
+    }
+
+    _buildRoomAvatar(r, idx, isGroup) {
+        const wrap = this.el("div", `room-lead-wrap${isGroup ? " is-group" : " is-direct"}`);
+        if (isGroup) {
+            wrap.append(createIcon("users", 16));
+            const count = this.el("span", "room-group-count mono", String(r.members.length || 0));
+            wrap.append(count);
+            return wrap;
+        }
+        const memberId = r.members[0]?.id;
+        const acct = this.accounts.find((a) => a.id === memberId) || r.members[0];
+        wrap.append(this.avatarNode(acct, idx, 32, { animated: false }));
+        if (acct?.status === "online") wrap.append(this.el("span", "room-online-dot"));
+        return wrap;
+    }
+
+    _buildRoomRow(r, idx) {
+        const isGroup = r.kind === "group";
+        const active = r.id === this.currentRoomId;
+        const row = this.el("div", `room-row${active ? " active" : ""}${isGroup ? " is-group-row" : " is-direct-row"}`);
+        const btn = this.el("button", "room-item");
+        btn.type = "button";
+        btn.title = isGroup ? `Diskusi grup: ${r.name} (${r.members.length} agen)` : `Chat 1-on-1: ${r.name}`;
+        if (active) btn.setAttribute("aria-current", "true");
+
+        const info = this.el("div", "room-info");
+        const top = this.el("div", "room-top");
+        top.append(this.el("span", "room-name", r.name));
+        if (isGroup) {
+            top.append(this.el("span", "room-mode-tag is-group-tag", MODE_LABELS[r.auto_mode] || "Grup"));
+        }
+        info.append(top, this.el("div", "room-preview", this._formatRoomPreview(r)));
+        btn.append(this._buildRoomAvatar(r, idx, isGroup), info);
+        btn.addEventListener("click", () => {
+            this.toggleMobileRail(false);
+            this.selectRoom(r.id);
+        });
+
+        const hoverActs = this.el("div", "room-hover-acts");
+        const cfgBtn = this.el("button", "room-act-icon");
+        cfgBtn.append(createIcon("settings", 13));
+        cfgBtn.type = "button";
+        cfgBtn.title = `Atur ruang ${r.name}`;
+        cfgBtn.setAttribute("aria-label", cfgBtn.title);
+        cfgBtn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            if (this.currentRoomId !== r.id) await this.selectRoom(r.id);
+            this.openRoomSettings();
+        });
+        const delBtn = this.el("button", "room-act-icon danger");
+        delBtn.append(createIcon("trash", 13));
+        delBtn.type = "button";
+        delBtn.title = `Hapus ruang ${r.name}`;
+        delBtn.setAttribute("aria-label", delBtn.title);
+        delBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.deleteRoom(r.id, r.name);
+        });
+        hoverActs.append(cfgBtn, delBtn);
+        row.append(btn, hoverActs);
+        return row;
+    }
+
     renderRooms() {
         const list = document.getElementById("roomList");
         const q = document.getElementById("roomSearch").value.trim().toLowerCase();
@@ -886,49 +1059,16 @@ class MuseStudioApp {
             list.append(this.el("p", "muted", "Belum ada ruang kerja. Klik + Baru di atas."));
             return;
         }
-        filtered.forEach((r, idx) => {
-            const active = r.id === this.currentRoomId;
-            const row = this.el("div", `room-row${active ? " active" : ""}`);
-            const btn = this.el("button", "room-item");
-            btn.type = "button";
-            if (active) btn.setAttribute("aria-current", "true");
-            const badge = this.el("div", "room-badge-icon", r.kind === "group" ? `${r.members.length}M` : r.name.slice(0, 2).toUpperCase());
-            badge.style.background = r.members[0]?.color || this.themeColor(idx);
-            const info = this.el("div", "room-info");
-            const top = this.el("div", "room-top");
-            top.append(this.el("span", "room-name", r.name));
-            top.append(this.el("span", "room-mode-tag", r.kind === "direct" ? "1-on-1" : (MODE_LABELS[r.auto_mode] || "Tim")));
-            const preview = r.last_message ? `${r.last_message.sender_name}: ${r.last_message.content}` : (r.members.map((m) => m.name).join(", ") || "Kosong");
-            info.append(top, this.el("div", "room-preview", preview));
-            btn.append(badge, info);
-            btn.addEventListener("click", () => {
-                this.toggleMobileRail(false);
-                this.selectRoom(r.id);
-            });
-
-            const hoverActs = this.el("div", "room-hover-acts");
-            const cfgBtn = this.el("button", "room-act-icon", "⚙");
-            cfgBtn.type = "button";
-            cfgBtn.title = `Atur ruang ${r.name}`;
-            cfgBtn.setAttribute("aria-label", cfgBtn.title);
-            cfgBtn.addEventListener("click", async (e) => {
-                e.stopPropagation();
-                if (this.currentRoomId !== r.id) await this.selectRoom(r.id);
-                this.openRoomSettings();
-            });
-            const delBtn = this.el("button", "room-act-icon danger", "🗑");
-            delBtn.type = "button";
-            delBtn.title = `Hapus ruang ${r.name}`;
-            delBtn.setAttribute("aria-label", delBtn.title);
-            delBtn.addEventListener("click", (e) => {
-                e.stopPropagation();
-                this.deleteRoom(r.id, r.name);
-            });
-            hoverActs.append(cfgBtn, delBtn);
-
-            row.append(btn, hoverActs);
-            list.append(row);
-        });
+        const groups = filtered.filter((r) => r.kind === "group");
+        const directs = filtered.filter((r) => r.kind !== "group");
+        if (groups.length) {
+            list.append(this.el("div", "room-group-label is-group", `DISKUSI TIM (${groups.length})`));
+            groups.forEach((r, idx) => list.append(this._buildRoomRow(r, idx)));
+        }
+        if (directs.length) {
+            list.append(this.el("div", "room-group-label is-direct", `CHAT 1-ON-1 (${directs.length})`));
+            directs.forEach((r, idx) => list.append(this._buildRoomRow(r, idx)));
+        }
     }
 
     currentRoom() { return this.rooms.find((r) => r.id === this.currentRoomId) || null; }
@@ -937,7 +1077,10 @@ class MuseStudioApp {
         this.currentRoomId = roomId;
         this.liveStates = {};
         this.pendingAttachments = [];
+        this.replyTarget = null;
+        this.closeEmojiPicker();
         this.renderAttachTray();
+        this.renderReplyTray();
         document.getElementById("emptyState").hidden = true;
         document.getElementById("workspaceView").hidden = false;
         this.renderRooms();
@@ -946,9 +1089,14 @@ class MuseStudioApp {
         this.renderTaskAssigneeOptions();
         const room = this.currentRoom();
         document.getElementById("briefInput").value = room?.brief || "";
+        this.syncDirectSessionsVisibility?.(room);
         this.messages = (await this.api(`/api/rooms/${encodeURIComponent(roomId)}/messages`)).messages || [];
         this.renderMessages(true);
-        await Promise.all([this.loadTasks(), this.loadDecisions(), this.loadArtifacts(), this.loadSharedFiles(), this.loadSchedules()]);
+        this.renderStudioFloor();
+        this._ensureStreamWatch();
+        const loaders = [this.loadTasks(), this.loadDecisions(), this.loadArtifacts(), this.loadSharedFiles(), this.loadSchedules()];
+        if (room && room.kind === "direct") loaders.push(this.loadDirectSessions());
+        await Promise.all(loaders);
     }
 
     renderRoomHeader() {
@@ -956,8 +1104,12 @@ class MuseStudioApp {
         if (!room) return;
         document.getElementById("roomTitle").textContent = room.name;
         document.getElementById("roomMeta").textContent = room.kind === "direct"
-            ? "MEJA 1-ON-1 MUSE.AI"
-            : `${room.members.length} AGEN MUSE · ${MODE_LABELS[room.auto_mode] || room.auto_mode}`;
+            ? "1-on-1"
+            : `${room.members.length} agen · ${MODE_LABELS[room.auto_mode] || room.auto_mode}`;
+        const strip = document.querySelector(".studio-floor.member-strip");
+        if (strip) strip.hidden = room.kind === "direct";
+        const hoBtn = document.getElementById("roomHandoffBtn");
+        if (hoBtn) hoBtn.hidden = room.kind !== "direct";
         const bar = document.getElementById("modeBar");
         bar.hidden = room.kind !== "group";
         const modeSel = document.getElementById("modeSelect");
@@ -983,6 +1135,56 @@ class MuseStudioApp {
         return { mood: "idle", label: m.status === "online" ? "Siap di meja" : "Stanby" };
     }
 
+    _ensureStreamWatch() {
+        const hasStreaming = this.messages.some((m) => m.status === "streaming");
+        if (!hasStreaming) {
+            if (this._streamWatchTimer) {
+                clearInterval(this._streamWatchTimer);
+                this._streamWatchTimer = null;
+            }
+            return;
+        }
+        if (this._streamWatchTimer) return;
+        this._streamWatchTimer = setInterval(() => {
+            if (!this.currentRoomId || !this.messages.some((m) => m.status === "streaming")) {
+                this._ensureStreamWatch();
+                return;
+            }
+            this.reconcileActiveRoom();
+        }, 3000);
+    }
+
+    async reconcileActiveRoom() {
+        const rid = this.currentRoomId;
+        if (!rid || this._reconciling) return;
+        this._reconciling = true;
+        try {
+            const fresh = (await this.api(`/api/rooms/${encodeURIComponent(rid)}/messages`)).messages || [];
+            if (rid !== this.currentRoomId) return;
+            let changed = fresh.length !== this.messages.length;
+            if (!changed) {
+                for (let i = 0; i < fresh.length; i += 1) {
+                    const a = fresh[i];
+                    const b = this.messages[i];
+                    if (!b || a.id !== b.id || a.status !== b.status || a.content !== b.content || a.error_text !== b.error_text) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (changed) {
+                this.messages = fresh;
+                this.renderMessages(false);
+                this.renderStudioFloor();
+            }
+            this._ensureStreamWatch();
+        } catch {
+            // Keep existing messages visible during transient network hiccups
+        } finally {
+            this._reconciling = false;
+        }
+    }
+
     renderStudioFloor() {
         const room = this.currentRoom();
         const stage = document.getElementById("deskStage");
@@ -992,19 +1194,28 @@ class MuseStudioApp {
             stage.append(this.el("span", "muted", "Belum ada agen muse.ai di ruang ini."));
             return;
         }
+        const streamingIds = new Set(
+            this.messages.filter((msg) => msg.status === "streaming").map((msg) => msg.sender_id),
+        );
         room.members.forEach((m, idx) => {
+            const acct = this.accounts.find((a) => a.id === m.id) || m;
             const live = this.liveStates[m.id];
-            const isWorking = live && (live.state === "thinking" || live.state === "typing");
-            const isErr = (live && live.state === "error") || (!isWorking && m.status === "error");
-            const mood = isWorking ? live.state : (isErr ? "error" : "idle");
-            const stateText = isWorking ? (live.state === "typing" ? "Mengetik…" : "Berpikir…") : (isErr ? "Tidur" : "Siap");
-            const cls = ["member-chip", isWorking ? "is-active" : "", isErr ? "is-error" : "", m.status === "online" ? "is-online" : ""].filter(Boolean).join(" ");
+            const isStreaming = streamingIds.has(m.id);
+            const isWorking = isStreaming || (live && (live.state === "thinking" || live.state === "typing"));
+            const isErr = !isWorking && ((live && live.state === "error") || acct.status === "error");
+            const mood = isWorking ? (live?.state === "typing" ? "typing" : "thinking") : (isErr ? "error" : "idle");
+            const stateText = isWorking ? (live?.state === "typing" ? "Mengetik…" : "Bekerja…") : (isErr ? "Kendala" : "Siap");
+            const cls = ["member-chip", isWorking ? "is-active" : "", isErr ? "is-error" : "", (!isWorking && !isErr && acct.status === "online") ? "is-online" : ""].filter(Boolean).join(" ");
             const chip = this.el("button", cls);
             chip.type = "button";
-            chip.title = `Klik untuk @${m.name} (${m.desk_role || "Agen Muse"})`;
+            const errHint = isErr && acct.last_error ? ` · ${acct.last_error}` : "";
+            const roleNote = m.room_role ? `${m.desk_role} · khusus ruang` : (m.desk_role || "Agen Muse");
+            chip.title = `Klik untuk @${m.name} (${roleNote})${errHint}`;
             chip.append(
-                this.avatarNode(m, idx, 22),
+                this.avatarNode(acct, idx, 22, { state: mood, animated: Boolean(isWorking) }),
                 this.el("span", "", m.name),
+                ...(m.room_role ? [this.el("span", "member-chip-role", m.room_role)] : []),
+                ...(isWorking ? [this.el("span", "member-work-dot")] : []),
                 this.el("span", "member-chip-state", stateText),
             );
             chip.addEventListener("click", () => {
@@ -1054,6 +1265,9 @@ class MuseStudioApp {
                 box.append(lbl);
             }
         }
+        const pWrap = document.getElementById("rPresetsWrap");
+        if (pWrap) pWrap.hidden = document.getElementById("rKind")?.value === "direct";
+        this.renderNewRoomPresets?.();
         this.openModal("newRoomModal");
     }
 
@@ -1122,24 +1336,99 @@ class MuseStudioApp {
         const memberIds = room.members.map((m) => m.id);
         const activeSet = new Set(memberIds);
         const ordered = [
-            ...room.members.map((m) => ({ id: m.id, name: m.name, checked: true })),
-            ...this.accounts.filter((a) => !activeSet.has(a.id)).map((a) => ({ id: a.id, name: a.name, checked: false })),
+            ...room.members.map((m) => ({
+                id: m.id,
+                name: m.name,
+                checked: true,
+                room_role: m.room_role || "",
+                room_role_prompt: m.room_role_prompt || "",
+                default_desk_role: m.default_desk_role || m.desk_role || "Agen Muse",
+            })),
+            ...this.accounts.filter((a) => !activeSet.has(a.id)).map((a) => ({
+                id: a.id,
+                name: a.name,
+                checked: false,
+                room_role: "",
+                room_role_prompt: "",
+                default_desk_role: a.desk_role || "Agen Muse",
+            })),
         ];
         this.editMemberOrder = ordered;
         this.renderMemberOrderList();
+        this.updateEditRoomSynthesizerHint?.();
         this.openModal("roomSettingsModal");
+        if (typeof this.preloadRoleTemplates === "function") {
+            this.preloadRoleTemplates().then(() => {
+                if (document.getElementById("roomSettingsModal")?.classList.contains("open")) {
+                    this.renderMemberOrderList();
+                }
+            }).catch(() => {});
+        }
+    }
+
+    _buildMemberRoleEditor(item) {
+        const roleRow = this.el("div", "member-role-row");
+        const sel = document.createElement("select");
+        sel.className = "quick-role-sel";
+        sel.setAttribute("aria-label", `Preset peran ruang untuk ${item.name}`);
+        const defOpt = document.createElement("option");
+        defOpt.value = "";
+        defOpt.textContent = `Default (${item.default_desk_role})`;
+        sel.append(defOpt);
+        const templates = this._roleSkillTemplates || [];
+        for (const t of templates) {
+            const o = document.createElement("option");
+            o.value = String(t.id);
+            o.textContent = `${t.name} (${t.desk_role})`;
+            if (item.room_role && item.room_role.toLowerCase() === (t.desk_role || "").toLowerCase()) o.selected = true;
+            sel.append(o);
+        }
+        const roleIn = document.createElement("input");
+        roleIn.type = "text";
+        roleIn.maxLength = 48;
+        roleIn.placeholder = `Jabatan khusus ruang (default: ${item.default_desk_role})`;
+        roleIn.value = item.room_role || "";
+        roleIn.addEventListener("input", () => { item.room_role = roleIn.value; });
+
+        const promptIn = document.createElement("input");
+        promptIn.type = "text";
+        promptIn.maxLength = 3000;
+        promptIn.placeholder = "Instruksi peran khusus di ruang ini (kosong = pakai profil)…";
+        promptIn.value = item.room_role_prompt || "";
+        promptIn.addEventListener("input", () => { item.room_role_prompt = promptIn.value; });
+
+        sel.addEventListener("change", () => {
+            if (!sel.value) {
+                item.room_role = "";
+                item.room_role_prompt = "";
+                roleIn.value = "";
+                promptIn.value = "";
+                return;
+            }
+            const tpl = templates.find((t) => String(t.id) === sel.value);
+            if (!tpl) return;
+            item.room_role = tpl.desk_role || tpl.name;
+            item.room_role_prompt = tpl.role_prompt || "";
+            roleIn.value = item.room_role;
+            promptIn.value = item.room_role_prompt;
+        });
+        const top = this.el("div", "member-role-top");
+        top.append(sel, roleIn);
+        roleRow.append(top, promptIn);
+        return roleRow;
     }
 
     renderMemberOrderList() {
         const box = document.getElementById("editMemberOrder");
         box.replaceChildren();
         this.editMemberOrder.forEach((item, idx) => {
+            const card = this.el("div", "member-order-card");
             const row = this.el("div", "member-order-row");
             const lbl = this.el("label");
             const cb = document.createElement("input");
             cb.type = "checkbox";
             cb.checked = item.checked;
-            cb.addEventListener("change", () => { item.checked = cb.checked; });
+            cb.addEventListener("change", () => { item.checked = cb.checked; this.renderMemberOrderList(); });
             lbl.append(cb, this.el("span", "", `${idx + 1}. ${item.name}`));
 
             const btns = this.el("div", "row-gap");
@@ -1163,19 +1452,30 @@ class MuseStudioApp {
             });
             btns.append(up, down);
             row.append(lbl, btns);
-            box.append(row);
+            card.append(row);
+            if (item.checked) card.append(this._buildMemberRoleEditor(item));
+            box.append(card);
         });
     }
 
     async saveRoomSettings() {
-        const memberIds = this.editMemberOrder.filter((m) => m.checked).map((m) => m.id);
+        const checked = this.editMemberOrder.filter((m) => m.checked);
+        const memberIds = checked.map((m) => m.id);
         if (!memberIds.length) { document.getElementById("editRoomErr").textContent = "Pilih minimal 1 agen."; return; }
+        const memberRoles = {};
+        for (const m of checked) {
+            memberRoles[m.id] = {
+                room_role: (m.room_role || "").trim(),
+                room_role_prompt: (m.room_role_prompt || "").trim(),
+            };
+        }
         await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}`, {
             method: "PUT",
             body: JSON.stringify({
                 name: document.getElementById("editRoomName").value.trim(),
                 auto_mode: document.getElementById("editRoomMode").value,
                 member_ids: memberIds,
+                member_roles: memberRoles,
                 synthesizer_id: document.getElementById("editSynthesizer").value,
                 majelis_budget: Number(document.getElementById("editMajelisBudget").value || 0),
                 auto_allow: document.getElementById("editAutoAllow").checked,
@@ -1248,23 +1548,12 @@ class MuseStudioApp {
         return { replies: 2, phases: ["Usulan", "Sintesis"] };
     }
 
-    orgCard(title, lines) {
-        const box = document.getElementById("orgPanel");
-        const card = this.el("div", "agent-card");
-        const info = this.el("div");
-        info.append(this.el("strong", "", title));
-        for (const line of lines) info.append(this.el("small", "", line));
-        card.append(info);
-        box.replaceChildren(card);
-        return info;
-    }
-
     buildProxyCard(p) {
         const row = this.el("div", "agent-card");
         const owner = this.accounts.find((a) => a.id === p.assigned_account_id);
         const health = [];
-        if (p.last_status === "ok") health.push(`OK · ${p.last_latency_ms}ms`);
-        else if (p.last_status === "error") health.push("Gagal");
+        if (p.last_status === "ok") health.push(`TLS OK · ${p.last_latency_ms}ms`);
+        else if (p.last_status === "error") health.push("TLS Gagal");
         if (p.last_ip) health.push(`${p.last_ip}${p.last_country ? ` (${p.last_country})` : ""}`);
         row.append(this.el("strong", "", `${p.label} · ${p.region}`));
         row.append(this.el("small", "muted",
@@ -1295,6 +1584,29 @@ class MuseStudioApp {
         acts.append(testBtn, sel, assign, del);
         row.append(acts);
         return row;
+    }
+
+    async checkAllProxies() {
+        this.setDrawerStatus("Menguji TLS ketat ke https://muse.ai untuk semua proxy…");
+        try {
+            const r = await this.api("/api/proxies/check-all", { method: "POST" });
+            this.setDrawerStatus(`Uji TLS selesai: ${r.ok_count}/${r.checked} lolos muse.ai (${r.failed_count} rusak).`, r.failed_count > 0);
+            await this.loadProxies();
+        } catch (err) {
+            this.setDrawerStatus(`Uji TLS massal gagal: ${err.message}`, true);
+        }
+    }
+
+    async pruneDeadProxies() {
+        this.setDrawerStatus("Membuang proxy yang gagal TLS muse.ai…");
+        try {
+            const r = await this.api("/api/proxies/prune-dead", { method: "POST", body: JSON.stringify({ check_first: false }) });
+            const extra = r.skipped_assigned?.length ? ` (${r.skipped_assigned.length} masih dipakai akun — dilewati)` : "";
+            this.setDrawerStatus(`Dihapus: ${r.removed} proxy rusak · Tersisa: ${r.kept} proxy sehat${extra}.`);
+            await this.loadProxies();
+        } catch (err) {
+            this.setDrawerStatus(`Gagal membuang proxy rusak: ${err.message}`, true);
+        }
     }
 
     async testPoolProxy(p) {
@@ -1406,162 +1718,6 @@ class MuseStudioApp {
         } catch (err) {
             this.setDrawerStatus(`Gagal menambah proxy: ${err.message}`, true);
         }
-    }
-
-    async loadDashboard() {
-        const d = await this.api("/api/dashboard");
-        const lines = [
-            `Pool: ${d.pool.ready}/${d.pool.total} siap, ${d.pool.abnormal} abnormal, ${d.pool.cooldown} cooldown, latensi rata-rata ${d.pool.avg_latency_ms}ms` +
-            (d.pool.highest_quota ? `, kuota tertinggi ${d.pool.highest_quota.name}` : ""),
-            `${d.mandor} mandor · ${d.karyawan} karyawan · ${d.rooms} ruang`,
-            `Tugas: ${Object.entries(d.tasks||{}).map(([k,v])=>`${k} ${v}`).join(" · ")||"-"} · Keputusan: ${Object.entries(d.decisions||{}).map(([k,v])=>`${k} ${v}`).join(" · ")||"-"}`,
-            ...d.accounts.map((a) => `${a.org_role === "mandor" ? "👑" : "🧑‍💼"} ${a.name} (${a.desk_role}) — ${a.status}${a.proxy ? " · proxy" : ""}${a.error ? " · " + a.error : ""}`),
-        ];
-        this.orgCard("Dashboard Monitoring", lines);
-    }
-
-    async loadCoordination() {
-        const d = await this.api("/api/coordination");
-        const lines = [
-            `${d.rooms.length} ruang · ${d.open_tasks.length} tugas terbuka · ${d.pending_decisions.length} keputusan menunggu`,
-            ...d.rooms.map((r) => `🏠 ${r.name} (${r.kind}/${r.auto_mode || "none"}${r.auto_allow ? ", auto-approve" : ""}): ${r.members.join(", ") || "-"}`),
-            ...d.open_tasks.slice(0, 10).map((t) => `📋 ${t.code || "#" + t.id} ${t.title} — ${t.status}${t.assignee ? " · " + t.assignee : ""}`),
-            ...d.pending_decisions.map((x) => `⚖️ Keputusan menunggu: ${x.title}`),
-        ];
-        const info = this.orgCard("Ruang Koordinasi Antar Muse", lines);
-        const form = this.el("div", "coord-form");
-        const nameIn = document.createElement("input");
-        nameIn.placeholder = "Nama ruang koordinasi"; nameIn.value = "Koordinasi Tim";
-        const modeSel = document.createElement("select");
-        for (const [v, label] of [["majelis", "Musyawarah Majelis 3 fase"], ["discuss", "Diskusi bebas"],
-                                  ["relay", "Relay bergiliran"], ["none", "Manual (@tag)"]]) {
-            const o = document.createElement("option"); o.value = v; o.textContent = label; modeSel.append(o);
-        }
-        const memberBox = this.el("div", "coord-members");
-        const checks = this.accounts.map((a) => {
-            const label = this.el("label", "remember-row");
-            const cb = document.createElement("input");
-            cb.type = "checkbox"; cb.checked = a.enabled !== 0; cb.value = a.id;
-            label.append(cb, this.el("span", "", a.name));
-            memberBox.append(label);
-            return cb;
-        });
-        const createBtn = this.el("button", "btn primary sm", "Buat Ruang Koordinasi");
-        createBtn.type = "button";
-        createBtn.addEventListener("click", async () => {
-            const ids = checks.filter((c) => c.checked).map((c) => c.value);
-            if (!nameIn.value.trim() || !ids.length) {
-                this.setDrawerStatus("Isi nama ruang dan pilih minimal satu Muse.", true); return;
-            }
-            try {
-                const r = await this.api("/api/rooms", { method: "POST", body: JSON.stringify({
-                    name: nameIn.value.trim(), kind: "group", member_ids: ids, auto_mode: modeSel.value,
-                    brief: "Ruang koordinasi antar Muse: berbagi ide, membagi tugas, melaporkan hasil. Pemilik menentukan arah.",
-                }) });
-                const newId = r.room?.id || r.id || r.room_id;
-                if (newId) {
-                    this.closeDrawer();
-                    await this.loadRooms();
-                    await this.selectRoom(newId);
-                }
-            } catch (e) {
-                this.setDrawerStatus(e.message, true);
-            }
-        });
-        const bcIn = document.createElement("input");
-        bcIn.placeholder = "Pesan broadcast ke semua akun Muse";
-        const bcBtn = this.el("button", "btn soft sm", "Broadcast ke Semua");
-        bcBtn.type = "button";
-        bcBtn.addEventListener("click", async () => {
-            const text = bcIn.value.trim();
-            if (!text) return;
-            try {
-                const r = await this.api("/api/broadcast", { method: "POST", body: JSON.stringify({ title: text }) });
-                bcIn.value = "";
-                this.setDrawerStatus(`Broadcast terkirim ke ${r.sent}/${r.accounts} ruang direct.`);
-            } catch (e) {
-                this.setDrawerStatus(`Broadcast gagal: ${e.message}`, true);
-            }
-        });
-        const diskusiBtn = this.el("button", "btn soft sm", "Diskusi Antar Agent");
-        diskusiBtn.type = "button";
-        diskusiBtn.addEventListener("click", () => this.openDiskusiRoom());
-        form.append(nameIn, modeSel, memberBox, createBtn, bcIn, bcBtn, diskusiBtn);
-        info.append(form);
-    }
-
-    async loadSkillCenter() {
-        const d = await this.api("/api/skills/templates");
-        const info = this.orgCard("Skill Center + Skill Builder", []);
-        for (const t of d.templates) {
-            const row = this.el("div", "skill-row");
-            row.append(this.el("small", "", `${t.name} · ${t.category} · ${t.desk_role}`));
-            const sel = document.createElement("select");
-            for (const a of this.accounts) {
-                const opt = document.createElement("option");
-                opt.value = a.id; opt.textContent = a.name; sel.append(opt);
-            }
-            const btn = this.el("button", "btn soft sm", "Terapkan");
-            btn.type = "button";
-            btn.addEventListener("click", async () => {
-                await this.api(`/api/accounts/${encodeURIComponent(sel.value)}/apply-skill/${t.id}`, { method: "POST" });
-                btn.textContent = "Diterapkan ✓";
-            });
-            row.append(sel, btn);
-            info.append(row);
-        }
-        const name = document.createElement("input");
-        name.placeholder = "Nama skill baru";
-        const prompt = document.createElement("input");
-        prompt.placeholder = "Instruksi peran skill";
-        const create = this.el("button", "btn primary sm", "Buat Skill");
-        create.type = "button";
-        create.addEventListener("click", async () => {
-            await this.api("/api/skills/templates", { method: "POST",
-                body: JSON.stringify({ name: name.value, category: "kustom",
-                    desk_role: name.value, role_prompt: prompt.value }) });
-            this.loadSkillCenter();
-        });
-        info.append(name, prompt, create);
-    }
-
-    async loadAccountCreator() {
-        const d = await this.api("/api/account-creator/plan");
-        this.orgCard("Account Creator", d.steps.map((s) => `${s.step}. ${s.title} — ${s.detail}`));
-    }
-
-    async loadDevTools() {
-        const d = await this.api("/api/dev/info");
-        this.orgCard(`Developer Tools v${d.version}`, [
-            `Gateway routes: ${d.gateway_routes.join(", ")}`,
-            `Tabel: ${Object.entries(d.tables||{}).map(([k,v])=>`${k} ${v}`).join(" · ")}`,
-        ]);
-    }
-
-    async loadEmployees() {
-        const d = await this.api("/api/employees");
-        const lines = d.health.map((h) =>
-            `${h.org_role === "mandor" ? "👑" : "🧑‍💼"} ${h.name} — health ${h.health_score}` +
-            `${h.quota_alert ? " · kuota " + h.quota_alert : ""}${h.cooldown ? " · cooldown" : ""}` +
-            `${h.shared_proxy ? " · proxy bersama ⚠" : ""}${h.needs_login ? " · perlu login ulang" : ""}${h.latency_ms ? " · " + h.latency_ms + "ms" : ""}`);
-        for (const e of d.employees) lines.push(`@${e.handle} → ${e.account_name} (${e.desk_role})`);
-        this.orgCard("Karyawan + Health Score", lines.length ? lines : ["Belum ada karyawan."]);
-    }
-
-    async loadApprovals() {
-        const d = await this.api("/api/approvals/history");
-        const info = this.orgCard("Riwayat Auto-Allow", [
-            `Kill switch: ${d.kill_switch ? "AKTIF (auto-allow mati)" : "mati"}`,
-            ...d.records.slice(0, 10).map((r) => `${r.created_at.slice(0, 16)} ${r.decision} ${r.host}${r.path}`),
-        ]);
-        const btn = this.el("button", "text-action", d.kill_switch ? "Nyalakan Auto-Allow" : "Matikan Auto-Allow (Kill Switch)");
-        btn.type = "button";
-        btn.addEventListener("click", async () => {
-            await this.api("/api/approvals/kill-switch", { method: "POST",
-                body: JSON.stringify({ org_role: d.kill_switch ? "off" : "on" }) });
-            this.loadApprovals();
-        });
-        info.append(btn);
     }
 
     async loadDecisions() {
@@ -1700,6 +1856,31 @@ class MuseStudioApp {
         await this.loadArtifacts();
     }
 
+    _buildSharedFileRow(f, imgItems) {
+        const kind = classifyAttachment(f);
+        const row = this.el("div", "shared-file-row");
+        const btn = this.el("button", "file-row shared-file-btn");
+        btn.type = "button";
+        const sz = formatFileSize(f.size_bytes);
+        const badge = kind === "markdown" ? "MD" : kind.slice(0, 3).toUpperCase();
+        btn.append(
+            this.el("span", `msg-file-badge is-${kind} mono`, badge),
+            this.el("span", "shared-file-name", f.filename),
+            ...(sz ? [this.el("small", "muted mono", sz)] : []),
+        );
+        btn.addEventListener("click", () => {
+            this.openFilePreview(f, null, kind === "image" ? imgItems : null, kind === "image" ? imgItems.indexOf(f) : 0);
+        });
+        const dl = this.el("a", "icon-btn sm shared-file-dl");
+        dl.href = `${f.url}${f.url.includes("?") ? "&" : "?"}download=1`;
+        dl.download = f.filename || "file";
+        dl.title = `Unduh ${f.filename}`;
+        dl.setAttribute("aria-label", dl.title);
+        dl.append(createIcon("download", 13));
+        row.append(btn, dl);
+        return row;
+    }
+
     async loadSharedFiles() {
         const holder = document.getElementById("sharedFiles");
         const data = await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/attachments`);
@@ -1708,13 +1889,8 @@ class MuseStudioApp {
             holder.append(this.el("p", "muted", "Belum ada lampiran di ruang ini."));
             return;
         }
-        for (const f of data.attachments) {
-            const link = this.el("a", "file-row", f.filename);
-            link.href = f.url;
-            link.target = "_blank";
-            link.rel = "noopener noreferrer";
-            holder.append(link);
-        }
+        const imgItems = data.attachments.filter((a) => classifyAttachment(a) === "image");
+        for (const f of data.attachments) holder.append(this._buildSharedFileRow(f, imgItems));
     }
 
     async loadSchedules() {
@@ -1781,8 +1957,36 @@ class MuseStudioApp {
         return btn;
     }
 
+    buildReplyBtn(m) {
+        const btn = this.el("button", "msg-act-btn");
+        btn.type = "button";
+        btn.title = "Balas pesan ini";
+        btn.setAttribute("aria-label", "Balas pesan ini");
+        setBtnIconLabel(btn, "reply", "", 13);
+        btn.addEventListener("click", () => this.setReplyTarget(m));
+        return btn;
+    }
+
+    buildReactBtn(m) {
+        const btn = this.el("button", "msg-act-btn");
+        btn.type = "button";
+        btn.title = "Beri reaksi emoticon";
+        btn.setAttribute("aria-label", "Beri reaksi emoticon");
+        setBtnIconLabel(btn, "smile", "", 13);
+        btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.openEmojiPicker(m, btn);
+        });
+        return btn;
+    }
+
     buildMessageActions(m, isUser) {
         const actions = this.el("div", "msg-actions");
+        const isVmOnly = m.source === "vm" || (typeof m.id === "string" && m.id.startsWith("vm-"));
+        if (m.status !== "streaming") {
+            actions.append(this.buildReplyBtn(m));
+            if (!isVmOnly) actions.append(this.buildReactBtn(m));
+        }
         if (m.content) {
             const copyBtn = this.el("button", "msg-act-btn", "Salin");
             copyBtn.type = "button";
@@ -1795,7 +1999,16 @@ class MuseStudioApp {
             });
             actions.append(copyBtn);
         }
-        if (!isUser && m.content && m.status !== "streaming") {
+        if (!isUser && !isVmOnly && m.content && m.status !== "streaming") {
+            if (m.sender_id && typeof this.playMuseVoice === "function") {
+                const speakBtn = this.el("button", "msg-act-btn");
+                speakBtn.type = "button";
+                speakBtn.title = "Putar dengan suara asli Muse";
+                speakBtn.setAttribute("aria-label", "Putar dengan suara asli Muse");
+                setBtnIconLabel(speakBtn, "volume", "", 13);
+                speakBtn.addEventListener("click", () => this.playMuseVoice(m.sender_id, m.content, speakBtn));
+                actions.append(speakBtn);
+            }
             const pinBtn = this.el("button", "msg-act-btn", "Pin");
             pinBtn.type = "button";
             pinBtn.addEventListener("click", async () => {
@@ -1813,25 +2026,410 @@ class MuseStudioApp {
         return actions;
     }
 
-    buildMessageAttachments(attachments) {
-        const atts = this.el("div", "msg-atts");
+    _bindImgSelBar(bar, imgs, selected, msg, syncBar) {
+        const isBot = Boolean(msg && msg.sender_kind !== "user" && msg.sender_id);
+        const barInfo = this.el("small", "muted mono", "");
+        const sendPickBtn = this.el("button", "btn primary sm", "Kirim Pilihan");
+        sendPickBtn.type = "button";
+        const avatarBtn = this.el("button", "btn soft sm", "Jadikan Avatar");
+        avatarBtn.type = "button";
+        const clearBtn = this.el("button", "btn soft sm", "Batal");
+        clearBtn.type = "button";
+        bar.append(barInfo, sendPickBtn, ...(isBot ? [avatarBtn] : []), clearBtn);
+        sendPickBtn.addEventListener("click", async () => {
+            const picks = [];
+            imgs.forEach((im, i) => { if (selected.has(i)) picks.push(`#${i + 1} (${im.filename || "gambar"})`); });
+            if (!picks.length || !this.currentRoomId) return;
+            const text = picks.length === 1
+                ? `Saya pilih gambar ${picks[0]} yang tadi kamu kirim.`
+                : `Saya pilih gambar ${picks.join(", ")} yang tadi kamu kirim.`;
+            selected.clear();
+            syncBar();
+            await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/messages`, {
+                method: "POST", body: JSON.stringify({ text, attachments: [] }),
+            });
+            this.toast?.("Pilihan gambar dikirim ke ruang chat.");
+        });
+        avatarBtn.addEventListener("click", async () => {
+            const att = imgs[[...selected][0]];
+            if (!att || !isBot) return;
+            await this.setAvatarFromMedia(msg.sender_id, att, msg.sender_name);
+            selected.clear();
+            syncBar();
+        });
+        clearBtn.addEventListener("click", () => { selected.clear(); syncBar(); });
+        return { barInfo, avatarBtn };
+    }
+
+    _isSelectableGallery(imgs, msg) {
+        return isSelectableGallery(imgs, msg);
+    }
+
+    _attachSelectableControls(tile, pickBtn, imgs, idx, selected, msg, syncBar) {
+        pickBtn.addEventListener("click", () => {
+            if (selected.has(idx)) selected.delete(idx);
+            else selected.add(idx);
+            syncBar();
+        });
+        const badge = this.el("span", "msg-att-badge mono", String(idx + 1));
+        const zoomBtn = this.el("button", "icon-btn msg-att-zoom");
+        zoomBtn.type = "button";
+        zoomBtn.title = "Perbesar gambar";
+        zoomBtn.setAttribute("aria-label", "Perbesar gambar");
+        zoomBtn.append(createIcon("maximize", 13));
+        zoomBtn.addEventListener("click", (e) => { e.stopPropagation(); this.openImageLightbox(imgs, idx, msg, true); });
+        tile.append(pickBtn, badge, zoomBtn);
+    }
+
+    _buildImgTile(att, imgs, idx, selected, msg, syncBar, selectable) {
+        const tile = this.el("div", `msg-att-tile${selectable && selected.has(idx) ? " is-selected" : ""}`);
+        tile.dataset.idx = String(idx);
+        const pickBtn = this.el("button", "msg-att-img-link");
+        pickBtn.type = "button";
+        const label = selectable ? `Pilih gambar #${idx + 1}` : `Lihat gambar: ${att.filename || "Muse"}`;
+        pickBtn.title = label;
+        pickBtn.setAttribute("aria-label", label);
+        const img = document.createElement("img");
+        img.src = att.url; img.alt = att.filename || "Gambar dari Muse"; img.loading = "lazy";
+        pickBtn.append(img);
+        if (!selectable) {
+            pickBtn.style.cursor = "zoom-in";
+            pickBtn.addEventListener("click", () => this.openImageLightbox(imgs, idx, msg, false));
+            tile.append(pickBtn);
+            return tile;
+        }
+        this._attachSelectableControls(tile, pickBtn, imgs, idx, selected, msg, syncBar);
+        return tile;
+    }
+
+    _syncImgSelBar(atts, bar, imgs, selected, isBot, selectable, refs) {
+        const picked = imgs.filter((_, i) => selected.has(i));
+        bar.hidden = !selectable || picked.length === 0;
+        if (refs) {
+            refs.barInfo.textContent = `${picked.length} dipilih`;
+            refs.avatarBtn.hidden = !(isBot && picked.length === 1);
+        }
+        atts.querySelectorAll(".msg-att-tile").forEach((tile) => {
+            tile.classList.toggle("is-selected", selected.has(Number(tile.dataset.idx)));
+        });
+    }
+
+    buildMessageAttachments(attachments, msg = null) {
+        const imgs = attachments.filter((a) => classifyAttachment(a) === "image");
+        const selectable = this._isSelectableGallery(imgs, msg);
+        const wrap = this.el("div", "msg-atts-wrap");
+        const atts = this.el("div", `msg-atts${imgs.length >= 2 ? " msg-atts-grid" : ""}`);
+        const isBot = Boolean(msg && msg.sender_kind !== "user" && msg.sender_id);
+        const selKey = msg ? String(msg.id) : "";
+        if (!this._selectedImgs) this._selectedImgs = {};
+        if (!this._selectedImgs[selKey]) this._selectedImgs[selKey] = new Set();
+        const selected = this._selectedImgs[selKey];
+
+        const bar = this.el("div", "img-sel-bar");
+        bar.hidden = true;
+        let refs = null;
+        const syncBar = () => this._syncImgSelBar(atts, bar, imgs, selected, isBot, selectable, refs);
+        if (selectable) refs = this._bindImgSelBar(bar, imgs, selected, msg, syncBar);
+
         for (const att of attachments) {
-            const mime = att.mime_type || "";
-            if (mime.startsWith("image/")) {
-                const img = document.createElement("img");
-                img.src = att.url; img.alt = att.filename; img.loading = "lazy";
-                atts.append(img);
-            } else if (mime.startsWith("video/")) {
-                const vid = document.createElement("video");
-                vid.src = att.url; vid.controls = true;
-                atts.append(vid);
+            const kind = classifyAttachment(att);
+            if (kind === "image") {
+                atts.append(this._buildImgTile(att, imgs, imgs.indexOf(att), selected, msg, syncBar, selectable));
+            } else if (kind === "video") {
+                atts.append(this.buildVideoTile(att));
             } else {
-                const a = this.el("a", "msg-att-link", att.filename);
-                a.href = att.url; a.target = "_blank"; a.rel = "noopener noreferrer";
-                atts.append(a);
+                atts.append(this.buildFileCard(att, msg));
             }
         }
-        return atts;
+        wrap.append(atts);
+        if (selectable) wrap.append(bar);
+        if (selectable && selected.size) syncBar();
+        return wrap;
+    }
+
+    async setAvatarFromMedia(accountId, att, name = "agen") {
+        try {
+            await this.api(`/api/accounts/${encodeURIComponent(accountId)}/avatar/from-media/${encodeURIComponent(att.id)}`, {
+                method: "POST",
+            });
+            await this.loadAccounts();
+            this.toast?.(`Avatar ${name} berhasil diperbarui!`);
+        } catch (e) {
+            this.toast?.(`Gagal mengganti avatar: ${e.message}`, true);
+        }
+    }
+
+    openImageLightbox(items, startIdx = 0, msg = null, selectable = false) {
+        const modal = document.getElementById("imgLightbox");
+        if (!modal || !items?.length) return;
+        this._lbItems = items;
+        this._lbMsg = msg;
+        this._lbSelectable = Boolean(selectable);
+        this._lbIndex = Math.max(0, Math.min(items.length - 1, startIdx));
+        if (!this._lbBound) {
+            this._lbBound = true;
+            document.getElementById("lbCloseBtn")?.addEventListener("click", () => this.closeImageLightbox());
+            document.getElementById("lbPrevBtn")?.addEventListener("click", () => this.stepImageLightbox(-1));
+            document.getElementById("lbNextBtn")?.addEventListener("click", () => this.stepImageLightbox(1));
+            document.getElementById("lbPickBtn")?.addEventListener("click", async () => {
+                const item = this._lbItems?.[this._lbIndex];
+                if (!item || !this.currentRoomId) return;
+                const text = `Saya pilih gambar #${this._lbIndex + 1} (${item.filename || "gambar"}) yang tadi kamu kirim.`;
+                await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/messages`, {
+                    method: "POST", body: JSON.stringify({ text, attachments: [] }),
+                });
+                this.closeImageLightbox();
+                this.toast?.(`Pilihan gambar #${this._lbIndex + 1} dikirim ke ruang chat.`);
+            });
+            document.getElementById("lbAvatarBtn")?.addEventListener("click", async () => {
+                const item = this._lbItems?.[this._lbIndex];
+                const m = this._lbMsg;
+                if (!item || !m?.sender_id) return;
+                await this.setAvatarFromMedia(m.sender_id, item, m.sender_name);
+                this.closeImageLightbox();
+            });
+            modal.addEventListener("click", (e) => { if (e.target === modal) this.closeImageLightbox(); });
+            document.addEventListener("keydown", (e) => {
+                if (!modal.classList.contains("open")) return;
+                if (e.key === "Escape") this.closeImageLightbox();
+                else if (e.key === "ArrowLeft") this.stepImageLightbox(-1);
+                else if (e.key === "ArrowRight") this.stepImageLightbox(1);
+            });
+        }
+        this.renderImageLightbox();
+        modal.classList.add("open");
+    }
+
+    stepImageLightbox(delta) {
+        if (!this._lbItems?.length) return;
+        this._lbIndex = (this._lbIndex + delta + this._lbItems.length) % this._lbItems.length;
+        this.renderImageLightbox();
+    }
+
+    renderImageLightbox() {
+        const item = this._lbItems?.[this._lbIndex];
+        if (!item) return;
+        const img = document.getElementById("lbImage");
+        const title = document.getElementById("lbCaption");
+        const dl = document.getElementById("lbDownloadLink");
+        const prev = document.getElementById("lbPrevBtn");
+        const next = document.getElementById("lbNextBtn");
+        const avBtn = document.getElementById("lbAvatarBtn");
+        const pickBtn = document.getElementById("lbPickBtn");
+        if (img) { img.src = item.url; img.alt = item.filename || "Gambar Muse"; }
+        if (title) title.textContent = `${this._lbIndex + 1} / ${this._lbItems.length} · ${item.filename || "Gambar"}`;
+        if (dl) {
+            dl.href = `${item.url}${item.url.includes("?") ? "&" : "?"}download=1`;
+            dl.download = item.filename || "muse-image";
+        }
+        if (pickBtn) pickBtn.hidden = !(this._lbSelectable || (this._lbMsg && this._lbMsg.sender_kind !== "user"));
+        if (avBtn) avBtn.hidden = !(this._lbMsg && this._lbMsg.sender_kind !== "user" && this._lbMsg.sender_id);
+        const multi = this._lbItems.length > 1;
+        if (prev) prev.hidden = !multi;
+        if (next) next.hidden = !multi;
+    }
+
+    closeImageLightbox() {
+        const modal = document.getElementById("imgLightbox");
+        if (modal) modal.classList.remove("open");
+    }
+
+    setReplyTarget(msg) {
+        this.replyTarget = msg || null;
+        this.renderReplyTray();
+        if (msg) document.getElementById("composerInput")?.focus();
+    }
+
+    clearReplyTarget() {
+        this.replyTarget = null;
+        this.renderReplyTray();
+    }
+
+    renderReplyTray() {
+        const tray = document.getElementById("replyTray");
+        if (!tray) return;
+        tray.replaceChildren();
+        const t = this.replyTarget;
+        if (!t) { tray.hidden = true; return; }
+        tray.hidden = false;
+        const icon = createIcon("reply", 14, "reply-tray-icon");
+        const meta = this.el("div", "reply-tray-meta");
+        const author = this.el("strong", "", `Membalas ${t.sender_name || "Pesan"}`);
+        const raw = String(t.content || "").trim();
+        const snippetText = raw ? (raw.length > 110 ? `${raw.slice(0, 107)}…` : raw) : "(lampiran media)";
+        const snippet = this.el("span", "muted reply-tray-snippet", snippetText);
+        meta.append(author, snippet);
+        const closeBtn = this.el("button", "icon-btn sm reply-tray-close");
+        closeBtn.type = "button";
+        closeBtn.title = "Batal membalas";
+        closeBtn.setAttribute("aria-label", "Batal membalas");
+        closeBtn.append(createIcon("x", 13));
+        closeBtn.addEventListener("click", () => this.clearReplyTarget());
+        tray.append(icon, meta, closeBtn);
+    }
+
+    jumpToMessage(msgId) {
+        const target = document.querySelector(`[data-msg-id="${msgId}"]`);
+        if (!target) { this.toast?.("Pesan asal tidak ada di tampilan saat ini."); return; }
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.classList.remove("is-jump-highlight");
+        void target.offsetWidth;
+        target.classList.add("is-jump-highlight");
+        setTimeout(() => target.classList.remove("is-jump-highlight"), 1500);
+    }
+
+    buildReplyQuote(m) {
+        const rp = m.reply_preview;
+        if (!rp) return null;
+        const btn = this.el("button", "msg-reply-quote");
+        btn.type = "button";
+        btn.title = "Lompat ke pesan yang dibalas";
+        const icon = createIcon("reply", 12);
+        const who = this.el("span", "msg-reply-author", rp.sender_name || "Pesan");
+        const text = (rp.content || "").trim() || (rp.has_attachments ? "(lampiran media)" : "(pesan kosong)");
+        const snippet = this.el("span", "msg-reply-snippet", text);
+        btn.append(icon, who, snippet);
+        btn.addEventListener("click", () => this.jumpToMessage(rp.id));
+        return btn;
+    }
+
+    async toggleReaction(msgId, emoji) {
+        if (!this.currentRoomId || !emoji) return;
+        try {
+            const res = await this.api(
+                `/api/rooms/${encodeURIComponent(this.currentRoomId)}/messages/${msgId}/reactions`,
+                { method: "POST", body: JSON.stringify({ emoji }) },
+            );
+            if (res.message) this.upsertMessage(res.message, false);
+        } catch (e) {
+            this.toast?.(`Gagal memberi reaksi: ${e.message}`, true);
+        }
+    }
+
+    closeEmojiPicker() {
+        if (this._openPickerEl) {
+            this._openPickerEl.remove();
+            this._openPickerEl = null;
+        }
+        if (this._pickerDismissFn) {
+            document.removeEventListener("click", this._pickerDismissFn);
+            this._pickerDismissFn = null;
+        }
+    }
+
+    _buildEmojiPickerPop(msg, quick) {
+        const pop = this.el("div", "emoji-picker-pop");
+        pop.dataset.msgId = String(msg.id);
+        pop.setAttribute("role", "dialog");
+        pop.setAttribute("aria-label", "Pilih emoticon reaksi");
+        const grid = this.el("div", "emoji-quick-grid");
+        for (const em of quick) {
+            const b = this.el("button", "emoji-pick-btn", em);
+            b.type = "button";
+            b.setAttribute("aria-label", `Reaksi ${em}`);
+            b.addEventListener("click", (e) => {
+                e.stopPropagation();
+                this.closeEmojiPicker();
+                this.toggleReaction(msg.id, em);
+            });
+            grid.append(b);
+        }
+        const customRow = this.el("form", "emoji-custom-row");
+        const customInput = document.createElement("input");
+        customInput.type = "text";
+        customInput.maxLength = 12;
+        customInput.placeholder = "Emoticon lain…";
+        customInput.className = "emoji-custom-input";
+        const send = this.el("button", "btn soft sm", "Pilih");
+        send.type = "submit";
+        customRow.append(customInput, send);
+        customRow.addEventListener("submit", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const val = customInput.value.trim();
+            if (!val) return;
+            this.closeEmojiPicker();
+            this.toggleReaction(msg.id, val);
+        });
+        pop.append(grid, customRow);
+        pop.addEventListener("click", (e) => e.stopPropagation());
+        return pop;
+    }
+
+    _positionFloatingPop(pop, anchorBtn) {
+        const rect = anchorBtn.getBoundingClientRect();
+        const pw = pop.offsetWidth || 260;
+        const ph = pop.offsetHeight || 110;
+        const left = Math.max(8, Math.min(window.innerWidth - pw - 8, rect.left - pw / 2 + rect.width / 2));
+        const top = rect.bottom + ph + 8 < window.innerHeight ? rect.bottom + 6 : Math.max(8, rect.top - ph - 6);
+        pop.style.left = `${left}px`;
+        pop.style.top = `${top}px`;
+    }
+
+    openEmojiPicker(msg, anchorBtn) {
+        if (this._openPickerEl && this._openPickerEl.dataset.msgId === String(msg.id)) {
+            this.closeEmojiPicker();
+            return;
+        }
+        this.closeEmojiPicker();
+        const quick = ["👍", "❤️", "😂", "🔥", "👏", "😮", "😢", "🙏", "🎉", "🤔"];
+        const pop = this._buildEmojiPickerPop(msg, quick);
+        document.body.append(pop);
+        this._positionFloatingPop(pop, anchorBtn);
+        this._openPickerEl = pop;
+        this._pickerDismissFn = () => this.closeEmojiPicker();
+        setTimeout(() => document.addEventListener("click", this._pickerDismissFn), 0);
+    }
+
+    buildMessageReactions(m) {
+        const map = m.reactions && typeof m.reactions === "object" ? m.reactions : {};
+        const entries = Object.entries(map).filter(([, actors]) => Array.isArray(actors) && actors.length > 0);
+        if (!entries.length) return null;
+        const row = this.el("div", "msg-reactions");
+        for (const [emoji, actors] of entries) {
+            const mine = actors.includes("user");
+            const pill = this.el("button", `reaction-pill${mine ? " is-active" : ""}`);
+            pill.type = "button";
+            pill.title = mine ? `Hapus reaksi ${emoji}` : `Tambah reaksi ${emoji}`;
+            pill.append(this.el("span", "reaction-emoji", emoji), this.el("span", "reaction-count mono", String(actors.length)));
+            pill.addEventListener("click", () => this.toggleReaction(m.id, emoji));
+            row.append(pill);
+        }
+        const addBtn = this.el("button", "reaction-pill reaction-add-btn");
+        addBtn.type = "button";
+        addBtn.title = "Tambah reaksi emoticon";
+        addBtn.setAttribute("aria-label", "Tambah reaksi emoticon");
+        addBtn.append(createIcon("smile", 12));
+        addBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.openEmojiPicker(m, addBtn);
+        });
+        row.append(addBtn);
+        return row;
+    }
+
+    _buildSysPromptNode(content) {
+        const labels = {
+            "[MAJELIS-QUOTA]": "Cek kuota langganan Muse",
+            "[MAJELIS-REFERRAL]": "Cek kode referral akun",
+            "[MAJELIS-AVATAR]": "Permintaan ganti avatar agen",
+        };
+        const marker = Object.keys(labels).find((k) => content.trim().startsWith(k));
+        if (!marker) return null;
+        const wrap = this.el("div", "sys-prompt-chip");
+        const row = this.el("div", "row-between");
+        row.append(this.el("span", "sys-prompt-label", labels[marker]));
+        const raw = this.el("pre", "sys-prompt-raw mono", content);
+        raw.hidden = true;
+        const toggle = this.el("button", "msg-act-btn", "Detail");
+        toggle.type = "button";
+        toggle.addEventListener("click", () => {
+            raw.hidden = !raw.hidden;
+            toggle.textContent = raw.hidden ? "Detail" : "Tutup";
+        });
+        row.append(toggle);
+        wrap.append(row, raw);
+        return wrap;
     }
 
     buildMessageNode(m, byId) {
@@ -1840,27 +2438,54 @@ class MuseStudioApp {
         row.dataset.msgId = String(m.id);
 
         const av = this.el("div", "msg-av");
-        if (isUser) av.textContent = "K";
+        if (isUser) av.textContent = (m.sender_name || "B").trim().slice(0, 1).toUpperCase();
         else {
             const acct = byId[m.sender_id];
-            av.append(this.avatarNode(acct, 0, 30));
+            av.append(this.avatarNode(acct, 0, 30, {
+                state: m.status === "streaming" ? "working" : "idle",
+                animated: m.status === "streaming",
+                hoverAnimate: true,
+            }));
         }
 
         const bubble = this.el("div", "msg-bubble");
         const head = this.el("div", "msg-head");
         const headLeft = this.el("div", "msg-head-left");
+        const isStreaming = m.status === "streaming";
         headLeft.append(
             this.el("span", "msg-author", m.sender_name),
             this.el("span", "msg-time mono", new Date(m.created_at).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })),
         );
+        if (isStreaming) {
+            const wPill = this.el("span", "msg-working-pill");
+            wPill.append(this.el("span", "member-work-dot"), this.el("span", "", "Bekerja…"));
+            headLeft.append(wPill);
+        }
         head.append(headLeft, this.buildMessageActions(m, isUser));
 
-        const body = this.el("div", "msg-text");
-        if (m.content) body.append(renderMarkdownDOM(m.content));
-        else body.textContent = m.status === "streaming" ? "Sedang menyusun jawaban…" : "";
-        bubble.append(head, body);
+        const quote = this.buildReplyQuote(m);
+        const sysChip = isUser && m.content ? this._buildSysPromptNode(m.content) : null;
+        const body = this.el("div", `msg-text${isStreaming && m.content ? " is-streaming" : ""}`);
+        if (sysChip) body.append(sysChip);
+        else if (m.content) body.append(renderMarkdownDOM(m.content));
+        else if (isStreaming) {
+            const liveTip = this.liveStates[m.sender_id]?.snippet || "Sedang menyusun jawaban…";
+            const wRow = this.el("div", "msg-working-row");
+            const dots = this.el("span", "typing-dots");
+            dots.setAttribute("aria-hidden", "true");
+            dots.append(this.el("i"), this.el("i"), this.el("i"));
+            wRow.append(dots, this.el("span", "", liveTip));
+            body.append(wRow);
+        } else {
+            body.textContent = "";
+        }
+        bubble.append(head);
+        if (quote) bubble.append(quote);
+        bubble.append(body);
 
-        if (m.attachments && m.attachments.length) bubble.append(this.buildMessageAttachments(m.attachments));
+        if (m.attachments && m.attachments.length) bubble.append(this.buildMessageAttachments(m.attachments, m));
+        const reactions = this.buildMessageReactions(m);
+        if (reactions) bubble.append(reactions);
         row.append(av, bubble);
         return row;
     }
@@ -1880,6 +2505,7 @@ class MuseStudioApp {
         if (existing) existing.replaceWith(fresh);
         else holder.append(fresh);
 
+        this._ensureStreamWatch();
         if (scroll) holder.scrollTop = holder.scrollHeight;
     }
 
@@ -1961,7 +2587,8 @@ class MuseStudioApp {
             }
             const mb = ((att.size_bytes || 0) / (1024 * 1024)).toFixed(1);
             chip.append(this.el("span", "", `${att.filename} · ${mb} MB / 25 MB`));
-            const del = this.el("button", "attach-del", "✕");
+            const del = this.el("button", "attach-del");
+            del.append(createIcon("x", 13));
             del.type = "button";
             del.title = `Hapus lampiran ${att.filename}`;
             del.setAttribute("aria-label", del.title);
@@ -1983,14 +2610,22 @@ class MuseStudioApp {
         const text = input.value.trim();
         if (!text || !this.currentRoomId) return;
         try {
+            const payload = { text, attachments: this.pendingAttachments };
+            if (typeof this.replyTarget?.id === "number") payload.reply_to_id = this.replyTarget.id;
+            else if (this.replyTarget?.source === "vm") {
+                const quote = String(this.replyTarget.content || "").trim().slice(0, 140);
+                payload.text = `[Membalas pesan: "${quote}"]\n${text}`;
+            }
             await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/messages`, {
                 method: "POST",
-                body: JSON.stringify({ text, attachments: this.pendingAttachments }),
+                body: JSON.stringify(payload),
             });
             input.value = "";
             input.style.height = "auto";
             this.pendingAttachments = [];
+            this.replyTarget = null;
             this.renderAttachTray();
+            this.renderReplyTray();
         } catch (e) {
             err.textContent = e.message;
         }
@@ -2005,6 +2640,14 @@ class MuseStudioApp {
 attachUsage(MuseStudioApp);
 attachViews(MuseStudioApp);
 attachPalette(MuseStudioApp);
+attachOrgViews(MuseStudioApp);
+attachMotion(MuseStudioApp);
+attachVoice(MuseStudioApp);
+attachMusePower(MuseStudioApp);
+attachDirectSessions(MuseStudioApp);
+attachFilePreview(MuseStudioApp);
+attachRoles(MuseStudioApp);
+attachHandoff(MuseStudioApp);
 
 document.addEventListener("DOMContentLoaded", () => {
     const app = new MuseStudioApp();

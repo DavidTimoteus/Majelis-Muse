@@ -32,11 +32,21 @@ LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::
 PUBLIC_API_PATHS: Final[frozenset[str]] = frozenset({"/api/auth/status", "/api/auth/login", "/api/auth/logout"})
 
 
+LOCK_DISABLED_KV_KEY: Final[str] = "auth.lock_disabled"
+
+
+def is_lock_explicitly_disabled() -> bool:
+    with db.get_db() as conn:
+        return db.kv_get(conn, LOCK_DISABLED_KV_KEY, "0") == "1"
+
+
 def setup_required() -> bool:
-    """P0: lock is required by default; opt out only via explicit env."""
+    """P0: lock is required by default on first run; opt out only via env or unlocked user."""
     if os.environ.get("MAJELIS_ALLOW_NO_LOCK") == "1":
         return False
-    return not is_lock_enabled()
+    if is_lock_enabled():
+        return False
+    return not is_lock_explicitly_disabled()
 _SIGNING_SECRET: bytes = secrets.token_bytes(32)
 SCRYPT_N: Final[int] = 2**17
 _lock_cache: tuple[str, bool] | None = None
@@ -156,7 +166,7 @@ def is_host_allowed(host_header: str | None) -> bool:
 CSP: Final[str] = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
-    "font-src 'self'; object-src 'none'; base-uri 'none'; "
+    "font-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'self'; "
     "frame-ancestors 'none'; form-action 'self'"
 )
 
@@ -172,36 +182,49 @@ def _guard_response(detail: str, status_code: int) -> JSONResponse:
     return resp
 
 
+def _apply_media_or_app_headers(resp, is_media: bool) -> None:
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "SAMEORIGIN" if is_media else "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    resp.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    resp.headers["Content-Security-Policy"] = "sandbox; frame-ancestors 'self'" if is_media else CSP
+
+
+def _check_csrf(request: Request) -> JSONResponse | None:
+    if request.method not in ("POST", "PUT", "DELETE", "PATCH"):
+        return None
+    origin = request.headers.get("origin")
+    if origin and not is_origin_allowed(origin, request.headers.get("host")):
+        return _guard_response("Origin tidak diizinkan (CSRF guard).", 403)
+    if (request.url.path.startswith("/api/") and not origin
+            and not request.headers.get("x-requested-with")
+            and request.headers.get("sec-fetch-site") == "cross-site"):
+        return _guard_response("Permintaan mutasi cross-site tanpa Origin ditolak (CSRF guard).", 403)
+    return None
+
+
+def _check_auth(request: Request) -> JSONResponse | None:
+    path = request.url.path
+    if not path.startswith("/api/") or path in PUBLIC_API_PATHS:
+        return None
+    if setup_required():
+        return None if path == "/api/auth/setup" else _guard_response("Buat password studio dulu (lock wajib secara default).", 428)
+    if is_lock_enabled() and not verify_session_cookie(request.cookies.get(COOKIE_NAME)):
+        return _guard_response("Studio terkunci. Masukkan password dulu.", 401)
+    return None
+
+
 class StudioSecurityMiddleware(BaseHTTPMiddleware):
     """Applies security headers, loopback Origin CSRF guard, and optional password gate."""
 
     async def dispatch(self, request: Request, call_next):
         if not is_host_allowed(request.headers.get("host")):
             return _guard_response("Host tidak diizinkan.", 403)
-        if request.method in ("POST", "PUT", "DELETE", "PATCH"):
-            origin = request.headers.get("origin")
-            if origin and not is_origin_allowed(origin, request.headers.get("host")):
-                return _guard_response("Origin tidak diizinkan (CSRF guard).", 403)
-            if (request.url.path.startswith("/api/") and not origin
-                    and not request.headers.get("x-requested-with")
-                    and request.headers.get("sec-fetch-site") == "cross-site"):
-                return _guard_response(
-                    "Permintaan mutasi cross-site tanpa Origin ditolak (CSRF guard).", 403)
-
-        path = request.url.path
-        if path.startswith("/api/") and path not in PUBLIC_API_PATHS:
-            if setup_required():
-                if path != "/api/auth/setup":
-                    return _guard_response("Buat password studio dulu (lock wajib secara default).", 428)
-            elif is_lock_enabled():
-                if not verify_session_cookie(request.cookies.get(COOKIE_NAME)):
-                    return _guard_response("Studio terkunci. Masukkan password dulu.", 401)
-
+        err = _check_csrf(request) or _check_auth(request)
+        if err is not None:
+            return err
         response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
-        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
-        response.headers["Content-Security-Policy"] = CSP
+        path = request.url.path
+        _apply_media_or_app_headers(response, path.startswith("/api/media/") or path.endswith("/vm-media"))
         return response

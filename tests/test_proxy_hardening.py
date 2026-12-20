@@ -178,10 +178,15 @@ class ProxyHardeningApiTests(unittest.TestCase):
                     dummy = _DummyClient("Alpha")
                     hub._clients[aid] = dummy
 
-                    with patch("app.proxy_utils.probe_proxy_exit_ip", return_value={
-                        "ok": True, "exit_ip": "198.51.100.9", "country": "SG",
-                        "isp": "TestISP", "latency_ms": 42, "dns_mode": "remote (socks5h)",
-                    }):
+                    with (
+                        patch("app.proxy_utils.probe_proxy_exit_ip", return_value={
+                            "ok": True, "exit_ip": "198.51.100.9", "country": "SG",
+                            "isp": "TestISP", "latency_ms": 42, "dns_mode": "remote (socks5h)",
+                        }),
+                        patch("app.proxy_utils.probe_muse_tls", return_value={
+                            "ok": True, "status": 200, "latency_ms": 55, "error": "",
+                        }),
+                    ):
                         pt = client.post(f"/api/proxies/{pid}/test").json()
                         self.assertTrue(pt["ok"])
                         self.assertEqual(pt["exit_ip"], "198.51.100.9")

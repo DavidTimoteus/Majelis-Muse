@@ -59,7 +59,24 @@ def extract_mentions(text: str, members: list[dict]) -> tuple[list[dict], bool]:
     return ordered, all_used
 
 
-def plan_responders(room: dict, members: list[dict], text: str) -> tuple[list[tuple[dict, int]], str]:
+def _plan_majelis(room: dict, enabled: list[dict]) -> list[tuple[dict, int]]:
+    synth = next((m for m in enabled if m["id"] == room.get("synthesizer_id")), enabled[0])
+    if len(enabled) == 1:
+        return [(enabled[0], 1), (enabled[0], 3)]
+    budget = int(room.get("majelis_budget") or 0)
+    full = [(m, 1) for m in enabled] + [(m, 2) for m in enabled] + [(synth, 3)]
+    if not budget or budget >= len(full):
+        return full
+    lean = [(m, 1) for m in enabled] + [(synth, 3)]
+    if budget >= len(lean):
+        return lean
+    other = next(m for m in enabled if m["id"] != synth["id"])
+    return [(other, 1), (synth, 3)]
+
+
+def plan_responders(
+    room: dict, members: list[dict], text: str, *, reply_preview: dict | None = None
+) -> tuple[list[tuple[dict, int]], str]:
     enabled = [m for m in members if m.get("enabled", 1)]
     if not enabled:
         return [], "none"
@@ -72,33 +89,56 @@ def plan_responders(room: dict, members: list[dict], text: str) -> tuple[list[tu
     if all_used:
         rounds = 1 if len(enabled) == 1 else 2
         return [(m, r) for r in range(1, rounds + 1) for m in enabled], "discuss"
+    if reply_preview and reply_preview.get("sender_kind") == "muse":
+        target = next((m for m in enabled if m["id"] == reply_preview.get("sender_id")), None)
+        if target:
+            return [(target, 1)], "reply"
 
     mode = room.get("auto_mode") or "none"
     if mode == "majelis":
-        # Deliberation: 1 usulan (all) -> 2 kritik (all) -> 3 sintesis (chosen
-        # synthesizer, default first member). Budget caps total replies:
-        # below 2N+1 the kritik phase drops; below N+1 only synthesizer +
-        # first other member propose. Single-member: usulan -> sintesis.
-        synth = next((m for m in enabled if m["id"] == room.get("synthesizer_id")), enabled[0])
-        if len(enabled) == 1:
-            return [(enabled[0], 1), (enabled[0], 3)], "majelis"
-        budget = int(room.get("majelis_budget") or 0)
-        full = [(m, 1) for m in enabled] + [(m, 2) for m in enabled] + [(synth, 3)]
-        if not budget or budget >= len(full):
-            return full, "majelis"
-        lean = [(m, 1) for m in enabled] + [(synth, 3)]
-        if budget >= len(lean):
-            return lean, "majelis"
-        other = next(m for m in enabled if m["id"] != synth["id"])
-        return [(other, 1), (synth, 3)], "majelis"
+        return _plan_majelis(room, enabled), "majelis"
     if mode == "discuss":
         rounds = 1 if len(enabled) == 1 else 2
         return [(m, r) for r in range(1, rounds + 1) for m in enabled], "discuss"
-    if mode == "all":
-        return [(m, 1) for m in enabled], "all"
-    if mode == "relay":
-        return [(m, 1) for m in enabled], "relay"
+    if mode in ("all", "relay"):
+        return [(m, 1) for m in enabled], mode
     return [], "none"
+
+
+def _format_reply_block(reply_preview: dict | None) -> str:
+    if not reply_preview:
+        return ""
+    r_name = reply_preview.get("sender_name") or "pesan"
+    r_body = (reply_preview.get("content") or "").strip() or "(lampiran media)"
+    return f'[Membalas pesan dari {r_name}]\n> "{r_body}"'
+
+
+def _format_turn_instruction(mode: str, round_idx: int, prev_relay_output: str) -> str:
+    if mode == "majelis":
+        return _majelis_phase_instruction(round_idx)
+    if mode == "relay" and prev_relay_output:
+        return f"[Estafet dari agen Muse sebelumnya — lanjutkan & tingkatkan hasil ini]\n{prev_relay_output}"
+    if mode == "discuss" and round_idx > 1:
+        return f"[Putaran {round_idx} — tanggapi, kritisi, atau lengkapi pendapat agen lain di atas]"
+    return ""
+
+
+def _build_delta_history_lines(member: dict, history: list[dict], user_text: str) -> list[str]:
+    hist = list(history[-30:])
+    if member.get("muse_session_id"):
+        own = [i for i, m in enumerate(hist)
+               if m.get("sender_id") == member.get("id")
+               and m.get("sender_kind") in ("muse", "agent")
+               and m.get("status") == "done"]
+        if own:
+            hist = hist[own[-1] + 1:]
+    if hist and hist[-1].get("sender_kind") == "user" and (hist[-1].get("content") or "").strip() == user_text.strip():
+        hist.pop()
+    return [
+        f"[{msg['sender_name']}]: {msg['content']}"
+        for msg in hist
+        if msg.get("status") != "error" and (msg.get("content") or "").strip()
+    ]
 
 
 def build_prompt(
@@ -111,6 +151,7 @@ def build_prompt(
     round_idx: int,
     prev_relay_output: str = "",
     active_tasks: list[dict] | None = None,
+    reply_preview: dict | None = None,
 ) -> str:
     parts: list[str] = []
     desk_role = (member.get("desk_role") or "Agen Muse").strip()
@@ -141,36 +182,17 @@ def build_prompt(
             f"Jawab langsung sebagai {member['name']} tanpa mengulang label nama di depan."
         )
 
-    hist = list(history[-30:])
-    # Delta prompt: the muse.ai session is persistent per room member, so
-    # the agent already holds everything up to its own last reply. Resending
-    # full history every turn wastes tokens and latency; send only what is
-    # new since then. First turn (no session) still gets full context.
-    if member.get("muse_session_id"):
-        own = [i for i, m in enumerate(hist)
-               if m.get("sender_id") == member.get("id")
-               and m.get("sender_kind") in ("muse", "agent")
-               and m.get("status") == "done"]
-        if own:
-            hist = hist[own[-1] + 1:]
-    # The newest user message is repeated as [Arahan terbaru]; drop its copy.
-    if hist and hist[-1].get("sender_kind") == "user" and (hist[-1].get("content") or "").strip() == user_text.strip():
-        hist.pop()
-    lines: list[str] = []
-    for msg in hist:
-        if msg.get("status") == "error" or not (msg.get("content") or "").strip():
-            continue
-        lines.append(f"[{msg['sender_name']}]: {msg['content']}")
+    lines = _build_delta_history_lines(member, history, user_text)
     if lines:
         parts.append("[Riwayat ruang kerja]\n" + "\n".join(lines))
 
-    if mode == "majelis":
-        parts.append(_majelis_phase_instruction(round_idx))
-    elif mode == "relay" and prev_relay_output:
-        parts.append(f"[Estafet dari agen Muse sebelumnya — lanjutkan & tingkatkan hasil ini]\n{prev_relay_output}")
-    elif mode == "discuss" and round_idx > 1:
-        parts.append(f"[Putaran {round_idx} — tanggapi, kritisi, atau lengkapi pendapat agen lain di atas]")
+    turn_inst = _format_turn_instruction(mode, round_idx, prev_relay_output)
+    if turn_inst:
+        parts.append(turn_inst)
 
+    reply_block = _format_reply_block(reply_preview)
+    if reply_block:
+        parts.append(reply_block)
     parts.append(f"[Arahan terbaru]\n{user_text}")
     prompt = "\n\n".join(parts)
     if len(prompt) <= PROMPT_BUDGET:
@@ -199,10 +221,13 @@ FEATURE_PROMPTS = {
     "quota": (
         QUOTA_MARKER + " Cek kuota/langganan Muse-mu sendiri dengan skill subscription-status "
         "(perintah status), lalu laporkan PERSIS format ini, satu baris per field, tanpa tambahan lain:\n"
-        "PLAN: <nama paket>\nWEEKLY_USED_PCT: <angka persen terpakai limit mingguan>\n"
-        "WEEKLY_RESET: <tanggal reset limit mingguan>\nADDITIONAL_USED_PCT: <angka persen token tambahan terpakai>\n"
-        "ADDITIONAL_LEFT: <sisa token tambahan, mis. 28B>\nADDITIONAL_EXPIRY: <kedaluwarsa token tambahan, mis. Never expires>\n"
-        "Bila field tidak dilaporkan, tulis '-'. Jangan menebak."
+        "PLAN: <nama paket atau Free jika tidak berlangganan>\n"
+        "WEEKLY_USED_PCT: <angka persen terpakai limit mingguan>\n"
+        "WEEKLY_RESET: <tanggal reset limit mingguan>\n"
+        "ADDITIONAL_USED_PCT: <angka persen token tambahan terpakai>\n"
+        "ADDITIONAL_LEFT: <sisa token tambahan dalam satuan Inggris: gunakan B untuk Miliar/Billion atau M untuk Juta/Million; mis. '7B' bukan '7 M token'>\n"
+        "ADDITIONAL_EXPIRY: <kedaluwarsa token tambahan atau '-' jika tidak disebutkan>\n"
+        "Bila field tidak dilaporkan, tulis '-'. Jangan menebak atau menerjemahkan B (Billion/Miliar) menjadi M."
     ),
     "referral": (
         REFERRAL_MARKER + " Cek apakah kamu bisa melihat kode referral/invite milik akun Muse ini sendiri "
@@ -316,6 +341,9 @@ class MuseHub:
         self.attachment_store = attachment_store
         self._client_factory = client_factory
         self._clients: dict[str, Any] = {}
+        self._client_last_used: dict[str, float] = {}
+        self._session_cache: dict[str, tuple[float, dict]] = {}
+        self.max_open_tunnels: int = 10
         self._room_locks: dict[str, asyncio.Lock] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._tasks: dict[str, asyncio.Task] = {}
@@ -339,10 +367,108 @@ class MuseHub:
                 db.update_account_secret(conn, account_id, ct, mask_cookies(updated_cookie))
         return _save
 
+    def _evict_idle_clients_if_needed(self, *, keep_id: str) -> None:
+        """Bound warm Noise-XX tunnels via LRU eviction when managing many accounts."""
+        while len(self._clients) >= self.max_open_tunnels:
+            candidates = [
+                (self._client_last_used.get(cid, 0.0), cid)
+                for cid in list(self._clients.keys())
+                if cid != keep_id and not (self._account_locks.get(cid) and self._account_locks[cid].locked())
+            ]
+            if not candidates:
+                break
+            _ts, victim_id = min(candidates)
+            victim = self._clients.pop(victim_id, None)
+            self._client_last_used.pop(victim_id, None)
+            if victim and hasattr(victim, "close"):
+                try:
+                    loop = asyncio.get_running_loop()
+                    task = loop.create_task(victim.close())
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._bg_tasks.discard)
+                except RuntimeError:
+                    pass
+
+    def get_cached_session_info(self, account_id: str, *, ttl: float = 900.0) -> dict | None:
+        import time as _t
+        hit = self._session_cache.get(account_id)
+        if not hit:
+            return None
+        ts, data = hit
+        if (_t.monotonic() - ts) > ttl:
+            self._session_cache.pop(account_id, None)
+            return None
+        return data
+
+    def put_cached_session_info(self, account_id: str, info: dict) -> None:
+        import time as _t
+        self._session_cache[account_id] = (_t.monotonic(), dict(info or {}))
+
+    def invalidate_session_cache(self, account_id: str) -> None:
+        self._session_cache.pop(account_id, None)
+
+    def _record_breaker_outcome(self, conn, account_id: str, ok: bool, error_text: str = "") -> tuple[dict, dict | None]:
+        """Update persistent 3-state circuit breakers for account and (on proxy_net) its bound pool proxy."""
+        from app import resilience
+
+        pool_proxy = resilience.find_account_pool_proxy(conn, account_id)
+        if ok:
+            acct_b = resilience.record_success(conn, "account", account_id)
+            proxy_b = resilience.record_success(conn, "proxy", pool_proxy["id"]) if pool_proxy else None
+            return acct_b, proxy_b
+        domain = resilience.classify_failure_domain(error_text)
+        proxy_b = None
+        if domain == "proxy_net" and pool_proxy:
+            proxy_b = resilience.record_failure(conn, "proxy", pool_proxy["id"], error_text, domain=domain)
+        acct_b = resilience.record_failure(conn, "account", account_id, error_text, domain=domain)
+        return acct_b, proxy_b
+
+    async def auto_failover_proxy(self, account_id: str, *, preferred_region: str = "") -> dict:
+        """Promote the highest-scoring TLS-valid standby proxy from proxy_pool for an account."""
+        from app import resilience
+
+        with db.get_db() as conn:
+            acct = db.get_account(conn, account_id)
+            if not acct:
+                raise KeyError(account_id)
+            old_proxy = resilience.find_account_pool_proxy(conn, account_id)
+            region = preferred_region or (old_proxy.get("region") if old_proxy else "") or ""
+            standby = resilience.pick_best_standby_proxy(
+                conn,
+                exclude_proxy_id=old_proxy["id"] if old_proxy else "",
+                preferred_region=region,
+            )
+            if not standby:
+                return {"ok": False, "detail": "Tidak ada proxy standby TLS-valid (maks. 2 akun/IP) tersedia di pool."}
+            raw_proxy = db.get_proxy(conn, standby["id"])
+            if not raw_proxy or not raw_proxy.get("encrypted_url"):
+                return {"ok": False, "detail": "Data proxy standby tidak valid."}
+            real_url = self.secrets.decrypt(bytes(raw_proxy["encrypted_url"]), f"proxy:{standby['id']}".encode("utf-8"))
+            enc_acct = self.secrets.encrypt(real_url, f"acct-proxy:{account_id}".encode("utf-8"))
+            db.assign_proxy(conn, standby["id"], account_id, real_url, encrypted_proxy=enc_acct)
+            resilience.record_success(conn, "account", account_id)
+            resilience.record_success(conn, "proxy", standby["id"])
+        await self.drop_client(account_id)
+        self.invalidate_session_cache(account_id)
+        bus.publish("accounts.changed", {"account_id": account_id})
+        return {
+            "ok": True,
+            "account_id": account_id,
+            "old_proxy": old_proxy["label"] if old_proxy else "Langsung",
+            "new_proxy_id": standby["id"],
+            "new_proxy_label": standby["label"],
+            "region": standby["region"],
+            "score": standby["score"],
+        }
+
     def _get_client(self, account_row: dict) -> Any:
+        import time as _t
+
         aid = account_row["id"]
         if aid in self._clients:
+            self._client_last_used[aid] = _t.monotonic()
             return self._clients[aid]
+        self._evict_idle_clients_if_needed(keep_id=aid)
         secret = self.secrets.decrypt(bytes(account_row["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
         proxy_url = self.resolve_proxy(account_row)
         if self._client_factory is not None:
@@ -355,15 +481,18 @@ class MuseHub:
                 on_cookie_refresh=self._make_cookie_saver(aid),
             )
         self._clients[aid] = client
+        self._client_last_used[aid] = _t.monotonic()
         return client
 
     async def drop_client(self, account_id: str) -> None:
+        self._client_last_used.pop(account_id, None)
         client = self._clients.pop(account_id, None)
         if client and hasattr(client, "close"):
             await client.close()
 
     async def test_account(self, account_id: str) -> dict:
         await self.drop_client(account_id)
+        self.invalidate_session_cache(account_id)
         with db.get_db() as conn:
             acct = db.get_account(conn, account_id)
         if not acct:
@@ -371,8 +500,12 @@ class MuseHub:
         client = self._get_client(acct)
         ok, detail, vm_id = await client.test()
         with db.get_db() as conn:
-            db.set_account_status(conn, account_id, "online" if ok else "error", error="" if ok else detail, vm_id=vm_id or None)
-        bus.publish("accounts.changed", {"account_id": account_id, "status": "online" if ok else "error"})
+            acct_b, _proxy_b = self._record_breaker_outcome(conn, account_id, ok, "" if ok else detail)
+            if ok:
+                db.set_account_status(conn, account_id, "online", error="", vm_id=vm_id or None)
+            elif acct_b.get("state") == "open":
+                db.set_account_status(conn, account_id, "error", error=detail, vm_id=vm_id or None)
+        bus.publish("accounts.changed", {"account_id": account_id, "status": "online" if ok else acct_b.get("state")})
         return {"ok": ok, "detail": detail, "vm_id": vm_id}
 
     async def wake_account(self, account_id: str) -> dict:
@@ -442,16 +575,188 @@ class MuseHub:
                 sent += 1
         return {"sent": sent, "accounts": len(accounts)}
 
-    async def direct_feature(self, account_id: str, action: str) -> dict:
+    def _client_for(self, account_id: str) -> Any:
         with db.get_db() as conn:
             acct = db.get_account(conn, account_id)
             members = db.list_accounts(conn, include_secret=True)
         if not acct:
             raise KeyError(account_id)
         member = next(m for m in members if m["id"] == account_id)
-        client = self._get_client(member)
-        result = await client.direct_feature(action)
-        return result
+        return self._get_client(member)
+
+    async def direct_feature(self, account_id: str, action: str) -> dict:
+        return await self._client_for(account_id).direct_feature(action)
+
+    async def voice_info(self, account_id: str) -> dict:
+        return await self._client_for(account_id).voice_info()
+
+    async def set_voice(self, account_id: str, voice_id: str, voice_name: str = "") -> dict:
+        return await self._client_for(account_id).set_active_voice(voice_id, voice_name)
+
+    async def speak_text(self, account_id: str, text: str, *, voice_id: str = "") -> bytes:
+        return await self._client_for(account_id).speak(text, voice_id=voice_id)
+
+    async def read_vm_file(self, account_id: str, path: str) -> str:
+        return await self._client_for(account_id).read_vm_file(path)
+
+    async def write_vm_file(self, account_id: str, path: str, text: str, *, append: bool = False) -> dict:
+        return await self._client_for(account_id).write_vm_file(path, text, append=append)
+
+    async def export_memory_zip(self, account_id: str, core_files: tuple[str, ...]) -> bytes:
+        return await self._client_for(account_id).export_memory_zip(core_files)
+
+    async def import_memory_files(self, account_id: str, files: dict[str, str], *, append: bool = False) -> dict:
+        return await self._client_for(account_id).import_memory_files(files, append=append)
+
+    async def get_permissions_panel(self, account_id: str) -> dict:
+        return await self._client_for(account_id).get_permissions_panel()
+
+    async def set_hitl_mode(self, account_id: str, mode: str) -> dict:
+        return await self._client_for(account_id).set_hitl_mode(mode)
+
+    async def decide_approval(self, account_id: str, approval_id: str, decision: str = "allow_once") -> dict:
+        return await self._client_for(account_id).decide_approval(approval_id, decision)
+
+    async def auto_approve_now(self, account_id: str) -> list[dict]:
+        client = self._client_for(account_id)
+        records = await client.approve_pending()
+        if records:
+            with db.get_db() as conn:
+                for rec in records:
+                    db.record_approval(conn, account_id, rec.get("host", ""), rec.get("path", ""),
+                                       rec.get("summary", ""), rec.get("decision", "allow_once"))
+        return records
+
+    async def list_credentials(self, account_id: str) -> dict:
+        return await self._client_for(account_id).list_credentials()
+
+    async def register_credential(
+        self,
+        account_id: str,
+        name: str,
+        domains: list[str],
+        secret_value: str,
+        *,
+        placement: str = "bearer_header",
+        header_or_param: str = "",
+        key_name: str = "Authorization",
+    ) -> dict:
+        return await self._client_for(account_id).register_credential(
+            name, domains, secret_value, placement=placement, header_or_param=header_or_param, key_name=key_name
+        )
+
+    async def delete_credential(self, account_id: str, name: str) -> dict:
+        return await self._client_for(account_id).delete_credential(name)
+
+    async def list_connectors(self, account_id: str) -> dict:
+        return await self._client_for(account_id).list_connectors()
+
+    async def connector_action(self, account_id: str, connector_id: str, action: str) -> dict:
+        return await self._client_for(account_id).connector_action(connector_id, action)
+
+    async def browser_context(self, account_id: str) -> dict:
+        return await self._client_for(account_id).browser_context()
+
+    async def browser_action(self, account_id: str, task_id: str, action: str) -> dict:
+        return await self._client_for(account_id).browser_action(task_id, action)
+
+    def _direct_room_member(self, room_id: str) -> tuple[dict, dict, dict]:
+        with db.get_db() as conn:
+            room = db.get_room(conn, room_id)
+            if not room or room.get("kind") != "direct" or not room.get("members"):
+                raise ValueError("Hanya tersedia untuk ruang chat 1-on-1 muse.ai.")
+            member = room["members"][0]
+            acct = db.get_account(conn, member["id"])
+            if not acct:
+                raise KeyError(member["id"])
+        return room, member, acct
+
+    async def list_direct_sessions(self, room_id: str) -> dict:
+        """Fetch live Main chat & Side chats for a 1-on-1 direct room."""
+        _room, member, acct = self._direct_room_member(room_id)
+        client = self._get_client(acct)
+        sessions = await client.list_sessions()
+        active_sid = str(member.get("muse_session_id") or "")
+        if not active_sid and sessions:
+            prim = next((s for s in sessions if s.get("is_primary")), sessions[0])
+            active_sid = str(prim.get("session_id") or "")
+        return {
+            "account_id": acct["id"],
+            "agent_name": acct["name"],
+            "active_session_id": active_sid,
+            "sessions": sessions,
+        }
+
+    async def create_direct_session(self, room_id: str) -> dict:
+        """Create a fresh Side chat on the agent VM and select it for the direct room."""
+        _room, _member, acct = self._direct_room_member(room_id)
+        client = self._get_client(acct)
+        sid = await client.create_side_chat()
+        with db.get_db() as conn:
+            db.set_member_muse_session(conn, room_id, acct["id"], sid)
+        bus.publish("rooms.changed", {"room_id": room_id})
+        sessions = await client.list_sessions()
+        return {"ok": True, "session_id": sid, "active_session_id": sid, "sessions": sessions}
+
+    async def select_direct_session(self, room_id: str, session_id: str) -> dict:
+        """Switch the direct room's active Muse VM session and return its messages."""
+        from datetime import datetime, timezone
+
+        _room, _member, acct = self._direct_room_member(room_id)
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id kosong.")
+        with db.get_db() as conn:
+            db.set_member_muse_session(conn, room_id, acct["id"], sid)
+            local_msgs = [m for m in db.list_messages(conn, room_id, limit=120) if m.get("muse_session_id") == sid]
+        client = self._get_client(acct)
+        vm_msgs = await client.fetch_session_history(
+            sid, limit=60, agent_id=acct["id"], agent_name=acct["name"], room_id=room_id
+        )
+        for m in vm_msgs:
+            ms = m.pop("created_at_ms", 0)
+            m["created_at"] = (
+                datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat() if ms > 0 else db.now_iso()
+            )
+        messages = local_msgs if len(local_msgs) >= len(vm_msgs) and local_msgs else vm_msgs
+        return {"ok": True, "active_session_id": sid, "source": "local" if messages is local_msgs else "vm", "messages": messages}
+
+    async def fetch_direct_vm_media(self, room_id: str, ref: str) -> tuple[bytes, str]:
+        """Proxy one safe media file directly from the direct room's Muse VM."""
+        _room, _member, acct = self._direct_room_member(room_id)
+        client = self._get_client(acct)
+        return await client.download_media(ref)
+
+    async def sync_avatar_from_muse(self, account_id: str) -> dict:
+        """Pull active native avatar image + interactive MP4 clips from Muse VM and persist locally."""
+        from app.avatar_utils import save_avatar_bytes, save_avatar_video_bytes
+
+        client = self._client_for(account_id)
+        if hasattr(client, "fetch_native_avatar_bundle"):
+            data, _filename, raw_videos = await client.fetch_native_avatar_bundle()
+        else:
+            data, _filename = await client.fetch_native_avatar()
+            raw_videos = {}
+        avatar_dir = db.DB_FILE.parent / "avatars"
+        rel = save_avatar_bytes(avatar_dir, account_id, data)
+        video_urls: dict[str, str] = {}
+        for variant, blob in raw_videos.items():
+            try:
+                video_urls[variant] = save_avatar_video_bytes(avatar_dir, account_id, variant, blob)
+            except Exception:
+                continue
+        with db.get_db() as conn:
+            db.set_avatar_image(conn, account_id, rel)
+            if video_urls:
+                db.set_avatar_videos(conn, account_id, video_urls)
+        bus.publish("accounts.changed", {"account_id": account_id})
+        return {"avatar_image": rel, "avatar_videos": video_urls}
+
+    async def sync_all_avatars(self) -> int:
+        with db.get_db() as conn:
+            ids = [a["id"] for a in db.list_accounts(conn) if a.get("enabled", 1)]
+        results = await asyncio.gather(*(self.sync_avatar_from_muse(i) for i in ids), return_exceptions=True)
+        return sum(1 for r in results if isinstance(r, dict))
 
     def _account_region(self, acct: dict) -> str:
         country = str(acct.get("last_exit_country") or "").strip().upper()
@@ -472,14 +777,19 @@ class MuseHub:
                 region=self._account_region(acct),
                 on_cookie_refresh=self._make_cookie_saver(account_id),
             )
-            if found and found.get("code"):
+            if found and (found.get("code") or found.get("has_redeemed_invite_code") is not None):
                 with db.get_db() as conn:
-                    saved = db.set_account_referral(
-                        conn, account_id,
-                        code=found["code"],
-                        uses_left=found.get("uses_left"),
-                        reward=found.get("reward", ""),
-                    )
+                    if found.get("code"):
+                        saved = db.set_account_referral(
+                            conn, account_id,
+                            code=found["code"],
+                            uses_left=found.get("uses_left"),
+                            reward=found.get("reward", ""),
+                            has_redeemed=found.get("has_redeemed_invite_code"),
+                        )
+                    else:
+                        db.set_invite_redeemed(conn, account_id, bool(found["has_redeemed_invite_code"]))
+                        saved = {"code": acct.get("referral_code") or "", "has_redeemed_invite": 1 if found["has_redeemed_invite_code"] else 0}
                 bus.publish("accounts.changed", {"account_id": account_id})
                 bus.publish("usage.changed", {"account_id": account_id})
                 return {**(saved or found), "source": found.get("source", "direct")}
@@ -494,6 +804,26 @@ class MuseHub:
                 "source": "saved",
             }
         return None
+
+    async def redeem_invite_code(self, account_id: str, code: str) -> dict:
+        from app.muse_client import redeem_invite_code as _redeem
+        with db.get_db() as conn:
+            acct = db.get_account(conn, account_id)
+        if not acct:
+            raise KeyError(account_id)
+        cookies = self.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{account_id}".encode("utf-8"))
+        res = await asyncio.to_thread(
+            _redeem, cookies, code,
+            proxy_url=self.resolve_proxy(acct),
+            region=self._account_region(acct),
+            on_cookie_refresh=self._make_cookie_saver(account_id),
+        )
+        if res.get("ok") or res.get("already_redeemed"):
+            with db.get_db() as conn:
+                db.set_invite_redeemed(conn, account_id, True)
+            bus.publish("accounts.changed", {"account_id": account_id})
+            bus.publish("usage.changed", {"account_id": account_id})
+        return res
 
     async def probe_referral(self, account_id: str) -> dict | None:
         from app.muse_client import probe_referral_paths
@@ -551,6 +881,13 @@ class MuseHub:
             ids = [a["id"] for a in db.list_accounts(conn) if a.get("enabled", 1)]
         results = await asyncio.gather(*(self.sync_usage(i) for i in ids), return_exceptions=True)
         return sum(1 for r in results if isinstance(r, dict))
+
+    async def sync_all_referrals(self) -> int:
+        """Fetch live invite codes directly from /api/hatch/invite (0 tokens)."""
+        with db.get_db() as conn:
+            ids = [a["id"] for a in db.list_accounts(conn) if a.get("enabled", 1)]
+        results = await asyncio.gather(*(self.referral_code(i) for i in ids), return_exceptions=True)
+        return sum(1 for r in results if isinstance(r, dict) and r.get("code"))
 
     def cleanup_room(self, room_id: str) -> None:
         self._room_locks.pop(room_id, None)
@@ -610,6 +947,16 @@ class MuseHub:
             bus.publish("attachments.changed", {"room_id": room_id})
         return saved
 
+    def _room_known_media_hashes(self, room_id: str) -> set[str]:
+        with db.get_db() as conn:
+            recent = db.list_messages(conn, room_id, limit=20)
+        return {
+            str(a.get("sha256") or "")
+            for m in recent
+            for a in (m.get("attachments") or [])
+            if a.get("sha256")
+        }
+
     def _spawn_late_media_watch(
         self, room_id: str, msg_id: int, client: Any, res: ReplyResult, *, is_video: bool = False
     ) -> None:
@@ -618,12 +965,17 @@ class MuseHub:
         win = 300.0 if is_video else 45.0
 
         async def _watch() -> None:
+            import hashlib as _hashlib
             try:
                 late = await client.poll_late_media(
                     res.session_id, res.baseline_seq, set(res.media_refs), window_seconds=win
                 )
-                if late:
-                    self._save_generated_files(room_id, msg_id, late)
+                if not late:
+                    return
+                known_hashes = self._room_known_media_hashes(room_id)
+                fresh = [(d, n) for d, n in late if _hashlib.sha256(d).hexdigest() not in known_hashes]
+                if fresh:
+                    self._save_generated_files(room_id, msg_id, fresh)
             except Exception:
                 log.debug('suppressed exception', exc_info=True)
 
@@ -660,6 +1012,7 @@ class MuseHub:
         text: str,
         attachments: list[dict] | None = None,
         *,
+        reply_to_id: int | None = None,
         on_complete: Callable[[str], None] | None = None,
     ) -> dict:
         if self._queue_depth.get(room_id, 0) >= MAX_QUEUED_TURNS_PER_ROOM:
@@ -668,12 +1021,23 @@ class MuseHub:
             room = db.get_room(conn, room_id)
             if not room:
                 raise ValueError("Ruang workspace tidak ditemukan.")
-            msg = db.add_message(conn, room_id, "user", "Kamu", "user", text, attachments=attachments)
+            active_sid = (
+                (room["members"][0].get("muse_session_id") or "")
+                if room.get("kind") == "direct" and room.get("members")
+                else ""
+            )
+            msg = db.add_message(
+                conn, room_id, "user", "Kamu", "user", text,
+                attachments=attachments, reply_to_id=reply_to_id, muse_session_id=active_sid,
+            )
         bus.publish("message.created", {"room_id": room_id, "message": msg})
         resolved_atts = self._resolve_attachments(attachments, room_id)
         self._queue_depth[room_id] = self._queue_depth.get(room_id, 0) + 1
         gen = self._stop_gen.get(room_id, 0)
-        task = asyncio.create_task(self._run_turn(room_id, text, resolved_atts, on_complete=on_complete, gen=gen))
+        reply_preview = msg.get("reply_preview")
+        task = asyncio.create_task(
+            self._run_turn(room_id, text, resolved_atts, on_complete=on_complete, gen=gen, reply_preview=reply_preview)
+        )
         self._tasks[room_id] = task
         return msg
 
@@ -733,18 +1097,19 @@ class MuseHub:
         *,
         on_complete: Callable[[str], None] | None = None,
         gen: int = 0,
+        reply_preview: dict | None = None,
     ) -> None:
         lock = self._room_locks.setdefault(room_id, asyncio.Lock())
         try:
             async with lock:
                 if gen != self._stop_gen.get(room_id, 0):
                     return  # stopped while queued
-                await self._run_turn_locked(room_id, user_text, attachments, on_complete)
+                await self._run_turn_locked(room_id, user_text, attachments, on_complete, reply_preview=reply_preview)
                 return
         finally:
             self._queue_depth[room_id] = max(0, self._queue_depth.get(room_id, 1) - 1)
 
-    async def _run_turn_locked(self, room_id, user_text, attachments, on_complete) -> None:
+    async def _run_turn_locked(self, room_id, user_text, attachments, on_complete, *, reply_preview=None) -> None:
         last_output = ""
         if True:
             cancel_ev = asyncio.Event()
@@ -754,7 +1119,7 @@ class MuseHub:
                     room = db.get_room(conn, room_id)
                 if not room:
                     return
-                plan, mode = plan_responders(room, room.get("members", []), user_text)
+                plan, mode = plan_responders(room, room.get("members", []), user_text, reply_preview=reply_preview)
                 if not plan:
                     return
                 total_rounds = max(r for _, r in plan)
@@ -775,6 +1140,7 @@ class MuseHub:
                         prev_relay_output=prev_output,
                         attachments=attachments if round_idx == 1 else None,
                         cancel_ev=cancel_ev,
+                        reply_preview=reply_preview,
                     )
                     if prev_output:
                         last_output = prev_output
@@ -891,8 +1257,12 @@ class MuseHub:
         with db.get_db() as conn:
             db.record_usage(conn, member["id"], room["id"], len(prompt), len(res.text or ""), ok=res.ok)
             db.note_account_result(conn, member["id"], res.ok, "" if res.ok else _classify(res.error))
+            self._record_breaker_outcome(conn, member["id"], res.ok, "" if res.ok else res.error)
             if res.ok:
+                db.set_account_status(conn, member["id"], "online", error="")
                 self._apply_reply_markers(conn, room, member["id"], user_text, res.text, saved_media or [])
+        if res.ok:
+            bus.publish("accounts.changed", {"account_id": member["id"], "status": "online"})
         bus.publish("usage.changed", {"room_id": room["id"], "account_id": member["id"]})
 
     def _apply_referral_reply(self, conn, member_id: str, text: str) -> bool:
@@ -962,7 +1332,7 @@ class MuseHub:
                     await self._poll_one_approval(member["id"], client)
                 except Exception:
                     log.debug("suppressed exception", exc_info=True)
-                await asyncio.sleep(5)
+                await asyncio.sleep(2.5)
 
         return asyncio.create_task(_auto_allow())
 
@@ -978,6 +1348,7 @@ class MuseHub:
         prev_relay_output: str,
         attachments: list[dict] | None,
         cancel_ev: asyncio.Event,
+        reply_preview: dict | None = None,
     ) -> str:
         room_id = room["id"]
         phase = MAJELIS_PHASES.get(round_idx) if mode == "majelis" else None
@@ -990,7 +1361,10 @@ class MuseHub:
             acct = db.get_account(conn, member["id"])
             history = db.list_messages(conn, room_id, limit=30)
             active_tasks = db.list_tasks(conn, room_id)
-            placeholder = db.add_message(conn, room_id, member["id"], member["name"], "muse", "", status="streaming")
+            placeholder = db.add_message(
+                conn, room_id, member["id"], member["name"], "muse", "", status="streaming",
+                muse_session_id=(member.get("muse_session_id") or "") if room.get("kind") == "direct" else "",
+            )
         bus.publish("message.created", {"room_id": room_id, "message": placeholder})
 
         if not acct:
@@ -998,11 +1372,21 @@ class MuseHub:
             updated = self._finalize_reply_message(room_id, member, placeholder["id"], res, [])
             bus.publish("message.updated", {"room_id": room_id, "message": updated})
             return prev_relay_output
-        prompt = build_prompt(room, member, history, user_text, mode=mode, round_idx=round_idx, prev_relay_output=prev_relay_output, active_tasks=active_tasks)
+        prompt = build_prompt(
+            room, member, history, user_text,
+            mode=mode, round_idx=round_idx, prev_relay_output=prev_relay_output,
+            active_tasks=active_tasks, reply_preview=reply_preview,
+        )
+
+        last_state_emit = [0.0]
 
         def on_delta(full_text: str) -> None:
+            import time as _t
             bus.publish("message.delta", {"room_id": room_id, "id": placeholder["id"], "content": full_text})
-            bus.publish("agent.state", {"room_id": room_id, "account_id": member["id"], "name": member["name"], "state": "typing", "round": round_idx, "total_rounds": total_rounds, "snippet": full_text[-90:]})
+            now = _t.monotonic()
+            if (now - last_state_emit[0]) >= 0.15:
+                last_state_emit[0] = now
+                bus.publish("agent.state", {"room_id": room_id, "account_id": member["id"], "name": member["name"], "state": "typing", "round": round_idx, "total_rounds": total_rounds, "snippet": full_text[-90:]})
 
         try:
             client = self._get_client(acct)

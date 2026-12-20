@@ -1,9 +1,12 @@
 // Full-Stage App Shell Views + Master-Detail Agent Hub + 3-Layer Referral Card (v6.10)
 // Strictly safe DOM construction (no HTML string injection).
 
+import { setBtnIconLabel } from "/static/icons.js";
+
 const VIEW_PAGES = ["agents", "quota", "org", "network", "security"];
 const DETAIL_TABS = [
     ["profile", "Profil"],
+    ["power", "Kontrol Muse"],
     ["quota", "Kuota & Referral"],
     ["network", "Jaringan"],
     ["perms", "Izin & Alat"],
@@ -52,13 +55,59 @@ function toggleShellVisibility(app, valid) {
     }
 }
 
+function maybeAutoSyncReferrals(app) {
+    if (app._autoRefSynced || !app.accounts?.length) return;
+    if (!app.accounts.some((a) => !a.referral_code)) return;
+    app._autoRefSynced = true;
+    app.api("/api/referrals/sync", { method: "POST" }).then(async () => {
+        if (typeof app.loadAccounts === "function") await app.loadAccounts();
+        if (typeof app.loadUsage === "function") await app.loadUsage(false);
+    }).catch(() => {});
+}
+
 function loadActiveViewData(app, valid) {
-    if (valid === "agents") app.renderAgentsView();
-    else if (valid === "quota") { app.loadUsage(false); app.renderReferralOverview(); }
+    if (valid === "agents") { app.renderAgentsView(); maybeAutoSyncReferrals(app); }
+    else if (valid === "quota") { app.loadUsage(false); app.renderReferralOverview(); maybeAutoSyncReferrals(app); }
     else if (valid === "network") { app.loadProxies(); app.loadWireGuard(); }
     else if (valid === "org" && !document.getElementById("orgPanel")?.childElementCount) {
         app.loadDashboard().catch(() => {});
     }
+}
+
+function buildEmailRow(app, a) {
+    const row = app.el("div", "ledger-row email-ledger-row");
+    row.append(app.el("small", "muted", "Email Tertaut"));
+    const wrap = app.el("div", "cred-inline-form email-inline-edit");
+    const inp = document.createElement("input");
+    inp.type = "email";
+    inp.maxLength = 160;
+    inp.placeholder = "Belum ditautkan (nama@email.com)";
+    inp.value = a.linked_email || "";
+    const saveBtn = app.el("button", "btn soft sm", "Simpan");
+    saveBtn.type = "button";
+    saveBtn.addEventListener("click", async () => {
+        try {
+            const r = await app.api(`/api/accounts/${encodeURIComponent(a.id)}/email`, {
+                method: "PUT", body: JSON.stringify({ email: inp.value.trim() }),
+            });
+            app.toast(r.linked_email ? `Email ${a.name} tersimpan.` : `Email ${a.name} dihapus.`);
+            await app.loadAccounts();
+            app.renderAgentsView();
+        } catch (e) { app.toast(e.message, true); }
+    });
+    wrap.append(inp, saveBtn);
+    if (a.linked_email) {
+        const copyBtn = app.el("button", "btn soft sm", "Salin");
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", async () => {
+            await navigator.clipboard.writeText(a.linked_email).catch(() => {});
+            copyBtn.textContent = "✓";
+            setTimeout(() => { copyBtn.textContent = "Salin"; }, 1400);
+        });
+        wrap.append(copyBtn);
+    }
+    row.append(wrap);
+    return row;
 }
 
 function buildAgentListItem(app, a, idx, active) {
@@ -66,10 +115,12 @@ function buildAgentListItem(app, a, idx, active) {
     card.type = "button";
     card.append(app.avatarNode(a, idx, 38));
     const meta = app.el("div", "agent-list-meta");
-    const roleLine = a.desk_role || "Agen Muse";
+    const subParts = [a.desk_role || "Agen Muse"];
+    if (a.linked_email) subParts.push(a.linked_email);
+    else if (a.referral_code) subParts.push(`Ref ${a.referral_code}`);
     meta.append(
         app.el("strong", "", a.name),
-        app.el("small", "muted", a.referral_code ? `${roleLine} · Ref ${a.referral_code}` : roleLine),
+        app.el("small", "muted", subParts.join(" · ")),
     );
     const u = app.usageById?.[a.id];
     if (u) meta.append(app.buildMiniQuotaEl(u));
@@ -155,7 +206,7 @@ function buildReferralActions(app, account, probeOut) {
             app.renderReferralOverview();
         } catch (e) { app.toast(e.message, true); } finally { fetchBtn.textContent = "Cek Otomatis"; }
     });
-    const agentBtn = app.el("button", "btn primary sm", "Cek via Agent");
+    const agentBtn = app.el("button", "btn soft sm", "Cek via Agent");
     agentBtn.type = "button";
     agentBtn.addEventListener("click", async () => {
         try {
@@ -180,6 +231,63 @@ function buildReferralActions(app, account, probeOut) {
     });
     acts.append(fetchBtn, agentBtn, probeBtn);
     return acts;
+}
+
+function _availableOtherCodes(app, account) {
+    return (app.accounts || []).filter(
+        (o) => o.id !== account.id && o.referral_code && (o.referral_uses_left == null || o.referral_uses_left > 0),
+    );
+}
+
+function _buildRedeemChips(app, others, codeIn) {
+    const chips = app.el("div", "row-gap redeem-chips");
+    for (const o of others) {
+        const ch = app.el("button", "btn soft sm redeem-chip", `Pakai kode ${o.name} (${o.referral_code})`);
+        ch.type = "button";
+        ch.addEventListener("click", () => { codeIn.value = o.referral_code; codeIn.focus(); });
+        chips.append(ch);
+    }
+    return chips;
+}
+
+function _redeemBadge(app, status) {
+    if (status === 1 || status === true) return app.el("span", "redeem-badge is-done", "Sudah Redeem");
+    if (status === 0 || status === false) return app.el("span", "redeem-badge is-eligible", "Belum Redeem · Bonus +1B");
+    return app.el("span", "redeem-badge", "Status belum dicek");
+}
+
+function buildInviteRedeemBox(app, account) {
+    const box = app.el("div", "redeem-box");
+    const status = account.has_redeemed_invite;
+    const head = app.el("div", "row-between");
+    head.append(app.el("strong", "redeem-title", "Redeem Invite Code"), _redeemBadge(app, status));
+    box.append(head);
+    if (status === 1 || status === true) {
+        box.append(app.el("small", "muted", "Akun ini sudah pernah menukarkan invite code di muse.ai."));
+        return box;
+    }
+    const form = app.el("div", "cred-inline-form");
+    const codeIn = document.createElement("input");
+    codeIn.type = "text"; codeIn.maxLength = 32; codeIn.placeholder = "Masukkan kode invite (mis. WGYS4J)…";
+    const redeemBtn = app.el("button", "btn primary sm", "Redeem Kode");
+    redeemBtn.type = "button";
+    redeemBtn.addEventListener("click", async () => {
+        const code = codeIn.value.trim().toUpperCase();
+        if (!code) { app.toast("Masukkan kode invite terlebih dahulu.", true); return; }
+        redeemBtn.disabled = true; redeemBtn.textContent = "Menukarkan…";
+        try {
+            const r = await app.api(`/api/accounts/${encodeURIComponent(account.id)}/referral/redeem`, {
+                method: "POST", body: JSON.stringify({ code }),
+            });
+            app.toast(r.message || (r.ok ? "Redeem berhasil!" : "Redeem gagal."), !r.ok);
+            if (r.ok || r.already_redeemed) { codeIn.value = ""; await app.loadAccounts(); app.renderReferralOverview(); }
+        } catch (e) { app.toast(e.message, true); } finally { redeemBtn.disabled = false; redeemBtn.textContent = "Redeem Kode"; }
+    });
+    form.append(codeIn, redeemBtn);
+    box.append(form);
+    const others = _availableOtherCodes(app, account);
+    if (others.length) box.append(_buildRedeemChips(app, others, codeIn));
+    return box;
 }
 
 function buildReferralManualForm(app, account, codeVal) {
@@ -275,6 +383,7 @@ const viewMethods = {
             const featOut = this.el("div", "agent-feature-out");
             featOut.hidden = true;
             if (activeTab === "profile") this.fillDetailProfile(body, a, featOut);
+            else if (activeTab === "power" && typeof this.fillDetailPower === "function") this.fillDetailPower(body, a);
             else if (activeTab === "quota") this.fillDetailQuotaReferral(body, a, featOut);
             else if (activeTab === "network") this.fillDetailNetwork(body, a);
             else this.fillDetailPerms(body, a, featOut);
@@ -283,16 +392,54 @@ const viewMethods = {
         },
 
         fillDetailProfile(body, a, featOut) {
-            const info = this.el("div", "detail-kv");
-            info.append(
-                this.el("small", "muted", `Peran organisasi: ${a.org_role === "mandor" ? "Mandor" : "Karyawan"}`),
-                this.el("small", "muted", `Maskot cadangan: ${a.avatar_style || "cat"}`),
-            );
-            if (a.role_prompt) info.append(this.el("p", "muted", `Instruksi: ${a.role_prompt}`));
+            const u = this.usageById?.[a.id];
+            const stats = this.el("div", "kpi-strip agent-stats-strip");
+            for (const [lbl, val] of [
+                ["Status VM", a.status === "online" ? "Online" : "Siap"],
+                ["Exit IP", a.last_exit_ip || "Belum diuji"],
+                ["Kode Referral", a.referral_code || "Belum ada"],
+                ["Token Hari Ini", u ? `≈${this.fmtTokens(u.today?.est_tokens || 0)}` : "≈0"],
+            ]) {
+                const c = this.el("div", "kpi-chip");
+                c.append(this.el("small", "muted", lbl), this.el("strong", "mono agent-stat-val", val));
+                stats.append(c);
+            }
+            const ledger = this.el("div", "ledger-list");
+            ledger.append(buildEmailRow(this, a));
+            const rows = [
+                ["Maskot Cadangan", a.avatar_style || "cat"],
+                ["VM ID", a.vm_id || "Belum terdeteksi"],
+                ["Proxy Khusus", a.proxy_url || "Langsung (tanpa proxy)"],
+                ["Auto-Approve", a.auto_allow ? "Aktif (tindakan rutin)" : "Nonaktif"],
+            ];
+            for (const [k, v] of rows) {
+                const r = this.el("div", "ledger-row");
+                r.append(this.el("small", "muted", k), this.el("span", "mono detail-meta-val", v));
+                ledger.append(r);
+            }
+            const roleCard = typeof this.buildRoleEditorCard === "function" ? this.buildRoleEditorCard(a) : null;
             const acts = this.el("div", "row-gap");
+            const chatBtn = this.el("button", "btn primary sm btn-magnetic", "Buka Meja 1-on-1");
+            chatBtn.type = "button";
+            chatBtn.addEventListener("click", () => { this.switchView("chat"); this.openDirectChat(a); });
+            const talkBtn = this.el("button", "btn soft sm");
+            talkBtn.type = "button";
+            setBtnIconLabel(talkBtn, "mic", "Talk to Muse", 14);
+            talkBtn.addEventListener("click", () => this.openTalkModal?.(a));
             const upBtn = this.el("button", "btn soft sm", "Unggah Foto Avatar");
             upBtn.type = "button";
             upBtn.addEventListener("click", () => this.pickAvatarFile(a));
+            const syncAvBtn = this.el("button", "btn soft sm", "Sync Avatar Muse");
+            syncAvBtn.type = "button";
+            syncAvBtn.addEventListener("click", async () => {
+                syncAvBtn.textContent = "Menyinkron…";
+                try {
+                    const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/avatar/sync-muse`, { method: "POST" });
+                    const nVid = Object.keys(r.avatar_videos || {}).length;
+                    await this.loadAccounts();
+                    this.toast(`Avatar ${a.name} disinkron${nVid ? ` (+${nVid} animasi gerak)` : ""}.`);
+                } catch (e) { this.toast(e.message, true); } finally { syncAvBtn.textContent = "Sync Avatar Muse"; }
+            });
             const aiAvBtn = this.el("button", "btn soft sm", "Minta Agent Pilih Avatar");
             aiAvBtn.type = "button";
             aiAvBtn.addEventListener("click", () => this.runFeature(a, "avatar", featOut));
@@ -302,8 +449,8 @@ const viewMethods = {
                 const r = await this.api(`/api/accounts/${encodeURIComponent(a.id)}/wake`, { method: "POST" });
                 this.toast(`${a.name}: ${r.detail || "Wake dikirim"}`, !r.ok);
             });
-            acts.append(upBtn, aiAvBtn, wakeBtn);
-            body.append(info, acts);
+            acts.append(chatBtn, talkBtn, syncAvBtn, upBtn, aiAvBtn, wakeBtn);
+            body.append(stats, ...(roleCard ? [roleCard] : []), ledger, acts);
         },
 
         fillDetailQuotaReferral(body, a, featOut) {
@@ -339,7 +486,8 @@ const viewMethods = {
             poolBtn.addEventListener("click", () => this.switchView("network"));
             acts.append(testBtn, poolBtn);
             sec.append(acts);
-            body.append(sec);
+            const resBox = typeof this.buildResilienceBox === "function" ? this.buildResilienceBox(a) : null;
+            body.append(sec, ...(resBox ? [resBox] : []));
         },
 
         fillDetailPerms(body, a, featOut) {
@@ -387,11 +535,18 @@ const viewMethods = {
             }
             const probeOut = this.el("div", "probe-out");
             probeOut.hidden = true;
-            card.append(head, this.el("div", "referral-code mono", codeVal || "Belum tersimpan"));
+            card.append(
+                head,
+                ...(account.linked_email ? [this.el("small", "muted mono", account.linked_email)] : []),
+                codeVal
+                    ? this.el("div", "referral-code mono", codeVal)
+                    : this.el("p", "referral-empty muted", "Belum ada kode tersimpan"),
+            );
             const metaLine = referralMetaText(account);
             if (metaLine) card.append(this.el("small", "muted", metaLine));
             card.append(
                 this.el("small", "muted", "Aturan Muse: klaim kode invite di Settings → General dalam 48 jam setelah akun dibuat (bonus ~1B token)."),
+                buildInviteRedeemBox(this, account),
                 buildReferralActions(this, account, probeOut),
                 buildReferralManualForm(this, account, codeVal),
                 probeOut,

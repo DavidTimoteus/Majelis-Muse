@@ -1,12 +1,13 @@
-"""Background session keepalive & vm_id backfill for connected muse.ai accounts."""
+"""Background adaptive session keepalive & vm_id backfill for many muse.ai accounts (v8.8)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 
-from app import db
+from app import db, resilience
 from app.events import bus
 from app.muse_client import classify_error, fetch_session_info
 from app.proxy_utils import sanitize_error_text
@@ -15,12 +16,20 @@ log = logging.getLogger("majelis.keepalive")
 
 
 class SessionKeepalive:
-    """Periodically pings muse.ai /api/session to keep sessions fresh and backfill vm_id."""
+    """Periodically pings muse.ai /api/session with jitter, 3-state circuit breakers, and auto proxy failover."""
 
-    def __init__(self, hub, *, interval_seconds: float = 10_800.0, startup_delay: float = 4.0) -> None:
+    def __init__(
+        self,
+        hub,
+        *,
+        interval_seconds: float = 10_800.0,
+        startup_delay: float = 4.0,
+        jitter_max_seconds: float = 2.0,
+    ) -> None:
         self.hub = hub
         self.interval_seconds = interval_seconds
         self.startup_delay = startup_delay
+        self.jitter_max_seconds = jitter_max_seconds
         self._task: asyncio.Task | None = None
 
     def start(self) -> None:
@@ -44,9 +53,30 @@ class SessionKeepalive:
         except asyncio.CancelledError:
             return
 
+    def _should_skip_account(self, account_id: str) -> bool:
+        with db.get_db() as conn:
+            breaker = resilience.get_breaker(conn, "account", account_id)
+        return breaker.get("state") == "open" and int(breaker.get("remaining_seconds") or 0) > 0
+
+    async def _maybe_auto_failover(self, account_id: str, proxy_breaker: dict | None) -> None:
+        if not proxy_breaker or proxy_breaker.get("state") != "open":
+            return
+        if proxy_breaker.get("last_domain") != "proxy_net":
+            return
+        try:
+            res = await self.hub.auto_failover_proxy(account_id)
+            if res.get("ok"):
+                log.info("auto-failover proxy %s: %s -> %s", account_id, res["old_proxy"], res["new_proxy_label"])
+        except Exception as exc:
+            log.debug("auto-failover skipped for %s: %s", account_id, exc)
+
     async def _ping_one(self, acct: dict, sem: asyncio.Semaphore) -> bool:
         aid = acct["id"]
+        if self._should_skip_account(aid):
+            return False
         async with sem:
+            if self.jitter_max_seconds > 0:
+                await asyncio.sleep(random.uniform(0.0, self.jitter_max_seconds))
             try:
                 cookies = self.hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
                 real_proxy = self.hub.resolve_proxy(acct)
@@ -61,16 +91,22 @@ class SessionKeepalive:
                     timeout=40,
                 )
                 vm_id = str(info.get("vm_id") or acct.get("vm_id") or "")
+                self.hub.put_cached_session_info(aid, info)
                 with db.get_db() as conn:
+                    self.hub._record_breaker_outcome(conn, aid, True)
                     db.set_account_status(conn, aid, "online", error="", vm_id=vm_id or None)
                     db.set_latency(conn, aid, (time.monotonic() - _t0) * 1000)
                 await self.hub.sync_usage(aid)
                 return True
             except Exception as exc:
                 clean = sanitize_error_text(str(exc))
+                err_msg = f"[{classify_error(clean)}] {clean}"[:240]
                 log.debug("keepalive failed for %s: %s", aid, clean)
                 with db.get_db() as conn:
-                    db.set_account_status(conn, aid, "error", error=f"[{classify_error(clean)}] {clean}"[:240])
+                    acct_b, proxy_b = self.hub._record_breaker_outcome(conn, aid, False, err_msg)
+                    if acct_b.get("state") == "open":
+                        db.set_account_status(conn, aid, "error", error=err_msg)
+                await self._maybe_auto_failover(aid, proxy_b)
                 return False
             finally:
                 bus.publish("accounts.changed", {"account_id": aid})

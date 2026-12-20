@@ -7,8 +7,11 @@ strictly as AES-GCM ciphertext. All migrations are idempotent & additive.
 from __future__ import annotations
 
 import json
+import logging
+import re
 import shutil
 import sqlite3
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -17,6 +20,8 @@ from typing import Final, Iterator
 
 from app.avatar_utils import public_avatar_url
 from app.proxy_utils import mask_proxy_url
+
+log = logging.getLogger("majelis.db")
 
 DB_FILE: Final[Path] = Path(__file__).parent.parent / "data" / "musehub.db"
 AUTO_MODES: Final[frozenset[str]] = frozenset({"none", "all", "discuss", "relay", "majelis"})
@@ -32,20 +37,41 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _configure_connection(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-16384")
+    conn.execute("PRAGMA mmap_size=67108864")
+
+
+def _commit_with_retry(conn: sqlite3.Connection, attempts: int = 3) -> None:
+    for i in range(attempts):
+        try:
+            conn.commit()
+            return
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if i == attempts - 1 or ("locked" not in msg and "busy" not in msg):
+                raise
+            time.sleep(0.08 * (2 ** i))
+
+
 @contextmanager
 def get_db() -> Iterator[sqlite3.Connection]:
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_FILE), timeout=10.0)
+    conn = sqlite3.connect(str(DB_FILE), timeout=15.0)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=10000")
+        _configure_connection(conn)
         yield conn
-        conn.commit()
+        _commit_with_retry(conn)
     except BaseException:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
         raise
     finally:
         conn.close()
@@ -73,7 +99,10 @@ def _ensure_columns(conn) -> None:
                      "referral_code": "TEXT NOT NULL DEFAULT ''",
                      "referral_uses_left": "INTEGER",
                      "referral_reward": "TEXT NOT NULL DEFAULT ''",
-                     "referral_updated_at": "TEXT NOT NULL DEFAULT ''"},
+                     "referral_updated_at": "TEXT NOT NULL DEFAULT ''",
+                     "has_redeemed_invite": "INTEGER",
+                     "avatar_videos_json": "TEXT NOT NULL DEFAULT '{}'",
+                     "linked_email": "TEXT NOT NULL DEFAULT ''"},
         "workspace_tasks": {"code": "TEXT NOT NULL DEFAULT ''",
                             "expected_output": "TEXT NOT NULL DEFAULT ''",
                             "result_full": "TEXT NOT NULL DEFAULT ''",
@@ -81,6 +110,11 @@ def _ensure_columns(conn) -> None:
                             "delegated_by": "TEXT NOT NULL DEFAULT ''"},
         "usage_events": {"duration_ms": "INTEGER NOT NULL DEFAULT 0",
                          "mode": "TEXT NOT NULL DEFAULT ''"},
+        "messages": {"reply_to_id": "INTEGER",
+                     "reactions_json": "TEXT NOT NULL DEFAULT '{}'",
+                     "muse_session_id": "TEXT NOT NULL DEFAULT ''"},
+        "room_members": {"room_role": "TEXT NOT NULL DEFAULT ''",
+                         "room_role_prompt": "TEXT NOT NULL DEFAULT ''"},
     }
     for table, cols in wanted.items():
         exists = conn.execute(
@@ -95,8 +129,10 @@ def _ensure_columns(conn) -> None:
 
 
 def init_db() -> None:
+    from app import db_maintenance
+
     with get_db() as conn:
-        _ensure_columns(conn)
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS accounts (
@@ -118,6 +154,9 @@ def init_db() -> None:
                 referral_uses_left INTEGER,
                 referral_reward TEXT NOT NULL DEFAULT '',
                 referral_updated_at TEXT NOT NULL DEFAULT '',
+                has_redeemed_invite INTEGER,
+                avatar_videos_json TEXT NOT NULL DEFAULT '{}',
+                linked_email TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 encrypted_secret BLOB NOT NULL,
                 hint TEXT NOT NULL DEFAULT '',
@@ -147,6 +186,8 @@ def init_db() -> None:
                 account_id TEXT NOT NULL,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 muse_session_id TEXT NOT NULL DEFAULT '',
+                room_role TEXT NOT NULL DEFAULT '',
+                room_role_prompt TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (room_id, account_id),
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE,
                 FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
@@ -162,6 +203,9 @@ def init_db() -> None:
                 status TEXT NOT NULL DEFAULT 'done',
                 error_text TEXT NOT NULL DEFAULT '',
                 attachments_json TEXT NOT NULL DEFAULT '[]',
+                reply_to_id INTEGER,
+                reactions_json TEXT NOT NULL DEFAULT '{}',
+                muse_session_id TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
             );
@@ -316,6 +360,17 @@ def init_db() -> None:
                 decision TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS circuit_breakers (
+                scope TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'closed',
+                fail_streak INTEGER NOT NULL DEFAULT 0,
+                last_domain TEXT NOT NULL DEFAULT '',
+                open_until TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (scope, target_id)
+            );
             CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -328,6 +383,7 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_decisions_room ON room_decisions(room_id, id);
             """
         )
+        _ensure_columns(conn)
         _ensure_column(conn, "accounts", "desk_role", "TEXT NOT NULL DEFAULT 'Agen Muse'")
         _ensure_column(conn, "accounts", "avatar_style", "TEXT NOT NULL DEFAULT 'cat'")
         _ensure_column(conn, "accounts", "encrypted_proxy", "BLOB")
@@ -339,6 +395,11 @@ def init_db() -> None:
         _ensure_column(conn, "proxy_pool", "last_latency_ms", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "proxy_pool", "last_status", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "proxy_pool", "last_checked_at", "TEXT NOT NULL DEFAULT ''")
+        db_maintenance.ensure_perf_indexes(conn)
+        db_maintenance.repair_orphans(conn)
+        recovered = db_maintenance.recover_stale_streaming(conn)
+        if recovered:
+            log.info("recovered %d stale streaming message(s)", recovered)
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version < 2:
             # One-time v5 migration: drop pre-pure-muse accounts exactly once,
@@ -347,7 +408,14 @@ def init_db() -> None:
             if legacy and DB_FILE.exists():
                 shutil.copy2(DB_FILE, DB_FILE.with_suffix(".pre-v2.bak"))
             conn.execute("DELETE FROM accounts WHERE kind != 'muse'")
+            version = 2
             conn.execute("PRAGMA user_version = 2")
+        if version < 3:
+            conn.execute("PRAGMA user_version = 3")
+    try:
+        db_maintenance.maybe_auto_backup(DB_FILE)
+    except Exception as exc:
+        log.warning("auto online backup skipped: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +440,14 @@ def kv_set(conn: sqlite3.Connection, key: str, value: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _decode_avatar_videos(raw_vids: str | None) -> dict:
+    try:
+        vids = json.loads(raw_vids or "{}")
+        return vids if isinstance(vids, dict) else {}
+    except Exception:
+        return {}
+
+
 def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> list[dict]:
     cols = (
         "*"
@@ -380,6 +456,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
              "last_exit_ip, last_exit_country, "
              "enabled, hint, status, org_role, auto_allow, avatar_image, "
              "referral_code, referral_uses_left, referral_reward, referral_updated_at, "
+             "has_redeemed_invite, avatar_videos_json, linked_email, "
              "latency_ms, last_error, last_checked_at, color, created_at, updated_at"
     )
     rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
@@ -388,6 +465,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
         for item in out:
             item["proxy_url"] = mask_proxy_url(item.get("proxy_url"))
             item["avatar_image"] = public_avatar_url(item["id"], item.get("avatar_image"))
+            item["avatar_videos"] = _decode_avatar_videos(item.pop("avatar_videos_json", "{}"))
     return out
 
 
@@ -412,6 +490,7 @@ def upsert_account(
     enabled: bool = True,
     status: str = "idle",
     color: str | None = None,
+    linked_email: str | None = None,
 ) -> str:
     aid = (account_id or f"muse-{uuid.uuid4().hex[:8]}").strip()
     now = now_iso()
@@ -419,12 +498,14 @@ def upsert_account(
     chosen_color = color or AVATAR_COLORS[count % len(AVATAR_COLORS)]
     chosen_avatar = avatar_style if avatar_style in AVATAR_STYLES else AVATAR_STYLES[count % len(AVATAR_STYLES)]
     stored_proxy = mask_proxy_url(proxy_url) if encrypted_proxy is not None else proxy_url.strip()[:300]
+    clean_email = (linked_email or "").strip()[:160]
+    keep_email = linked_email is None
     conn.execute(
         """
         INSERT INTO accounts
             (id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, encrypted_proxy,
-             enabled, encrypted_secret, hint, status, color, created_at, updated_at)
-        VALUES (?, ?, 'muse', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             enabled, encrypted_secret, hint, status, color, linked_email, created_at, updated_at)
+        VALUES (?, ?, 'muse', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             desk_role = excluded.desk_role,
@@ -437,16 +518,27 @@ def upsert_account(
             encrypted_secret = excluded.encrypted_secret,
             hint = excluded.hint,
             status = CASE WHEN excluded.status != 'idle' THEN excluded.status ELSE accounts.status END,
+            linked_email = CASE WHEN ? THEN accounts.linked_email ELSE excluded.linked_email END,
             updated_at = excluded.updated_at
         """,
         (
             aid, name.strip()[:48], (desk_role or "Agen Muse").strip()[:48],
             role_prompt.strip()[:3000], chosen_avatar, vm_id.strip()[:120],
             stored_proxy[:300], encrypted_proxy, int(bool(enabled)), ciphertext, hint[:120],
-            status[:40], chosen_color, now, now,
+            status[:40], chosen_color, clean_email, now, now, int(keep_email),
         ),
     )
     return aid
+
+
+def set_account_email(conn: sqlite3.Connection, account_id: str, email: str) -> str | None:
+    """Persist linked login email/contact for a muse.ai account (empty string clears)."""
+    clean = (email or "").strip()[:160]
+    cur = conn.execute(
+        "UPDATE accounts SET linked_email = ?, updated_at = ? WHERE id = ? AND kind = 'muse'",
+        (clean, now_iso(), account_id),
+    )
+    return clean if cur.rowcount > 0 else None
 
 
 def update_account_secret(conn: sqlite3.Connection, account_id: str, ciphertext: bytes, hint: str) -> None:
@@ -472,12 +564,32 @@ def set_account_status(
 
 
 def delete_account(conn: sqlite3.Connection, account_id: str) -> bool:
+    conn.execute("UPDATE proxy_pool SET assigned_account_id = '' WHERE assigned_account_id = ?", (account_id,))
+    conn.execute("DELETE FROM employee_profiles WHERE account_id = ?", (account_id,))
+    conn.execute("DELETE FROM circuit_breakers WHERE scope = 'account' AND target_id = ?", (account_id,))
     return conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,)).rowcount > 0
 
 
 # ---------------------------------------------------------------------------
 # Workspace Rooms & Members
 # ---------------------------------------------------------------------------
+
+
+def _hydrate_room_member(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    d["proxy_url"] = mask_proxy_url(d.get("proxy_url"))
+    d["avatar_image"] = public_avatar_url(d["id"], d.get("avatar_image"))
+    default_role = d.get("desk_role") or "Agen Muse"
+    default_prompt = d.get("role_prompt") or ""
+    room_role = (d.get("room_role") or "").strip()
+    room_prompt = (d.get("room_role_prompt") or "").strip()
+    d["default_desk_role"] = default_role
+    d["default_role_prompt"] = default_prompt
+    d["room_role"] = room_role
+    d["room_role_prompt"] = room_prompt
+    d["desk_role"] = room_role or default_role
+    d["role_prompt"] = room_prompt or default_prompt
+    return d
 
 
 def list_rooms(conn: sqlite3.Connection) -> list[dict]:
@@ -488,14 +600,13 @@ def list_rooms(conn: sqlite3.Connection) -> list[dict]:
     for row in conn.execute(
         """
         SELECT rm.room_id, a.id, a.name, a.kind, a.desk_role, a.role_prompt, a.avatar_style,
-               a.vm_id, a.proxy_url, a.enabled, a.status, a.org_role, a.auto_allow, a.avatar_image, a.color, rm.sort_order, rm.muse_session_id
+               a.vm_id, a.proxy_url, a.enabled, a.status, a.org_role, a.auto_allow, a.avatar_image, a.color,
+               rm.sort_order, rm.muse_session_id, rm.room_role, rm.room_role_prompt
         FROM room_members rm JOIN accounts a ON a.id = rm.account_id
         WHERE a.kind = 'muse' ORDER BY rm.sort_order ASC, a.name ASC
         """
     ):
-        d = dict(row)
-        d["proxy_url"] = mask_proxy_url(d.get("proxy_url"))
-        d["avatar_image"] = public_avatar_url(d["id"], d.get("avatar_image"))
+        d = _hydrate_room_member(row)
         members.setdefault(d.pop("room_id"), []).append(d)
     last_by_room: dict[str, dict] = {}
     for row in conn.execute(
@@ -526,19 +637,13 @@ def get_room_members(conn: sqlite3.Connection, room_id: str) -> list[dict]:
         """
         SELECT a.id, a.name, a.kind, a.desk_role, a.role_prompt, a.avatar_style,
                a.vm_id, a.proxy_url, a.enabled, a.status, a.org_role, a.auto_allow, a.avatar_image,
-               a.color, rm.sort_order, rm.muse_session_id
+               a.color, rm.sort_order, rm.muse_session_id, rm.room_role, rm.room_role_prompt
         FROM room_members rm JOIN accounts a ON a.id = rm.account_id
         WHERE rm.room_id = ? AND a.kind = 'muse' ORDER BY rm.sort_order ASC, a.name ASC
         """,
         (room_id,),
     ).fetchall()
-    out: list[dict] = []
-    for r in rows:
-        d = dict(r)
-        d["proxy_url"] = mask_proxy_url(d.get("proxy_url"))
-        d["avatar_image"] = public_avatar_url(d["id"], d.get("avatar_image"))
-        out.append(d)
-    return out
+    return [_hydrate_room_member(r) for r in rows]
 
 
 def find_direct_room(conn: sqlite3.Connection, account_id: str) -> dict | None:
@@ -564,6 +669,33 @@ def create_room(
     return rid
 
 
+def _apply_member_roles(conn: sqlite3.Connection, room_id: str, member_roles: dict[str, dict]) -> None:
+    for aid, spec in (member_roles or {}).items():
+        if not isinstance(spec, dict):
+            continue
+        r_role = str(spec.get("room_role") or "").strip()[:48]
+        r_prompt = str(spec.get("room_role_prompt") or "").strip()[:3000]
+        conn.execute(
+            "UPDATE room_members SET room_role = ?, room_role_prompt = ? WHERE room_id = ? AND account_id = ?",
+            (r_role, r_prompt, room_id, aid),
+        )
+
+
+def set_room_member_role(
+    conn: sqlite3.Connection,
+    room_id: str,
+    account_id: str,
+    *,
+    room_role: str = "",
+    room_role_prompt: str = "",
+) -> bool:
+    cur = conn.execute(
+        "UPDATE room_members SET room_role = ?, room_role_prompt = ? WHERE room_id = ? AND account_id = ?",
+        (str(room_role or "").strip()[:48], str(room_role_prompt or "").strip()[:3000], room_id, account_id),
+    )
+    return cur.rowcount > 0
+
+
 def update_room(
     conn: sqlite3.Connection,
     room_id: str,
@@ -575,6 +707,7 @@ def update_room(
     synthesizer_id: str | None = None,
     majelis_budget: int | None = None,
     auto_allow: bool | None = None,
+    member_roles: dict[str, dict] | None = None,
 ) -> bool:
     room = get_room(conn, room_id)
     if not room:
@@ -590,13 +723,19 @@ def update_room(
         (new_name, new_mode, new_brief, new_synth, new_budget, new_auto, now_iso(), room_id),
     )
     if member_ids is not None:
-        old_sessions = {m["id"]: m.get("muse_session_id", "") for m in room["members"]}
+        old_meta = {
+            m["id"]: (m.get("muse_session_id", ""), m.get("room_role", ""), m.get("room_role_prompt", ""))
+            for m in room["members"]
+        }
         conn.execute("DELETE FROM room_members WHERE room_id = ?", (room_id,))
         for idx, aid in enumerate(member_ids):
+            sid, rr, rrp = old_meta.get(aid, ("", "", ""))
             conn.execute(
-                "INSERT OR IGNORE INTO room_members (room_id, account_id, sort_order, muse_session_id) VALUES (?, ?, ?, ?)",
-                (room_id, aid, idx, old_sessions.get(aid, "")),
+                "INSERT OR IGNORE INTO room_members (room_id, account_id, sort_order, muse_session_id, room_role, room_role_prompt) VALUES (?, ?, ?, ?, ?, ?)",
+                (room_id, aid, idx, sid, rr, rrp),
             )
+    if member_roles is not None:
+        _apply_member_roles(conn, room_id, member_roles)
     return True
 
 
@@ -628,6 +767,69 @@ def _loads_attachments(raw: str | None) -> list:
     return val if isinstance(val, list) else []
 
 
+def _loads_reactions(raw: str | None) -> dict[str, list[str]]:
+    if not raw:
+        return {}
+    try:
+        val = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(val, dict):
+        return {}
+    clean: dict[str, list[str]] = {}
+    for k, v in val.items():
+        if isinstance(k, str) and k.strip() and isinstance(v, list):
+            actors = [str(a) for a in v if str(a).strip()]
+            if actors:
+                clean[k.strip()[:16]] = actors
+    return clean
+
+
+def _build_reply_preview(row: sqlite3.Row | dict) -> dict:
+    content = str(row["content"] or "").strip()
+    snippet = (content[:137] + "…") if len(content) > 140 else content
+    atts = _loads_attachments(row["attachments_json"])
+    return {
+        "id": int(row["id"]),
+        "sender_name": str(row["sender_name"] or ""),
+        "sender_kind": str(row["sender_kind"] or ""),
+        "sender_id": str(row["sender_id"] or ""),
+        "content": snippet,
+        "has_attachments": bool(atts),
+    }
+
+
+def _attach_reply_previews(conn: sqlite3.Connection, out: list[dict], reply_ids: set[int]) -> None:
+    if not reply_ids:
+        return
+    placeholders = ",".join("?" for _ in reply_ids)
+    qrows = conn.execute(
+        f"SELECT id, room_id, sender_id, sender_name, sender_kind, content, attachments_json FROM messages WHERE id IN ({placeholders})",  # noqa: S608
+        tuple(reply_ids),
+    ).fetchall()
+    by_id = {int(q["id"]): q for q in qrows}
+    for d in out:
+        q = by_id.get(d.get("reply_to_id"))
+        if q and q["room_id"] == d["room_id"]:
+            d["reply_preview"] = _build_reply_preview(q)
+
+
+def _hydrate_messages(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict]:
+    out = []
+    reply_ids: set[int] = set()
+    for r in rows:
+        d = dict(r)
+        d["attachments"] = _loads_attachments(d.get("attachments_json"))
+        d["reactions"] = _loads_reactions(d.get("reactions_json"))
+        d["reply_preview"] = None
+        rid = d.get("reply_to_id")
+        if isinstance(rid, int) and rid > 0:
+            reply_ids.add(rid)
+        out.append(d)
+    _attach_reply_previews(conn, out, reply_ids)
+    return out
+
+
 def add_message(
     conn: sqlite3.Connection,
     room_id: str,
@@ -639,16 +841,23 @@ def add_message(
     status: str = "done",
     error_text: str = "",
     attachments: list[dict] | None = None,
+    reply_to_id: int | None = None,
+    muse_session_id: str = "",
 ) -> dict:
     now = now_iso()
     att_json = json.dumps(attachments or [], ensure_ascii=False)
+    valid_reply: int | None = None
+    if isinstance(reply_to_id, int) and reply_to_id > 0:
+        found = conn.execute("SELECT id FROM messages WHERE id = ? AND room_id = ?", (reply_to_id, room_id)).fetchone()
+        if found:
+            valid_reply = int(found["id"])
     cur = conn.execute(
         """
         INSERT INTO messages
-            (room_id, sender_id, sender_name, sender_kind, content, status, error_text, attachments_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (room_id, sender_id, sender_name, sender_kind, content, status, error_text, attachments_json, reply_to_id, muse_session_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (room_id, sender_id, sender_name[:64], sender_kind, content, status, error_text[:400], att_json, now),
+        (room_id, sender_id, sender_name[:64], sender_kind, content, status, error_text[:400], att_json, valid_reply, str(muse_session_id or ""), now),
     )
     conn.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (now, room_id))
     return get_message(conn, int(cur.lastrowid or 0)) or {}
@@ -677,13 +886,41 @@ def update_message(
     return get_message(conn, msg_id)
 
 
+def toggle_message_reaction(
+    conn: sqlite3.Connection,
+    room_id: str,
+    msg_id: int,
+    emoji: str,
+    actor: str = "user",
+) -> dict | None:
+    clean = (emoji or "").strip()
+    if not clean or len(clean) > 16:
+        raise ValueError("Emoticon tidak valid.")
+    row = conn.execute("SELECT * FROM messages WHERE id = ? AND room_id = ?", (msg_id, room_id)).fetchone()
+    if not row:
+        return None
+    reactions = _loads_reactions(row["reactions_json"])
+    actors = list(reactions.get(clean, []))
+    if actor in actors:
+        actors.remove(actor)
+    else:
+        actors.append(actor)
+    if actors:
+        reactions[clean] = actors
+    else:
+        reactions.pop(clean, None)
+    conn.execute(
+        "UPDATE messages SET reactions_json = ? WHERE id = ?",
+        (json.dumps(reactions, ensure_ascii=False), msg_id),
+    )
+    return get_message(conn, msg_id)
+
+
 def get_message(conn: sqlite3.Connection, msg_id: int) -> dict | None:
     row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
     if not row:
         return None
-    d = dict(row)
-    d["attachments"] = _loads_attachments(d.get("attachments_json"))
-    return d
+    return _hydrate_messages(conn, [row])[0]
 
 
 def list_messages(conn: sqlite3.Connection, room_id: str, limit: int = 80, after_id: int | None = None) -> list[dict]:
@@ -697,12 +934,7 @@ def list_messages(conn: sqlite3.Connection, room_id: str, limit: int = 80, after
             "SELECT * FROM (SELECT * FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
             (room_id, min(max(limit, 1), 300)),
         ).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        d["attachments"] = _loads_attachments(d.get("attachments_json"))
-        out.append(d)
-    return out
+    return _hydrate_messages(conn, rows)
 
 
 def add_attachment(conn: sqlite3.Connection, room_id: str, meta: dict) -> dict:
@@ -979,7 +1211,7 @@ def record_usage(conn, account_id, room_id, prompt_chars, reply_chars, ok=True):
 def usage_summary(conn) -> list[dict]:
     """Per-account estimated tokens: today / 7d / 30d / total + replies."""
     accounts = conn.execute(
-        "SELECT id, name, status, referral_code, referral_uses_left, referral_reward, referral_updated_at "
+        "SELECT id, name, status, linked_email, referral_code, referral_uses_left, referral_reward, referral_updated_at "
         "FROM accounts WHERE kind = 'muse' ORDER BY name"
     ).fetchall()
     out = []
@@ -989,6 +1221,7 @@ def usage_summary(conn) -> list[dict]:
             "account_id": acct["id"],
             "name": acct["name"],
             "status": acct["status"],
+            "linked_email": acct["linked_email"] or "",
             "referral_code": acct["referral_code"] or "",
             "referral_uses_left": acct["referral_uses_left"],
             "referral_reward": acct["referral_reward"] or "",
@@ -1035,32 +1268,81 @@ def save_quota_snapshot(conn, account_id, report):
     )
 
 
+_QUOTA_EMPTY_TOKENS = frozenset({
+    "", "-", "—", "n/a", "na", "none", "null", "not provided", "unknown",
+    "tidak ada", "tidak tersedia", "belum ada",
+})
+_QUOTA_B_RE = re.compile(r"^([\d]+(?:[.,]\d+)?)\s*(?:b|bn|billion|miliar|mlr)(?:\s+tokens?)?$", re.I)
+_QUOTA_ID_M_RE = re.compile(r"^([\d]+(?:[.,]\d+)?)\s+m(?:\s+tokens?)?$", re.I)
+_QUOTA_MILLION_RE = re.compile(r"^([\d]+(?:[.,]\d+)?)\s*(?:jt|juta|million)(?:\s+tokens?)?$", re.I)
+
+
+def _clean_quota_val(raw: str) -> str | None:
+    val = (raw or "").strip().strip("*` ")
+    return None if val.lower() in _QUOTA_EMPTY_TOKENS else val
+
+
+def _normalize_plan(raw: str) -> str | None:
+    val = _clean_quota_val(raw)
+    if not val:
+        return None
+    low = val.lower()
+    if "no subscription" in low or "does not have a subscription" in low:
+        return "Free"
+    return val
+
+
+def _fmt_num_token(raw_num: str) -> str:
+    return raw_num.replace(",", ".")
+
+
+def _normalize_additional_left(raw: str) -> tuple[str | None, str | None]:
+    """Normalize Muse additional token strings, fixing Indonesian 'M' (Miliar) vs English 'M' (Million).
+
+    Muse's Indonesian subscription-status output reports e.g. 'sisa 7 M token' meaning 7 Miliar (7B),
+    NOT 7 Million. Returns (display_label, short_label).
+    """
+    val = _clean_quota_val(raw)
+    if not val:
+        return None, None
+    # Strip trailing parenthetical duplicate like "1B (1 Miliar)" if re-parsed.
+    base = re.sub(r"\s*\([^)]*\)\s*$", "", val).strip()
+    m_b = _QUOTA_B_RE.match(base) or _QUOTA_ID_M_RE.match(base)
+    if m_b:
+        n = _fmt_num_token(m_b.group(1))
+        return f"{n}B", f"{n}B ({n} Miliar)"
+    m_mil = _QUOTA_MILLION_RE.match(base)
+    if m_mil:
+        n = _fmt_num_token(m_mil.group(1))
+        return f"{n}M", f"{n}M ({n} Juta)"
+    return val, val
+
+
 def parse_quota_report(report: str) -> dict:
-    """Parse the structured quota report into plan/weekly/additional fields."""
-    fields = {}
+    """Parse the structured quota report into normalized plan/weekly/additional fields."""
+    fields: dict[str, str] = {}
     for line in (report or "").splitlines():
         if ":" in line:
             key, _, val = line.partition(":")
-            fields[key.strip().upper()] = val.strip()
+            fields[key.strip().strip("*` ").upper()] = val.strip()
 
-    def pct(key):
+    def pct(key: str) -> float | None:
         raw = fields.get(key, "").rstrip("%").strip()
         try:
             return max(0.0, min(100.0, float(raw)))
         except ValueError:
             return None
 
-    def clean(key):
-        val = fields.get(key, "")
-        return val if val and val != "-" else None
-
+    add_short, add_label = _normalize_additional_left(fields.get("ADDITIONAL_LEFT", ""))
     return {
-        "plan": clean("PLAN"),
+        "plan": _normalize_plan(fields.get("PLAN", "")),
         "weekly_used_pct": pct("WEEKLY_USED_PCT"),
-        "weekly_reset": clean("WEEKLY_RESET"),
+        "weekly_reset": _clean_quota_val(fields.get("WEEKLY_RESET", "")),
         "additional_used_pct": pct("ADDITIONAL_USED_PCT"),
-        "additional_left": clean("ADDITIONAL_LEFT"),
-        "additional_expiry": clean("ADDITIONAL_EXPIRY"),
+        "additional_left": add_short,
+        "additional_left_label": add_label,
+        "additional_left_short": add_short,
+        "additional_expiry": _clean_quota_val(fields.get("ADDITIONAL_EXPIRY", "")),
     }
 
 
@@ -1129,6 +1411,20 @@ def set_avatar_image(conn: sqlite3.Connection, account_id: str, data_url: str) -
                         (data_url, now_iso(), account_id)).rowcount > 0
 
 
+def set_avatar_videos(conn: sqlite3.Connection, account_id: str, videos: dict[str, str]) -> bool:
+    return conn.execute(
+        "UPDATE accounts SET avatar_videos_json = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(videos or {}, ensure_ascii=False), now_iso(), account_id),
+    ).rowcount > 0
+
+
+def set_invite_redeemed(conn: sqlite3.Connection, account_id: str, redeemed: bool) -> bool:
+    return conn.execute(
+        "UPDATE accounts SET has_redeemed_invite = ?, updated_at = ? WHERE id = ?",
+        (1 if redeemed else 0, now_iso(), account_id),
+    ).rowcount > 0
+
+
 def set_account_referral(
     conn: sqlite3.Connection,
     account_id: str,
@@ -1136,6 +1432,7 @@ def set_account_referral(
     code: str = "",
     uses_left: int | None = None,
     reward: str = "",
+    has_redeemed: bool | None = None,
 ) -> dict | None:
     """Persist validated referral/invite metadata for an account (empty code clears)."""
     clean_code = (code or "").strip()[:32]
@@ -1145,6 +1442,9 @@ def set_account_referral(
         "reward": (reward or "").strip()[:200] if clean_code else "",
         "updated_at": now_iso() if clean_code else "",
     }
+    if has_redeemed is not None:
+        payload["has_redeemed_invite"] = 1 if has_redeemed else 0
+        conn.execute("UPDATE accounts SET has_redeemed_invite = ? WHERE id = ?", (payload["has_redeemed_invite"], account_id))
     cur = conn.execute(
         "UPDATE accounts SET referral_code = ?, referral_uses_left = ?, referral_reward = ?, "
         "referral_updated_at = ?, updated_at = ? WHERE id = ?",
@@ -1199,6 +1499,29 @@ def apply_skill_template(conn: sqlite3.Connection, account_id: str, template: di
     return conn.execute(
         "UPDATE accounts SET desk_role = ?, role_prompt = ?, updated_at = ? WHERE id = ?",
         (template["desk_role"][:48], template["role_prompt"][:3000], now_iso(), account_id),
+    ).rowcount > 0
+
+
+def update_account_role(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    desk_role: str,
+    role_prompt: str,
+    org_role: str | None = None,
+) -> bool:
+    """Update role metadata without touching encrypted cookies or proxy secrets."""
+    clean_desk = (desk_role or "Agen Muse").strip()[:48] or "Agen Muse"
+    clean_prompt = (role_prompt or "").strip()[:3000]
+    if org_role is not None:
+        role = org_role if org_role in ("mandor", "karyawan") else "karyawan"
+        return conn.execute(
+            "UPDATE accounts SET desk_role = ?, role_prompt = ?, org_role = ?, updated_at = ? WHERE id = ?",
+            (clean_desk, clean_prompt, role, now_iso(), account_id),
+        ).rowcount > 0
+    return conn.execute(
+        "UPDATE accounts SET desk_role = ?, role_prompt = ?, updated_at = ? WHERE id = ?",
+        (clean_desk, clean_prompt, now_iso(), account_id),
     ).rowcount > 0
 
 
@@ -1471,6 +1794,7 @@ def get_proxy(conn, proxy_id):
 
 
 def delete_proxy(conn, proxy_id):
+    conn.execute("DELETE FROM circuit_breakers WHERE scope = 'proxy' AND target_id = ?", (proxy_id,))
     cur = conn.execute("DELETE FROM proxy_pool WHERE id=?", (proxy_id,))
     return cur.rowcount > 0
 

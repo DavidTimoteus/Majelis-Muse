@@ -26,6 +26,8 @@ from app.keepalive import SessionKeepalive
 from app.muse_cookies import CookieParseError, mask_cookies, parse_cookies
 from app.muse_login import BrowserLoginError, BrowserLoginManager
 from app.proxy_utils import is_masked_proxy, mask_proxy_url, normalize_proxy_url
+from app.routes_workspace import bind_hub_getter
+from app.routes_muse_power import bind_power_hub
 from app.routes_workspace import bind_hub_getter, bind_wg_bridge, reload_wg_from_db
 from app.scheduler import DiscussionScheduler, ScheduleError, compute_next_run
 from app.security import StudioSecurityMiddleware
@@ -70,6 +72,7 @@ def service_worker() -> FileResponse:
                         headers={"Service-Worker-Allowed": "/"})
 bind_wg_bridge(lambda: WG_BRIDGE)
 app.include_router(bind_hub_getter(lambda: HUB))
+app.include_router(bind_power_hub(lambda: HUB))
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +87,7 @@ class MuseAccountIn(BaseModel):
     role_prompt: str = Field(default="", max_length=3000)
     avatar_style: Literal["cat", "fox", "owl", "bot", "bear", "bunny", "panda", "dog", "frog", "dragon"] = "cat"
     proxy_url: str = Field(default="", max_length=300)
+    linked_email: str | None = Field(default=None, max_length=160)
     secret: str | None = Field(default=None, max_length=60_000)
     enabled: bool = True
 
@@ -104,11 +108,13 @@ class RoomUpdateIn(BaseModel):
     synthesizer_id: str | None = Field(default=None, max_length=64)
     majelis_budget: int | None = Field(default=None, ge=0, le=100)
     auto_allow: bool | None = None
+    member_roles: dict[str, dict[str, str]] | None = None
 
 
 class MessageIn(BaseModel):
     text: str = Field(min_length=1, max_length=12_000)
     attachments: list[dict] = Field(default_factory=list, max_length=10)
+    reply_to_id: int | None = None
 
 
 class LoginStartIn(BaseModel):
@@ -203,6 +209,89 @@ async def sse_events(request: Request) -> StreamingResponse:
 # ---------------------------------------------------------------------------
 
 
+class BatchAccountImportIn(BaseModel):
+    lines: str = Field(min_length=1, max_length=250_000)
+    org_role: Literal["karyawan", "mandor"] = "karyawan"
+    desk_role: str = Field(default="Agen Muse", max_length=48)
+    proxy_url: str = Field(default="", max_length=300)
+    skill_template_id: int | None = None
+    default_avatar: Literal["cat", "fox", "owl", "bot", "bear", "bunny", "panda", "dog", "frog", "dragon"] = "cat"
+
+
+def _parse_batch_line(raw: str, idx: int) -> tuple[str, str, str]:
+    text = raw.strip()
+    if "|" in text:
+        parts = [p.strip() for p in text.split("|", 2)]
+        clean_label = parts[0][:48] or f"Muse-Batch-{idx}"
+        cookie_part = parts[1] if len(parts) > 1 else ""
+        email_part = parts[2][:160] if len(parts) > 2 else ""
+        return clean_label, cookie_part, email_part
+    return f"Muse-Batch-{idx}", text, ""
+
+
+def _import_one_batch_account(
+    conn, label: str, raw_cookie: str, linked_email: str, payload: BatchAccountImportIn, norm_proxy: str, skill_role: str, skill_prompt: str
+) -> dict:
+    try:
+        cookie = parse_cookies(raw_cookie)
+    except CookieParseError as exc:
+        return {"ok": False, "label": label, "error": str(exc)}
+    aid = f"muse-{uuid.uuid4().hex[:12]}"
+    ciphertext = HUB.secrets.encrypt(cookie, f"acct:{aid}".encode("utf-8"))
+    enc_proxy = HUB.secrets.encrypt(norm_proxy, f"acct-proxy:{aid}".encode("utf-8")) if norm_proxy else None
+    stored_proxy = mask_proxy_url(norm_proxy) if norm_proxy else ""
+    try:
+        saved_id = db.upsert_account(
+            conn,
+            account_id=aid,
+            name=label,
+            ciphertext=ciphertext,
+            desk_role=skill_role or payload.desk_role,
+            role_prompt=skill_prompt,
+            avatar_style=payload.default_avatar,
+            proxy_url=stored_proxy,
+            encrypted_proxy=enc_proxy,
+            hint=mask_cookies(cookie),
+            enabled=True,
+            linked_email=linked_email or None,
+        )
+        db.set_org_role(conn, saved_id, payload.org_role)
+    except sqlite3.IntegrityError:
+        return {"ok": False, "label": label, "error": "Nama agen sudah ada."}
+    return {"ok": True, "label": label, "id": saved_id}
+
+
+@app.post("/api/accounts/batch-import")
+async def batch_import_accounts(payload: BatchAccountImportIn) -> dict:
+    """Import up to 20 muse.ai accounts (`label | cookie` or raw cookie per line)."""
+    norm_proxy = _validate_proxy((payload.proxy_url or "").strip())
+    raw_lines = [l for l in payload.lines.splitlines() if l.strip() and not l.strip().startswith("#")]
+    if not raw_lines:
+        raise HTTPException(status_code=422, detail="Tidak ada baris cookie untuk diimpor.")
+    if len(raw_lines) > 20:
+        raise HTTPException(status_code=422, detail="Maksimal 20 akun per batch impor.")
+    results: list[dict] = []
+    skill_role = ""
+    skill_prompt = ""
+    with db.get_db() as conn:
+        if payload.skill_template_id is not None:
+            tpl = conn.execute(
+                "SELECT desk_role, role_prompt FROM skill_templates WHERE id = ?",
+                (payload.skill_template_id,),
+            ).fetchone()
+            if tpl:
+                skill_role = str(tpl["desk_role"] or "")
+                skill_prompt = str(tpl["role_prompt"] or "")
+        for idx, line in enumerate(raw_lines, 1):
+            label, raw_cookie, email_part = _parse_batch_line(line, idx)
+            results.append(_import_one_batch_account(conn, label, raw_cookie, email_part, payload, norm_proxy, skill_role, skill_prompt))
+    imported = sum(1 for r in results if r.get("ok"))
+    if imported:
+        bus.publish("accounts.changed", {"batch_imported": imported})
+    log_event("account.batch_import", status="ok" if imported else "empty", count=imported)
+    return {"ok": True, "imported": imported, "total": len(results), "results": results}
+
+
 @app.get("/api/accounts")
 def get_accounts() -> dict:
     with db.get_db() as conn:
@@ -259,6 +348,7 @@ async def save_account(payload: MuseAccountIn) -> dict:
                 encrypted_proxy=enc_proxy,
                 hint=hint,
                 enabled=payload.enabled,
+                linked_email=payload.linked_email,
             )
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai.") from exc
@@ -355,6 +445,7 @@ async def muse_login_complete(payload: LoginCompleteIn) -> dict:
                 hint=mask_cookies(cookies),
                 enabled=True,
                 status="online",
+                linked_email=str(res.get("email") or "").strip() or None,
             )
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai.") from exc
@@ -404,6 +495,7 @@ def edit_room(room_id: str, payload: RoomUpdateIn) -> dict:
             conn, room_id, name=payload.name, auto_mode=payload.auto_mode, brief=payload.brief,
             member_ids=payload.member_ids, synthesizer_id=payload.synthesizer_id,
             majelis_budget=payload.majelis_budget, auto_allow=payload.auto_allow,
+            member_roles=payload.member_roles,
         ):
             raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
         room = db.get_room(conn, room_id)
@@ -432,7 +524,9 @@ def get_messages(room_id: str, limit: int = 80, after_id: int | None = None) -> 
 @app.post("/api/rooms/{room_id}/messages")
 async def send_message(room_id: str, payload: MessageIn) -> dict:
     try:
-        msg = HUB.submit_user_message(room_id, payload.text.strip(), payload.attachments)
+        msg = HUB.submit_user_message(
+            room_id, payload.text.strip(), payload.attachments, reply_to_id=payload.reply_to_id
+        )
     except QueueFullError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except ValueError as exc:
@@ -489,8 +583,37 @@ def delete_attachment(room_id: str, att_id: str) -> dict:
     return {"ok": True}
 
 
+_INLINE_SAFE_TYPES = ("image/", "video/", "audio/")
+_INLINE_DOC_MIMES = frozenset({"application/pdf", "text/markdown", "text/plain", "text/csv", "application/json"})
+_TEXT_PREVIEW_EXTS = frozenset({".md", ".txt", ".csv", ".json", ".log", ".yaml", ".yml", ".xml", ".py", ".js", ".css", ".sql"})
+_MAX_TEXT_PREVIEW_BYTES = 512 * 1024
+
+
+_MEDIA_EXT_KIND = {
+    ".md": "markdown",
+    ".pdf": "pdf",
+    **{e: "text" for e in _TEXT_PREVIEW_EXTS if e != ".md"},
+}
+
+
+def _attachment_media_info(att: dict) -> tuple[str, str]:
+    mime = str(att.get("mime_type") or "").split(";")[0].strip().lower()
+    ext = Path(str(att.get("filename") or "")).suffix.lower()
+    kind = _MEDIA_EXT_KIND.get(ext)
+    if kind == "markdown":
+        return "text/markdown; charset=utf-8", "markdown"
+    if kind == "text":
+        return mime or "text/plain; charset=utf-8", "text"
+    prefix = mime.split("/", 1)[0]
+    if prefix in ("image", "video", "audio"):
+        return mime, prefix
+    if kind == "pdf" or mime == "application/pdf":
+        return "application/pdf", "pdf"
+    return mime or "application/octet-stream", "other"
+
+
 @app.get("/api/media/{att_id}")
-def serve_media(att_id: str) -> FileResponse:
+def serve_media(att_id: str, download: int = 0) -> FileResponse:
     with db.get_db() as conn:
         att = db.get_attachment(conn, att_id)
     if not att:
@@ -499,9 +622,46 @@ def serve_media(att_id: str) -> FileResponse:
         path = UPLOAD_STORE.resolve_path(att["storage_rel"])
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="File tidak ada di disk.") from exc
-    resp = FileResponse(path, media_type=att["mime_type"], filename=att["filename"])
+    mime = str(att["mime_type"] or "").split(";")[0].strip().lower()
+    is_inline = not download and (mime.startswith(_INLINE_SAFE_TYPES) or mime in _INLINE_DOC_MIMES)
+    resp = FileResponse(
+        path,
+        media_type=mime or "application/octet-stream",
+        filename=att["filename"],
+        content_disposition_type="inline" if is_inline else "attachment",
+    )
     resp.headers["Content-Security-Policy"] = "sandbox"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
     return resp
+
+
+@app.get("/api/media/{att_id}/preview")
+def preview_media(att_id: str) -> dict:
+    """Return safe text/markdown preview payload (capped at 512 KB) or media metadata."""
+    with db.get_db() as conn:
+        att = db.get_attachment(conn, att_id)
+    if not att:
+        raise HTTPException(status_code=404, detail="File tidak ditemukan.")
+    try:
+        path = UPLOAD_STORE.resolve_path(att["storage_rel"])
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="File tidak ada di disk.") from exc
+    mime, kind = _attachment_media_info(att)
+    base = {
+        "ok": True,
+        "id": att["id"],
+        "filename": att["filename"],
+        "mime_type": mime,
+        "size_bytes": int(att.get("size_bytes") or path.stat().st_size),
+        "kind": kind,
+        "url": f"/api/media/{att['id']}",
+    }
+    if kind in ("markdown", "text"):
+        raw = path.read_bytes()
+        truncated = len(raw) > _MAX_TEXT_PREVIEW_BYTES
+        content = raw[:_MAX_TEXT_PREVIEW_BYTES].decode("utf-8", "replace")
+        return {**base, "content": content, "truncated": truncated}
+    return {**base, "content": "", "truncated": False}
 
 
 @app.get("/api/schedules")

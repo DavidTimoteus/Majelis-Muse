@@ -255,6 +255,30 @@ def _probe_ipwho(rq: Any, proxies: dict[str, str] | None, proxy_url: str | None,
         return None, sanitize_error_text(str(exc))
 
 
+def _probe_cf_trace(rq: Any, proxies: dict[str, str] | None, proxy_url: str | None, timeout: float) -> tuple[dict[str, Any] | None, str]:
+    t0 = time.monotonic()
+    try:
+        r = rq.get("https://cloudflare.com/cdn-cgi/trace", impersonate="chrome", proxies=proxies, timeout=timeout)
+        latency = int((time.monotonic() - t0) * 1000)
+        if r.status_code != 200 or not getattr(r, "text", ""):
+            return None, f"cdn-cgi/trace HTTP {r.status_code}"
+        kv = dict(line.split("=", 1) for line in r.text.splitlines() if "=" in line)
+        ip = str(kv.get("ip") or "").strip()
+        if not ip:
+            return None, "cdn-cgi/trace tanpa IP"
+        cc = str(kv.get("loc") or "").strip().upper()
+        warp_on = str(kv.get("warp") or "").lower() in ("on", "plus")
+        isp_name = "Cloudflare WARP" if warp_on else ""
+        return {
+            "ok": True, "exit_ip": ip, "country": cc, "country_name": cc,
+            "isp": isp_name, "timezone": "", "latency_ms": latency,
+            "dns_mode": dns_mode_label(proxy_url), "source": "cloudflare-trace",
+            **classify_ip_risk(isp_name, cc),
+        }, ""
+    except Exception as exc:
+        return None, sanitize_error_text(str(exc))
+
+
 def probe_proxy_exit_ip(proxy_url: str | None, *, timeout: float = 12.0) -> dict[str, Any]:
     """Check actual Exit IP, country, ISP, timezone, and latency through a proxy (or direct)."""
     from curl_cffi import requests as rq
@@ -264,6 +288,11 @@ def probe_proxy_exit_ip(proxy_url: str | None, *, timeout: float = 12.0) -> dict
     res, last_err = _probe_ipwho(rq, proxies, proxy_url, timeout)
     if res is not None:
         return res
+    cf_res, cf_err = _probe_cf_trace(rq, proxies, proxy_url, timeout)
+    if cf_res is not None:
+        return cf_res
+    if cf_err:
+        last_err = cf_err
     try:
         t1 = time.monotonic()
         r = rq.get("https://api.ipify.org?format=json", impersonate="chrome", proxies=proxies, timeout=timeout)
@@ -280,6 +309,32 @@ def probe_proxy_exit_ip(proxy_url: str | None, *, timeout: float = 12.0) -> dict
         "latency_ms": int((time.monotonic() - t0) * 1000), "dns_mode": dns_mode_label(proxy_url),
         "error": last_err or "Tidak dapat mendeteksi Exit IP.",
     }
+
+
+def probe_muse_tls(proxy_url: str | None, *, timeout: float = 8.0) -> dict[str, Any]:
+    """Verify strict TLS (verify=True) and HTTP reachability directly to https://muse.ai."""
+    from curl_cffi import requests as rq
+
+    proxies = build_curl_proxies(proxy_url) if (proxy_url or "").strip() else None
+    t0 = time.monotonic()
+    try:
+        r = rq.get(
+            "https://muse.ai/robots.txt",
+            impersonate="chrome",
+            proxies=proxies,
+            verify=True,
+            timeout=timeout,
+        )
+        ms = int((time.monotonic() - t0) * 1000)
+        ok = r.status_code < 500
+        return {"ok": ok, "status": int(r.status_code), "latency_ms": ms, "error": "" if ok else f"HTTP {r.status_code}"}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": 0,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": sanitize_error_text(str(exc))[:160],
+        }
 
 
 def find_ip_collisions(ip_by_owner: dict[str, str], *, cap: int = SAME_IP_WARN_CAP) -> dict[str, Any]:

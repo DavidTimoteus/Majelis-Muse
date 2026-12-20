@@ -373,8 +373,9 @@ class BrowserLoginManager:
             raw = _extract_muse_cookies(await sess.context.cookies())
             if "hatch_sess=" in raw:
                 used_proxy = sess.proxy_url
+                used_email = sess.email
                 await self.cancel(session_id)
-                return {"done": True, "cookies": raw, "proxy_url": used_proxy}
+                return {"done": True, "cookies": raw, "proxy_url": used_proxy, "email": used_email}
             elapsed = time.monotonic() - start_wait
             if elapsed >= 2.5:
                 hint = await _page_hint(sess.page)

@@ -160,9 +160,146 @@ class ReferralAndShellV69Tests(unittest.TestCase):
         self.assertNotIn("proxyPanel", html[org_start:net_start])
         self.assertIn("proxyPanel", html[net_start:sec_start])
         self.assertIn("wgBridgeBox", html[net_start:sec_start])
-        for js_name in ("app.js", "mascots.js", "markdown.js", "usage.js", "views.js", "palette.js"):
+        for js_name in ("app.js", "mascots.js", "markdown.js", "usage.js", "views.js", "palette.js", "org.js", "motion.js", "voice.js", "icons.js"):
             src = (static / js_name).read_text(encoding="utf-8")
             self.assertNotIn("innerHTML", src, f"{js_name} must not use innerHTML")
+
+    def test_parse_real_hatch_invite_schema(self):
+        from app.muse_client import REFERRAL_CANDIDATE_PATHS, parse_referral_payload
+
+        self.assertEqual(REFERRAL_CANDIDATE_PATHS[0], "/api/hatch/invite")
+        payload = {
+            "invite_state": "ELIGIBLE",
+            "subtitle": "Invite a friend and you'll both get 1 billion Muse tokens when they redeem your code in Settings within 48 hours of joining. 30 uses left.",
+            "code": "7GRKEB",
+            "invite_link": "https://muse.ai/join",
+            "max_uses": 30,
+            "uses_remaining": 30,
+            "reward": None,
+        }
+        parsed = parse_referral_payload(payload)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["code"], "7GRKEB")
+        self.assertEqual(parsed["uses_left"], 30)
+        self.assertIn("1 billion Muse tokens", parsed["reward"])
+        self.assertEqual(parsed["invite_link"], "https://muse.ai/join")
+
+    def test_reply_once_recovers_from_missing_session_404(self):
+        import asyncio
+        from app.muse_client import MuseAccountClient, MuseError
+
+        calls = []
+
+        class _FakeGW:
+            vm_id = "vm-fake"
+
+            def call_json(self, method, *, query=None, body=None, path_params=None, timeout=60.0):
+                calls.append((method, query))
+                if method == "chat.history" and query and query.get("session_id") == "dead-sid":
+                    raise MuseError('Muse VM HTTP 404: {"ok":false,"error":{"code":"not_found","message":"session not found"}}')
+                if method == "session.start":
+                    return {"session_id": "fresh-sid-123"}
+                if method == "chat.history":
+                    return {"chat_events": [{"seq": 1, "event_name": "message.assistant", "content": "OK"}]}
+                return {}
+
+            def fire_json(self, method, *, body=None):
+                calls.append((method, body.get("session_id") if body else None))
+
+            def upload_file(self, *args, **kwargs):
+                pass
+
+            def close(self):
+                pass
+
+        async def _run():
+            c = MuseAccountClient("hatch_sess=qa", vm_id="vm-fake")
+            c._gw = _FakeGW()
+            c._last_used = 1e12
+            with patch.object(c, "_poll_history", return_value=("Pulih!", [])):
+                return await c._reply_once(
+                    "Halo", session_id="dead-sid", attachments=None, on_delta=None, cancel_event=None, timeout=5.0
+                )
+
+        res = asyncio.run(_run())
+        self.assertTrue(res.ok)
+        self.assertEqual(res.session_id, "fresh-sid-123")
+        self.assertEqual(res.text, "Pulih!")
+        self.assertIn(("session.start", None), calls)
+        self.assertIn(("chat.stream", "fresh-sid-123"), calls)
+
+    def test_linked_email_crud_and_api(self):
+        from fastapi.testclient import TestClient
+        from app import main
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            hub = MuseHub(td_path / "k.key", attachment_store=AttachmentStore(td_path / "up"))
+            with (
+                patch.object(db, "DB_FILE", td_path / "email.db"),
+                patch.object(main, "HUB", hub),
+                patch.object(main.KEEPALIVE, "start", lambda: None),
+                patch.object(main.SCHEDULER, "start", lambda: None),
+                patch.dict("os.environ", {"MAJELIS_ALLOW_NO_LOCK": "1"}),
+            ):
+                db.init_db()
+                with db.get_db() as conn:
+                    ct = hub.secrets.encrypt("hatch_sess=qa1", b"acct:e1")
+                    db.upsert_account(conn, account_id="e1", name="MailAgent", ciphertext=ct, linked_email="boss@example.com")
+                    # Re-upsert without linked_email preserves existing email
+                    db.upsert_account(conn, account_id="e1", name="MailAgent", ciphertext=ct)
+                    self.assertEqual(db.get_account(conn, "e1")["linked_email"], "boss@example.com")
+                    self.assertEqual(db.usage_summary(conn)[0]["linked_email"], "boss@example.com")
+
+                client = TestClient(main.app, base_url="http://127.0.0.1:8765", headers={"Origin": "http://127.0.0.1:8765"})
+                # Invalid email rejected
+                self.assertEqual(client.put("/api/accounts/e1/email", json={"email": "not-an-email"}).status_code, 422)
+                # Valid email updated
+                r = client.put("/api/accounts/e1/email", json={"email": "updated@muse.test"})
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json()["linked_email"], "updated@muse.test")
+                # Batch import 3rd pipe segment
+                br = client.post("/api/accounts/batch-import", json={"lines": "BatchMail | hatch_sess=abc123 | third@muse.test"})
+                self.assertEqual(br.status_code, 200)
+                self.assertEqual(br.json()["imported"], 1)
+                accts = client.get("/api/accounts").json()["accounts"]
+                by_name = {a["name"]: a for a in accts}
+                self.assertEqual(by_name["MailAgent"]["linked_email"], "updated@muse.test")
+                self.assertEqual(by_name["BatchMail"]["linked_email"], "third@muse.test")
+
+    def test_parse_quota_report_normalizes_indonesian_miliar(self):
+        # Indonesian Muse output: "1 M token" / "7 M token" means Miliar (Billion), NOT Million.
+        q1 = db.parse_quota_report(
+            "PLAN: No subscription\nWEEKLY_USED_PCT: 10%\nWEEKLY_RESET: Dec 22 at 8:44 PM WIB\n"
+            "ADDITIONAL_USED_PCT: 0%\nADDITIONAL_LEFT: 7 M token\nADDITIONAL_EXPIRY: Not provided"
+        )
+        self.assertEqual(q1["plan"], "Free")
+        self.assertEqual(q1["weekly_used_pct"], 10.0)
+        self.assertEqual(q1["additional_left"], "7B")
+        self.assertEqual(q1["additional_left_label"], "7B (7 Miliar)")
+        self.assertEqual(q1["additional_left_short"], "7B")
+        self.assertIsNone(q1["additional_expiry"])
+
+        q2 = db.parse_quota_report("PLAN: -\nADDITIONAL_LEFT: 1 M token\nADDITIONAL_USED_PCT: 0%")
+        self.assertIsNone(q2["plan"])
+        self.assertEqual(q2["additional_left"], "1B")
+        self.assertEqual(q2["additional_left_label"], "1B (1 Miliar)")
+        self.assertEqual(q2["additional_left_short"], "1B")
+
+        q3 = db.parse_quota_report("ADDITIONAL_LEFT: 2B")
+        self.assertEqual(q3["additional_left"], "2B")
+        self.assertEqual(q3["additional_left_label"], "2B (2 Miliar)")
+        self.assertEqual(q3["additional_left_short"], "2B")
+
+        q4 = db.parse_quota_report("ADDITIONAL_LEFT: 950 juta")
+        self.assertEqual(q4["additional_left"], "950M")
+        self.assertEqual(q4["additional_left_label"], "950M (950 Juta)")
+        self.assertEqual(q4["additional_left_short"], "950M")
+
+        # Re-parsing already normalized label is idempotent.
+        q5 = db.parse_quota_report("ADDITIONAL_LEFT: 7B (7 Miliar)")
+        self.assertEqual(q5["additional_left"], "7B")
+        self.assertEqual(q5["additional_left_label"], "7B (7 Miliar)")
 
 
 if __name__ == "__main__":

@@ -1,3 +1,5 @@
+import { createIcon } from "/static/icons.js";
+
 // Usage/quota panel + direct feature actions (v6.4 — visible everywhere, zero hidden-tab bugs).
 // Methods run with the MuseStudioApp instance as `this`. Strictly DOM nodes (no HTML strings).
 
@@ -21,7 +23,8 @@ function appendWeeklyQuota(app, container, q) {
 
 function appendAdditionalQuota(app, container, q) {
     if (q.additional_used_pct === null && !q.additional_left) return;
-    const left = q.additional_left ? ` (${q.additional_left} tersisa)` : "";
+    const dispLeft = q.additional_left_label || q.additional_left;
+    const left = dispLeft ? ` (${dispLeft} tersisa)` : "";
     const exp = q.additional_expiry ? ` · ${q.additional_expiry}` : "";
     container.append(
         app.el("small", "", `Tambahan · ${q.additional_used_pct ?? "-"}%${left}${exp}`),
@@ -121,6 +124,20 @@ async function runDirectFeature(app, account, action, label, box) {
     }
 }
 
+async function handleUsageSyncNotice(app, forceSync, data, list) {
+    const statusEl = document.getElementById("quotaSyncStatus");
+    if (forceSync && data.note) {
+        if (statusEl) { statusEl.hidden = false; statusEl.textContent = data.note; }
+        if (typeof app.toast === "function") app.toast(data.note, false);
+        if (typeof app.loadAccounts === "function") await app.loadAccounts();
+        return;
+    }
+    if (statusEl && list.length && list.some((a) => !a.quota_snapshot)) {
+        statusEl.hidden = false;
+        statusEl.textContent = "Kode referral disinkron langsung (0 token) via /api/hatch/invite. Untuk snapshot kuota resmi terbaru, klik 'Cek via Agent' pada akun (sesi VM otomatis dipulihkan jika 404).";
+    }
+}
+
 export function attachUsage(AppClass) {
     Object.assign(AppClass.prototype, {
         fmtTokens(n) {
@@ -135,7 +152,12 @@ export function attachUsage(AppClass) {
             info.style.width = "100%";
 
             const head = this.el("div", "row-between");
-            head.append(this.el("strong", "", a.name));
+            const nameWrap = this.el("div", "");
+            nameWrap.append(this.el("strong", "", a.name));
+            if (a.linked_email) {
+                nameWrap.append(this.el("small", "muted mono account-email-tag", a.linked_email));
+            }
+            head.append(nameWrap);
             const askBtn = this.el("button", "btn soft sm", "Cek via Agent");
             askBtn.type = "button";
             askBtn.title = `Minta ${a.name} melaporkan kuota resminya di chat 1-on-1`;
@@ -149,12 +171,12 @@ export function attachUsage(AppClass) {
                 `Hari ini ≈${this.fmtTokens(a.today.est_tokens)} · 7h ≈${this.fmtTokens(a.week.est_tokens)} · Total ≈${this.fmtTokens(a.total.est_tokens)} (${a.total.replies} balasan)`,
             ));
 
-            if (!compact && a.daily_14d && a.daily_14d.length) {
+            if (!compact && a.daily_14d && a.daily_14d.length >= 2) {
                 const max = Math.max(...a.daily_14d.map((d) => d.est_tokens), 1);
-                const bars = this.el("div", "row-gap");
+                const bars = this.el("div", "usage-spark-row");
                 for (const d of a.daily_14d) {
                     const bar = this.el("span", "usage-bar");
-                    bar.style.height = `${4 + Math.round(24 * d.est_tokens / max)}px`;
+                    bar.style.height = `${6 + Math.round(28 * d.est_tokens / max)}px`;
                     bar.title = `${d.date}: ≈${this.fmtTokens(d.est_tokens)}`;
                     bars.append(bar);
                 }
@@ -178,11 +200,17 @@ export function attachUsage(AppClass) {
 
         async loadUsage(forceSync = false) {
             try {
+                const statusEl = document.getElementById("quotaSyncStatus");
+                if (forceSync && statusEl) {
+                    statusEl.hidden = false;
+                    statusEl.textContent = "Menyinkronkan kode referral & mengecek kuota akun…";
+                }
                 const data = forceSync
                     ? await this.api("/api/usage/sync", { method: "POST" }).catch(() => this.api("/api/usage"))
                     : await this.api("/api/usage");
                 const list = data.accounts || [];
                 this.usageById = Object.fromEntries(list.map((a) => [a.id || a.account_id, a]));
+                await handleUsageSyncNotice(this, forceSync, data, list);
                 this.renderUsageInto("deskUsagePanel", list, true);
                 this.renderUsageInto("usagePanel", list, false);
                 this.renderSidebarAgents();
@@ -195,6 +223,23 @@ export function attachUsage(AppClass) {
                 return list;
             } catch {
                 return [];
+            }
+        },
+
+        async syncAllReferrals(btn = null) {
+            if (btn) btn.textContent = "Menyinkron…";
+            try {
+                const r = await this.api("/api/referrals/sync", { method: "POST" });
+                if (typeof this.loadAccounts === "function") await this.loadAccounts();
+                await this.loadUsage(false);
+                const msg = `Referral tersinkron: ${r.synced_referrals || 0} akun dari /api/hatch/invite (0 token).`;
+                const statusEl = document.getElementById("quotaSyncStatus");
+                if (statusEl) { statusEl.hidden = false; statusEl.textContent = msg; }
+                if (typeof this.toast === "function") this.toast(msg, false);
+            } catch (e) {
+                if (typeof this.toast === "function") this.toast(`Gagal sync referral: ${e.message}`, true);
+            } finally {
+                if (btn) btn.textContent = "Sync Referral";
             }
         },
 
@@ -211,7 +256,8 @@ export function attachUsage(AppClass) {
         renderFeatureBoxHeader(box, title) {
             const head = this.el("div", "agent-feature-head");
             head.append(this.el("strong", "", title));
-            const close = this.el("button", "msg-act-btn", "✕");
+            const close = this.el("button", "msg-act-btn");
+            close.append(createIcon("x", 12));
             close.type = "button";
             close.setAttribute("aria-label", "Tutup hasil");
             close.addEventListener("click", () => { box.hidden = true; });

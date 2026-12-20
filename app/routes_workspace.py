@@ -21,6 +21,7 @@ from app.events import bus
 from app.hub import FEATURE_PROMPTS, QueueFullError, format_room_markdown
 from app.security import (
     AUTH_KV_KEY,
+    LOCK_DISABLED_KV_KEY,
     COOKIE_NAME,
     SESSION_TTL_SECONDS,
     hash_password,
@@ -126,15 +127,21 @@ def auth_status(request: Request) -> dict:
 
 
 @router.post("/api/auth/setup")
-def auth_setup(payload: AuthPasswordIn, response: Response) -> dict:
+def auth_setup(payload: AuthPasswordIn, request: Request, response: Response) -> dict:
     pw = payload.password  # spaces are part of the password; never strip
     _login_failures.clear()
     with db.get_db() as conn:
         if not pw:
             import os
-            if os.environ.get("MAJELIS_ALLOW_NO_LOCK") != "1":
-                raise HTTPException(status_code=422, detail="Lock wajib; nonaktifkan hanya dengan MAJELIS_ALLOW_NO_LOCK=1.")
+            allow_env = os.environ.get("MAJELIS_ALLOW_NO_LOCK") == "1"
+            unlocked_owner = is_lock_enabled() and verify_session_cookie(request.cookies.get(COOKIE_NAME))
+            if not allow_env and not unlocked_owner:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Lock wajib saat setup awal; untuk mematikan, buka kunci studio dulu atau set MAJELIS_ALLOW_NO_LOCK=1.",
+                )
             db.kv_set(conn, AUTH_KV_KEY, "")
+            db.kv_set(conn, LOCK_DISABLED_KV_KEY, "1")
             invalidate_lock_cache()
             rotate_signing_secret()
             response.delete_cookie(COOKIE_NAME)
@@ -142,6 +149,7 @@ def auth_setup(payload: AuthPasswordIn, response: Response) -> dict:
         if len(pw) < 8:
             raise HTTPException(status_code=422, detail="Password minimal 8 karakter.")
         db.kv_set(conn, AUTH_KV_KEY, hash_password(pw))
+        db.kv_set(conn, LOCK_DISABLED_KV_KEY, "")
     invalidate_lock_cache()
     rotate_signing_secret()  # old sessions die when the password changes
     ttl = 30 * 24 * 3600 if payload.remember_device else SESSION_TTL_SECONDS
@@ -217,6 +225,97 @@ def export_room(room_id: str) -> PlainTextResponse:
         media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{safe_slug}.md"'},
     )
+
+
+class MessageReactionIn(BaseModel):
+    emoji: str = Field(min_length=1, max_length=16)
+
+
+class DirectSessionSelectIn(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
+
+
+@router.get("/api/rooms/{room_id}/sessions")
+async def list_room_sessions(room_id: str) -> dict:
+    assert _hub_getter is not None
+    try:
+        return await _hub_getter().list_direct_sessions(room_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan.") from exc
+    except Exception as exc:
+        from app.proxy_utils import sanitize_error_text
+        raise HTTPException(status_code=502, detail=sanitize_error_text(str(exc))[:240]) from exc
+
+
+@router.post("/api/rooms/{room_id}/sessions")
+async def create_room_session(room_id: str) -> dict:
+    assert _hub_getter is not None
+    try:
+        return await _hub_getter().create_direct_session(room_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        from app.proxy_utils import sanitize_error_text
+        raise HTTPException(status_code=502, detail=sanitize_error_text(str(exc))[:240]) from exc
+
+
+@router.post("/api/rooms/{room_id}/sessions/select")
+async def select_room_session(room_id: str, payload: DirectSessionSelectIn) -> dict:
+    assert _hub_getter is not None
+    try:
+        return await _hub_getter().select_direct_session(room_id, payload.session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        from app.proxy_utils import sanitize_error_text
+        raise HTTPException(status_code=502, detail=sanitize_error_text(str(exc))[:240]) from exc
+
+
+@router.get("/api/rooms/{room_id}/vm-media")
+async def serve_direct_vm_media(room_id: str, ref: str, download: int = 0) -> Response:
+    """Stream one safe media file directly from the 1-on-1 agent's Muse VM."""
+    import mimetypes as _mimetypes
+
+    assert _hub_getter is not None
+    try:
+        data, filename = await _hub_getter().fetch_direct_vm_media(room_id, ref)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        from app.proxy_utils import sanitize_error_text
+        raise HTTPException(status_code=502, detail=sanitize_error_text(str(exc))[:240]) from exc
+    mime = _mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    inline_ok = not download and (
+        mime.startswith(("image/", "video/", "audio/"))
+        or mime in ("application/pdf", "text/markdown", "text/plain", "text/csv", "application/json")
+    )
+    safe_fn = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in filename) or "media.bin"
+    disp = "inline" if inline_ok else "attachment"
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={
+            "Content-Disposition": f'{disp}; filename="{safe_fn}"',
+            "Content-Security-Policy": "sandbox",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=300",
+        },
+    )
+
+
+@router.post("/api/rooms/{room_id}/messages/{msg_id}/reactions")
+def toggle_room_message_reaction(room_id: str, msg_id: int, payload: MessageReactionIn) -> dict:
+    try:
+        with db.get_db() as conn:
+            updated = db.toggle_message_reaction(conn, room_id, msg_id, payload.emoji, actor="user")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="Pesan tidak ditemukan.")
+    bus.publish("message.updated", {"room_id": room_id, "message": updated})
+    return {"ok": True, "message": updated}
 
 
 @router.post("/api/rooms/{room_id}/messages/{msg_id}/retry")
@@ -387,11 +486,93 @@ async def run_account_feature(account_id: str, payload: FeatureIn) -> dict:
 
 @router.post("/api/usage/sync")
 async def sync_usage() -> dict:
-    """Direct automatic quota sync for every account; costs no agent tokens."""
+    """Direct automatic quota & referral sync for every account; costs no agent tokens."""
     assert _hub_getter is not None
-    synced = await _hub_getter().sync_all_usage()
+    hub = _hub_getter()
+    synced = await hub.sync_all_usage()
+    synced_refs = await hub.sync_all_referrals()
+    note = (
+        f"Referral tersinkron: {synced_refs} akun (0 token)."
+        + (" Endpoint kuota HTTP langsung tidak tersedia di muse.ai — gunakan 'Cek Kuota via Agent' untuk snapshot resmi." if synced == 0 else f" Kuota langsung: {synced} akun.")
+    )
     with db.get_db() as conn:
-        return {"ok": True, "synced": synced, "accounts": db.usage_summary(conn)}
+        return {"ok": True, "synced": synced, "synced_referrals": synced_refs, "note": note, "accounts": db.usage_summary(conn)}
+
+
+class AccountEmailIn(BaseModel):
+    email: str = Field(default="", max_length=160)
+
+
+@router.put("/api/accounts/{account_id}/email")
+def save_account_email_route(account_id: str, payload: AccountEmailIn) -> dict:
+    """Save or clear the linked login email/contact for a muse.ai account."""
+    clean = payload.email.strip()
+    if clean and ("@" not in clean or " " in clean):
+        raise HTTPException(status_code=422, detail="Format email tidak valid.")
+    with db.get_db() as conn:
+        saved = db.set_account_email(conn, account_id, clean)
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan.")
+    bus.publish("accounts.changed", {"account_id": account_id})
+    bus.publish("usage.changed", {"account_id": account_id})
+    return {"ok": True, "account_id": account_id, "linked_email": saved}
+
+
+@router.post("/api/referrals/sync")
+async def sync_all_referrals_route() -> dict:
+    """Direct /api/hatch/invite sync for every enabled account (0 tokens)."""
+    assert _hub_getter is not None
+    hub = _hub_getter()
+    synced_refs = await hub.sync_all_referrals()
+    with db.get_db() as conn:
+        return {"ok": True, "synced_referrals": synced_refs, "accounts": db.usage_summary(conn)}
+
+
+class VoiceSelectIn(BaseModel):
+    voice_id: str = Field(min_length=2, max_length=160)
+    voice_name: str = Field(default="", max_length=80)
+
+
+class VoiceSpeakIn(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    voice_id: str = Field(default="", max_length=160)
+
+
+@router.get("/api/accounts/{account_id}/voice")
+async def get_account_voice(account_id: str) -> dict:
+    """Active Muse voice and available voice library for Talk to Muse."""
+    assert _hub_getter is not None
+    try:
+        return {"ok": True, **(await _hub_getter().voice_info(account_id))}
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan") from None
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal memuat suara Muse: {exc}") from None
+
+
+@router.post("/api/accounts/{account_id}/voice")
+async def set_account_voice(account_id: str, payload: VoiceSelectIn) -> dict:
+    assert _hub_getter is not None
+    try:
+        res = await _hub_getter().set_voice(account_id, payload.voice_id, payload.voice_name)
+        return {"ok": True, "result": res}
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan") from None
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal mengganti suara Muse: {exc}") from None
+
+
+@router.post("/api/accounts/{account_id}/voice/speak")
+async def speak_account_voice(account_id: str, payload: VoiceSpeakIn) -> Response:
+    """Synthesize real Muse voice audio (audio/wav 24kHz mono) via VM gateway."""
+    assert _hub_getter is not None
+    try:
+        wav_bytes = await _hub_getter().speak_text(account_id, payload.text, voice_id=payload.voice_id)
+        return Response(content=wav_bytes, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan") from None
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal sintesis suara Muse: {exc}") from None
 
 
 @router.post("/api/accounts/{account_id}/direct/{action}")
@@ -421,6 +602,73 @@ class OrgRoleIn(BaseModel):
     org_role: str = Field(max_length=16)
 
 
+class AccountRoleIn(BaseModel):
+    desk_role: str = Field(default="Agen Muse", max_length=48)
+    role_prompt: str = Field(default="", max_length=3000)
+    org_role: str | None = Field(default=None, max_length=16)
+
+
+TEAM_PRESETS: list[dict] = [
+    {
+        "id": "konten",
+        "name": "Tim Konten",
+        "auto_mode": "relay",
+        "mode_label": "Estafet Relay",
+        "brief": "Estafet produksi konten: riset ide → naskah & hook → review visual & kualitas sebelum tayang.",
+        "suggested_roles": ["Researcher", "Video Editor", "Graphic Designer"],
+    },
+    {
+        "id": "audit",
+        "name": "Tim Audit & Riset",
+        "auto_mode": "majelis",
+        "mode_label": "Majelis 3 Fase",
+        "brief": "Musyawarah 3 fase: ajukan temuan berbasis bukti, kritik asumsi & celah, lalu sintesis keputusan final.",
+        "suggested_roles": ["Researcher", "AI Mandor"],
+    },
+    {
+        "id": "dev",
+        "name": "Tim Software",
+        "auto_mode": "relay",
+        "mode_label": "Estafet Relay",
+        "brief": "Alur rekayasa: bedah kode & desain → implementasi minimal & rapi → verifikasi tes dan risiko.",
+        "suggested_roles": ["Software Engineer", "Researcher"],
+    },
+    {
+        "id": "diskusi",
+        "name": "Brainstorming",
+        "auto_mode": "discuss",
+        "mode_label": "Diskusi 2x",
+        "brief": "Diskusi bebas 2 putaran antar agen untuk menggali sudut pandang, ide baru, dan opsi solusi konkret.",
+        "suggested_roles": ["Marketer", "Researcher"],
+    },
+]
+
+_ROLE_START = "<!-- MAJELIS-ROLE-START -->"
+_ROLE_END = "<!-- MAJELIS-ROLE-END -->"
+
+
+def _merge_role_into_agents_md(existing: str, account: dict) -> str:
+    """Idempotently embed or update the managed Majelis role block in AGENTS.md."""
+    org_label = "Mandor (koordinator & penyintesis)" if account.get("org_role") == "mandor" else "Karyawan (spesialis)"
+    desk = (account.get("desk_role") or "Agen Muse").strip()
+    prompt = (account.get("role_prompt") or "").strip() or "Fokus bekerja teliti sesuai arahan pemilik."
+    block = "\n".join([
+        _ROLE_START,
+        f"## Peran Aktif dari Majelis Studio ({account.get('name', 'Agen')})",
+        f"- **Level Organisasi**: {org_label}",
+        f"- **Jabatan**: {desk}",
+        f"- **Instruksi Peran**: {prompt}",
+        _ROLE_END,
+    ])
+    src = (existing or "").strip()
+    if _ROLE_START in src and _ROLE_END in src:
+        head, _, rest = src.partition(_ROLE_START)
+        _, _, tail = rest.partition(_ROLE_END)
+        parts = [p for p in (head.strip(), block, tail.strip()) if p]
+        return "\n\n".join(parts) + "\n"
+    return (f"{src}\n\n{block}\n" if src else f"{block}\n")
+
+
 class SkillTemplateIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     category: str = Field(default="umum", max_length=32)
@@ -439,6 +687,11 @@ def dashboard() -> dict:
         return db.dashboard_summary(conn)
 
 
+@router.get("/api/rooms/presets")
+def room_presets() -> dict:
+    return {"presets": TEAM_PRESETS}
+
+
 @router.post("/api/accounts/{account_id}/org-role")
 def set_org_role(account_id: str, payload: OrgRoleIn) -> dict:
     with db.get_db() as conn:
@@ -447,6 +700,54 @@ def set_org_role(account_id: str, payload: OrgRoleIn) -> dict:
         raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
     bus.publish("accounts.changed", {"account_id": account_id})
     return {"ok": True, "org_role": payload.org_role}
+
+
+@router.put("/api/accounts/{account_id}/role")
+def update_account_role_route(account_id: str, payload: AccountRoleIn) -> dict:
+    if payload.org_role is not None and payload.org_role not in ("mandor", "karyawan"):
+        raise HTTPException(status_code=422, detail="org_role harus 'mandor' atau 'karyawan'.")
+    with db.get_db() as conn:
+        ok = db.update_account_role(
+            conn,
+            account_id,
+            desk_role=payload.desk_role,
+            role_prompt=payload.role_prompt,
+            org_role=payload.org_role,
+        )
+        acct = db.get_account(conn, account_id) if ok else None
+    if not ok or not acct:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+    log_event("account.role_updated", account_id=account_id, status=acct.get("org_role") or "karyawan")
+    bus.publish("accounts.changed", {"account_id": account_id})
+    return {
+        "ok": True,
+        "account_id": account_id,
+        "org_role": acct.get("org_role") or "karyawan",
+        "desk_role": acct.get("desk_role") or "Agen Muse",
+        "role_prompt": acct.get("role_prompt") or "",
+    }
+
+
+@router.post("/api/accounts/{account_id}/role/sync-vm")
+async def sync_role_to_vm(account_id: str) -> dict:
+    assert _hub_getter is not None
+    with db.get_db() as conn:
+        acct = db.get_account(conn, account_id)
+    if not acct:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+    hub = _hub_getter()
+    try:
+        existing = await hub.read_vm_file(account_id, "AGENTS.md")
+    except Exception:
+        existing = ""
+    merged = _merge_role_into_agents_md(existing, acct)
+    try:
+        await hub.write_vm_file(account_id, "AGENTS.md", merged, append=False)
+    except Exception as exc:
+        from app.proxy_utils import sanitize_error_text
+        raise HTTPException(status_code=502, detail=f"Gagal menulis AGENTS.md ke VM: {sanitize_error_text(str(exc))[:200]}") from exc
+    log_event("account.role_synced_vm", account_id=account_id, status="ok")
+    return {"ok": True, "path": "AGENTS.md", "bytes": len(merged.encode("utf-8"))}
 
 
 class AutoAllowIn(BaseModel):
@@ -714,14 +1015,28 @@ def dev_info() -> dict:
 def account_creator_plan() -> dict:
     """Account Creator wizard plan. Signup itself stays with the owner:
     muse.ai registration needs a human email/OTP/captcha, so Majelis prepares
-    the slot, opens signup, then imports the cookie the owner pastes."""
-    return {"steps": [
-        {"step": 1, "title": "Buat slot akun", "detail": "Nama + peran mandor/karyawan + skill template"},
-        {"step": 2, "title": "Daftar di muse.ai", "detail": "Pemilik daftar sendiri (email/OTP/captcha manusia)",
-         "url": "https://muse.ai/"},
-        {"step": 3, "title": "Impor cookie", "detail": "Tempel cookie akun baru, Majelis mengenkripsi dan menguji koneksi"},
-        {"step": 4, "title": "Masuk ruang", "detail": "Tambahkan ke ruang grup, beri tugas pertama dari mandor"},
-    ]}
+    the slot, surfaces saved referral codes for the 48h bonus, and imports
+    cookies (single or batch) or runs owner-assisted OTP login."""
+    with db.get_db() as conn:
+        accounts = db.list_accounts(conn)
+        proxies = db.list_proxies(conn)
+        skills = db.list_skill_templates(conn)
+    saved_referrals = [
+        {"account_id": a["id"], "name": a["name"], "code": a["referral_code"], "uses_left": a.get("referral_uses_left")}
+        for a in accounts if a.get("referral_code")
+    ]
+    return {
+        "steps": [
+            {"step": 1, "title": "Buat slot akun", "detail": "Nama + peran mandor/karyawan + skill template + proxy"},
+            {"step": 2, "title": "Daftar di muse.ai", "detail": "Pemilik daftar sendiri (email/OTP/captcha manusia)",
+             "url": "https://muse.ai/"},
+            {"step": 3, "title": "Impor cookie", "detail": "Tempel 1 cookie, Batch (label | cookie), atau Email/OTP"},
+            {"step": 4, "title": "Masuk ruang", "detail": "Uji VM, masukkan ke ruang grup, dan cek kuota awal"},
+        ],
+        "saved_referrals": saved_referrals,
+        "proxy_count": len(proxies),
+        "skill_templates": [{"id": s["id"], "name": s["name"], "desk_role": s["desk_role"]} for s in skills],
+    }
 
 
 class DelegateContractIn(BaseModel):
@@ -985,6 +1300,26 @@ def save_manual_referral(account_id: str, payload: ReferralManualIn) -> dict:
     return {"ok": True, "referral": {**saved, "source": "manual"}}
 
 
+class ReferralRedeemIn(BaseModel):
+    code: str = Field(min_length=4, max_length=32)
+
+
+@router.post("/api/accounts/{account_id}/referral/redeem")
+async def redeem_account_referral(account_id: str, payload: ReferralRedeemIn) -> dict:
+    """Redeem a Muse invite code via POST /api/hatch/invite-code/redeem."""
+    assert _hub_getter is not None
+    try:
+        res = await _hub_getter().redeem_invite_code(account_id, payload.code)
+        return res
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        from app.proxy_utils import sanitize_error_text
+        raise HTTPException(status_code=502, detail=sanitize_error_text(str(exc))[:240]) from None
+
+
 @router.get("/api/accounts/{account_id}/referral/probe")
 async def probe_account_referral(account_id: str) -> dict:
     """Read-only HTTP status/content-type diagnostic for referral candidate endpoints (no secrets)."""
@@ -1047,12 +1382,34 @@ def proxies_add(payload: ProxyIn) -> dict:
     return {"ok": True, "id": pid}
 
 
+def _probe_pool_proxy_sync(url: str, *, include_ip: bool = True) -> dict:
+    from app.proxy_utils import probe_muse_tls, probe_proxy_exit_ip
+
+    tls = probe_muse_tls(url, timeout=8.0)
+    if not include_ip:
+        return {
+            "ok": bool(tls["ok"]),
+            "exit_ip": "",
+            "country": "",
+            "latency_ms": int(tls["latency_ms"]),
+            "muse_tls": tls,
+            "error": tls["error"],
+        }
+    res = probe_proxy_exit_ip(url, timeout=12.0)
+    res["muse_tls"] = tls
+    if not tls["ok"]:
+        res["ok"] = False
+        res["error"] = f"TLS muse.ai gagal: {tls['error'] or 'ditolak'}"
+    elif tls["latency_ms"] and not res.get("latency_ms"):
+        res["latency_ms"] = tls["latency_ms"]
+    return res
+
+
 @router.post("/api/proxies/{proxy_id}/test")
 async def proxies_test(proxy_id: str) -> dict:
-    """Probe Exit IP, country, ISP, and latency for a pool proxy before assigning."""
+    """Probe Exit IP, country, ISP, latency, and strict https://muse.ai TLS for a pool proxy."""
     import asyncio as _asyncio
 
-    from app.proxy_utils import probe_proxy_exit_ip
     assert _hub_getter is not None
     hub = _hub_getter()
     with db.get_db() as conn:
@@ -1061,8 +1418,8 @@ async def proxies_test(proxy_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Proxy tidak ditemukan")
     url = hub.secrets.decrypt(bytes(proxy["encrypted_url"]), f"proxy:{proxy['id']}".encode())
     res = await _asyncio.wait_for(
-        _asyncio.to_thread(probe_proxy_exit_ip, url, timeout=12.0),
-        timeout=16,
+        _asyncio.to_thread(_probe_pool_proxy_sync, url, include_ip=True),
+        timeout=24,
     )
     with db.get_db() as conn:
         db.set_proxy_health(
@@ -1076,6 +1433,70 @@ async def proxies_test(proxy_id: str) -> dict:
         collisions = _collect_ip_collisions(conn)
     res["collisions"] = collisions
     return res
+
+
+def _check_all_proxies_sync(hub, rows: list[dict]) -> list[dict]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _one(row: dict) -> dict:
+        pid = row["id"]
+        url = hub.secrets.decrypt(bytes(row["encrypted_url"]), f"proxy:{pid}".encode())
+        res = _probe_pool_proxy_sync(url, include_ip=False)
+        return {"id": pid, "label": row["label"], "assigned_account_id": row.get("assigned_account_id") or "", **res}
+
+    if not rows:
+        return []
+    with ThreadPoolExecutor(max_workers=min(10, len(rows))) as ex:
+        return list(ex.map(_one, rows))
+
+
+@router.post("/api/proxies/check-all")
+async def proxies_check_all() -> dict:
+    """Verify strict TLS to https://muse.ai across every proxy in the pool in parallel."""
+    import asyncio as _asyncio
+
+    assert _hub_getter is not None
+    hub = _hub_getter()
+    with db.get_db() as conn:
+        rows = conn.execute("SELECT id, label, region, encrypted_url, assigned_account_id, last_ip, last_country FROM proxy_pool").fetchall()
+        items = [dict(r) for r in rows]
+    results = await _asyncio.to_thread(_check_all_proxies_sync, hub, items)
+    by_id = {x["id"]: x for x in items}
+    ok_count = 0
+    with db.get_db() as conn:
+        for r in results:
+            if r["ok"]:
+                ok_count += 1
+            old = by_id.get(r["id"], {})
+            db.set_proxy_health(
+                conn,
+                r["id"],
+                ip=old.get("last_ip") or "",
+                country=old.get("last_country") or "",
+                latency_ms=r.get("latency_ms") or 0,
+                status="ok" if r["ok"] else "error",
+            )
+    return {"ok": True, "checked": len(results), "ok_count": ok_count, "failed_count": len(results) - ok_count, "results": results}
+
+
+@router.post("/api/proxies/prune-dead")
+async def proxies_prune_dead(payload: dict | None = None) -> dict:
+    """Delete pool proxies that failed muse.ai TLS verification (skips assigned proxies unless cleared)."""
+    check_first = bool((payload or {}).get("check_first", True))
+    if check_first:
+        await proxies_check_all()
+    removed_ids: list[str] = []
+    skipped_assigned: list[str] = []
+    with db.get_db() as conn:
+        dead = conn.execute("SELECT id, label, assigned_account_id FROM proxy_pool WHERE last_status = 'error'").fetchall()
+        for row in dead:
+            if row["assigned_account_id"]:
+                skipped_assigned.append(str(row["id"]))
+                continue
+            if db.delete_proxy(conn, row["id"]):
+                removed_ids.append(str(row["id"]))
+        kept = conn.execute("SELECT COUNT(*) FROM proxy_pool").fetchone()[0]
+    return {"ok": True, "removed": len(removed_ids), "removed_ids": removed_ids, "skipped_assigned": skipped_assigned, "kept": int(kept)}
 
 
 @router.delete("/api/proxies/{proxy_id}")
@@ -1176,3 +1597,151 @@ def wireguard_delete(tunnel_id: str) -> dict:
             db.delete_proxy(conn, deleted["proxy_id"])
     bridge_res = reload_wg_from_db()
     return {"ok": True, "bridge": bridge_res}
+
+
+# --- v8.8 Resilience (3-state Circuit Breaker, Proxy Auto-Failover) & Best-Quota Handoff ---
+
+
+class BreakerResetIn(BaseModel):
+    scope: str = Field(default="", max_length=16)
+    target_id: str = Field(default="", max_length=64)
+
+
+class HandoffIn(BaseModel):
+    target_account_id: str = Field(min_length=1, max_length=64)
+    instruction: str = Field(default="", max_length=2000)
+    summary_override: str = Field(default="", max_length=4000)
+    send_now: bool = True
+
+
+@router.get("/api/resilience/status")
+def resilience_status() -> dict:
+    from app import resilience
+
+    hub = _hub_getter() if _hub_getter else None
+    with db.get_db() as conn:
+        acct_b = resilience.list_breakers(conn, scope="account")
+        proxy_b = resilience.list_breakers(conn, scope="proxy")
+        standby = resilience.pick_best_standby_proxy(conn)
+    return {
+        "account_breakers": acct_b,
+        "proxy_breakers": proxy_b,
+        "warm_tunnels": len(hub._clients) if hub else 0,
+        "max_open_tunnels": getattr(hub, "max_open_tunnels", 10) if hub else 10,
+        "session_cache_count": len(getattr(hub, "_session_cache", {})) if hub else 0,
+        "standby_proxy": standby,
+    }
+
+
+@router.post("/api/resilience/breakers/reset")
+def reset_breaker_route(payload: BreakerResetIn) -> dict:
+    from app import resilience
+
+    with db.get_db() as conn:
+        resilience.ensure_schema(conn)
+        if payload.scope and payload.target_id:
+            resilience.record_success(conn, payload.scope, payload.target_id)
+        else:
+            conn.execute("DELETE FROM circuit_breakers")
+    bus.publish("accounts.changed", {})
+    return {"ok": True}
+
+
+@router.post("/api/accounts/{account_id}/proxy/auto-failover")
+async def account_proxy_auto_failover(account_id: str) -> dict:
+    assert _hub_getter is not None
+    try:
+        res = await _hub_getter().auto_failover_proxy(account_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan") from exc
+    if res.get("ok"):
+        log_event("proxy.auto_failover", account_id=account_id, status=res.get("new_proxy_label", "ok"))
+    return res
+
+
+@router.get("/api/accounts/{account_id}/handoff-candidates")
+def handoff_candidates(account_id: str, room_id: str = "") -> dict:
+    from app import resilience
+
+    with db.get_db() as conn:
+        if not db.get_account(conn, account_id):
+            raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+        candidates = resilience.rank_handoff_candidates(conn, account_id)
+        summary = ""
+        if room_id and db.get_room(conn, room_id):
+            msgs = db.list_messages(conn, room_id, limit=30)
+            summary = resilience.build_handoff_summary(msgs)
+    return {"candidates": candidates, "best": candidates[0] if candidates else None, "summary_preview": summary}
+
+
+@router.post("/api/rooms/{room_id}/handoff")
+def handoff_room(room_id: str, payload: HandoffIn) -> dict:
+    from app import resilience
+
+    assert _hub_getter is not None
+    with db.get_db() as conn:
+        room = db.get_room(conn, room_id)
+        if not room:
+            raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
+        target = db.get_account(conn, payload.target_account_id)
+        if not target:
+            raise HTTPException(status_code=404, detail="Akun tujuan tidak ditemukan.")
+        source_name = room["members"][0]["name"] if room.get("members") else room["name"]
+        summary = payload.summary_override.strip()
+        if not summary:
+            msgs = db.list_messages(conn, room_id, limit=30)
+            summary = resilience.build_handoff_summary(msgs)
+        target_room = db.find_direct_room(conn, target["id"])
+        if not target_room:
+            rid = db.create_room(conn, target["name"], "direct", [target["id"]], auto_mode="none")
+            target_room = db.get_room(conn, rid)
+    prompt = resilience.build_handoff_prompt(source_name, summary, payload.instruction)
+    msg_id = None
+    if payload.send_now and target_room:
+        try:
+            msg = _hub_getter().submit_user_message(target_room["id"], prompt)
+            msg_id = msg["id"]
+        except QueueFullError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+    log_event("room.handoff", room_id=room_id, account_id=target["id"], status="ok")
+    bus.publish("rooms.changed", {"room_id": target_room["id"]})
+    return {
+        "ok": True,
+        "target_room_id": target_room["id"],
+        "target_account_id": target["id"],
+        "target_name": target["name"],
+        "message_id": msg_id,
+    }
+
+
+# --- v9.0 SQLite Database Health, Online Backup & Safe Maintenance ---
+
+
+@router.get("/api/admin/db/health")
+def admin_db_health() -> dict:
+    from app import db_maintenance
+
+    with db.get_db() as conn:
+        return db_maintenance.verify_database(conn, db.DB_FILE)
+
+
+@router.post("/api/admin/db/backup")
+def admin_db_backup() -> dict:
+    from app import db_maintenance
+
+    try:
+        res = db_maintenance.create_online_backup(db.DB_FILE, label="manual", keep=10)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Backup DB gagal: {exc}") from exc
+    log_event("db.backup", status="ok")
+    return res
+
+
+@router.post("/api/admin/db/maintain")
+def admin_db_maintain() -> dict:
+    from app import db_maintenance
+
+    with db.get_db() as conn:
+        res = db_maintenance.run_maintenance(conn)
+    log_event("db.maintain", status="ok")
+    return {"ok": True, **res}

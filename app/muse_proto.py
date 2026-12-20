@@ -95,6 +95,7 @@ def get_proto_classes() -> dict[str, Any]:
             ("ApplicationRequest", "hatch.noise.ApplicationRequest"),
             ("ApplicationResponse", "hatch.noise.ApplicationResponse"),
             ("BodyChunk", "hatch.noise.BodyChunk"),
+            ("Reset", "hatch.noise.Reset"),
             ("ServiceFrame", "hatch.noise.ServiceFrame"),
             ("ServiceRequest", "hatch.noise.ServiceRequest"),
             ("ServiceResponse", "hatch.noise.ServiceResponse"),

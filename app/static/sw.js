@@ -1,9 +1,9 @@
 // Majelis Muse Studio service worker: cache the app shell only.
 // API/SSE/media always go to the network; never cache account data.
-const CACHE = "majelis-shell-v9";
-const SHELL = ["/", "/static/styles.css", "/static/app.js", "/static/markdown.js",
+const CACHE = "majelis-shell-v40";
+const SHELL = ["/", "/static/fonts.css", "/static/styles.css", "/static/app.js", "/static/icons.js", "/static/sessions.js", "/static/preview.js", "/static/roles.js", "/static/handoff.js", "/static/markdown.js",
   "/static/mascots.js", "/static/usage.js", "/static/views.js", "/static/palette.js",
-  "/static/manifest.webmanifest", "/static/icon.svg"];
+  "/static/org.js", "/static/motion.js", "/static/manifest.webmanifest", "/static/icon.svg"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

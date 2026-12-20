@@ -1,8 +1,56 @@
 // Safe DOM Markdown renderer for Majelis Muse Studio v5.0
 // Builds strictly DOM nodes via document.createElement and textContent.
 
+function safeExternalUrl(raw) {
+    const candidate = /^www\./i.test(raw) ? `https://${raw}` : raw;
+    try {
+        const u = new URL(candidate);
+        if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+        return u.href;
+    } catch {
+        return "";
+    }
+}
+
+function splitTrailingPunct(urlText) {
+    let url = urlText;
+    let tail = "";
+    while (url.length > 0) {
+        const ch = url[url.length - 1];
+        if (/[.,;:!?'"”’]/.test(ch)) {
+            tail = ch + tail;
+            url = url.slice(0, -1);
+            continue;
+        }
+        if (ch === ")" || ch === "]") {
+            const open = ch === ")" ? "(" : "[";
+            const opens = url.split(open).length - 1;
+            const closes = url.split(ch).length - 1;
+            if (closes > opens) {
+                tail = ch + tail;
+                url = url.slice(0, -1);
+                continue;
+            }
+        }
+        break;
+    }
+    return { url, tail };
+}
+
+function makeExternalAnchor(label, rawUrl) {
+    const href = safeExternalUrl(rawUrl);
+    if (!href) return document.createTextNode(label);
+    const a = document.createElement("a");
+    a.className = "md-link";
+    a.textContent = label;
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+}
+
 function appendInline(parent, text) {
-    const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g;
+    const tokenRe = /(`[^`]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>]+|www\.[^\s<>]+|\*\*[^*]+\*\*|\*[^*]+\*)/g;
     let last = 0;
     let m;
     while ((m = tokenRe.exec(text)) !== null) {
@@ -13,21 +61,21 @@ function appendInline(parent, text) {
             code.className = "md-inline-code mono";
             code.textContent = tok.slice(1, -1);
             parent.append(code);
-        } else if (tok.startsWith("**")) {
-            const strong = document.createElement("strong");
-            strong.textContent = tok.slice(2, -2);
-            parent.append(strong);
         } else if (tok.startsWith("[")) {
             const m2 = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
-            const a = document.createElement("a");
-            a.textContent = m2[1];
-            a.href = m2[2];
-            a.target = "_blank";
-            a.rel = "noopener noreferrer";
-            parent.append(a);
+            if (m2) parent.append(makeExternalAnchor(m2[1], m2[2]));
+            else parent.append(document.createTextNode(tok));
+        } else if (/^(?:https?:\/\/|www\.)/i.test(tok)) {
+            const { url, tail } = splitTrailingPunct(tok);
+            parent.append(makeExternalAnchor(url, url));
+            if (tail) parent.append(document.createTextNode(tail));
+        } else if (tok.startsWith("**")) {
+            const strong = document.createElement("strong");
+            appendInline(strong, tok.slice(2, -2));
+            parent.append(strong);
         } else {
             const em = document.createElement("em");
-            em.textContent = tok.slice(1, -1);
+            appendInline(em, tok.slice(1, -1));
             parent.append(em);
         }
         last = tokenRe.lastIndex;
@@ -147,7 +195,8 @@ function consumeParagraph(lines, start) {
 
 export function renderMarkdownDOM(rawText) {
     const frag = document.createDocumentFragment();
-    const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
+    const cleaned = String(rawText || "").replace(/\r\n/g, "\n").replace(/\[\[hatch_widget:[^\]]+\]\]/g, "").replace(/\n{3,}/g, "\n\n").trim();
+    const lines = cleaned.split("\n");
     let i = 0;
 
     while (i < lines.length) {

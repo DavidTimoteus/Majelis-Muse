@@ -233,7 +233,7 @@ class HubQueueTests(unittest.IsolatedAsyncioTestCase):
                 with db.get_db() as conn:
                     self.assertEqual(db.list_rooms(conn), [])
                     version = conn.execute("PRAGMA user_version").fetchone()[0]
-                self.assertEqual(version, 2)
+                self.assertGreaterEqual(version, 2)
                 db.init_db()  # second startup must not re-run destructive migration
 
 

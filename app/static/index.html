@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Majelis Muse Studio — Ruang Kerja Agen muse.ai</title>
+    <link rel="stylesheet" href="/static/fonts.css">
     <link rel="stylesheet" href="/static/styles.css">
     <link rel="manifest" href="/static/manifest.webmanifest">
     <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
@@ -13,13 +14,15 @@
 </head>
 <body>
 <div class="ambient-bg" aria-hidden="true"></div>
+<div class="grid-backdrop" aria-hidden="true"></div>
+<div class="grain-overlay" aria-hidden="true"></div>
 <div id="railBackdrop" class="drawer-backdrop" hidden></div>
 <div id="deskBackdrop" class="drawer-backdrop" hidden></div>
 
 <div class="studio-shell" data-active-view="chat">
     <!-- Primary Activity Rail (Desktop Left Edge — 1-click navigation) -->
     <nav class="activity-rail glass" aria-label="Navigasi Utama">
-        <div class="act-brand" aria-hidden="true" title="Majelis Muse Studio v6.10">M</div>
+        <div class="act-brand" aria-hidden="true" title="Majelis Muse Studio v7.2">M</div>
         <button class="act-btn active" type="button" data-view="chat" aria-current="page" title="Chat &amp; Ruang Kerja">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
             <span>Chat</span>
@@ -45,6 +48,11 @@
             <span>Aman</span>
         </button>
         <div class="act-spacer"></div>
+        <span id="studioClock" class="rail-clock mono" title="Waktu studio (WIB)">--:--</span>
+        <button id="openTalkRailBtn" class="act-btn act-talk-btn" type="button" title="Talk to Muse (Suara Langsung)" aria-label="Buka Talk to Muse">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/></svg>
+            <span>Talk</span>
+        </button>
         <button id="paletteBtn" class="act-btn" type="button" title="Cari Cepat (Ctrl+K)" aria-label="Buka pencarian cepat Ctrl+K">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <span class="mono">⌘K</span>
@@ -59,17 +67,15 @@
     <aside id="studioRail" class="rail glass" aria-label="Ruang dan Agen Muse">
         <header class="rail-head">
             <div class="brand">
-                <div class="brand-badge" aria-hidden="true">M</div>
                 <div>
-                    <strong>Majelis Muse</strong>
-                    <small class="mono">STUDIO v6.10</small>
+                    <strong>Ruang Kerja</strong>
                 </div>
             </div>
             <div class="rail-actions">
                 <button id="mobilePaletteBtn" class="icon-btn mobile-only" type="button" title="Cari Cepat" aria-label="Cari Cepat">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
                 </button>
-                <button id="sidebarCollapseBtn" class="icon-btn desktop-only" type="button" title="Ciutkan sidebar" aria-label="Ciutkan sidebar">⇤</button>
+                <button id="sidebarCollapseBtn" class="icon-btn desktop-only" type="button" title="Ciutkan sidebar" aria-label="Ciutkan sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="m16 15-3-3 3-3"/></svg></button>
             </div>
         </header>
 
@@ -80,17 +86,19 @@
         <div class="rail-section-row">
             <span class="rail-section-label">RUANG KERJA</span>
             <div class="rail-sec-acts">
-                <button id="diskusiBtn" class="text-action" type="button" title="Buka ruang diskusi khusus antar agent (Majelis 3 fase)">💬 Diskusi</button>
+                <button id="diskusiBtn" class="text-action icon-label-btn" type="button" title="Buka ruang diskusi khusus antar agent (Majelis 3 fase)"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Diskusi</span></button>
                 <button id="newRoomBtn" class="text-action primary-link" type="button" title="Buat Ruang Kerja Baru">+ Baru</button>
             </div>
         </div>
         <nav id="roomList" class="room-list" aria-label="Daftar Ruang Kerja"></nav>
 
-        <div class="rail-section-row">
-            <span class="rail-section-label">AGEN MUSE.AI</span>
-            <button id="openAgentsBtn" class="text-action" type="button">+ Kelola</button>
-        </div>
-        <div id="sidebarAgents" class="sidebar-agents"></div>
+        <details class="rail-agents-details">
+            <summary class="rail-section-row rail-agents-summary">
+                <span class="rail-section-label">AGEN MUSE.AI</span>
+                <button id="openAgentsBtn" class="text-action" type="button">+ Kelola</button>
+            </summary>
+            <div id="sidebarAgents" class="sidebar-agents"></div>
+        </details>
 
         <footer class="rail-foot">
             <button id="statusBtn" class="status-pill" type="button" aria-label="Status agen muse.ai dan pengaturan keamanan studio">
@@ -104,7 +112,7 @@
     <main class="stage">
         <!-- Empty Welcome Studio -->
         <section id="emptyState" class="empty-stage">
-            <button id="emptyMobileRailBtn" class="btn soft sm mobile-only empty-menu-btn" type="button" aria-label="Buka daftar ruang">☰ Ruang &amp; Agen</button>
+            <button id="emptyMobileRailBtn" class="btn soft sm mobile-only empty-menu-btn" type="button" aria-label="Buka daftar ruang"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg><span>Ruang &amp; Agen</span></button>
             <div class="welcome-glass glass">
                 <div id="welcomeMascots" class="welcome-mascots"></div>
                 <span class="pill-eyebrow mono">100% NATIVE MUSE.AI WORKSPACE</span>
@@ -121,7 +129,7 @@
         <section id="workspaceView" class="workspace-view" hidden>
             <header class="room-topbar glass">
                 <div class="room-topbar-left">
-                    <button id="sidebarExpandBtn" class="icon-btn expand-rail-btn desktop-only" type="button" aria-label="Buka sidebar" title="Buka sidebar">⇥</button>
+                    <button id="sidebarExpandBtn" class="icon-btn expand-rail-btn desktop-only" type="button" aria-label="Buka sidebar" title="Buka sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="m14 9 3 3-3 3"/></svg></button>
                     <button id="mobileRailBtn" class="icon-btn mobile-only" type="button" aria-label="Buka daftar ruang">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
                     </button>
@@ -132,7 +140,10 @@
                 </div>
                 <div class="room-topbar-right">
                     <span id="liveActivityPill" class="live-pill" hidden>Agen bekerja…</span>
-                    <button id="toggleDeskBtn" class="btn soft sm" type="button" aria-pressed="true">Meja Kerja</button>
+                    <button id="toggleSessionsBtn" class="btn soft sm mobile-only" type="button" hidden title="Main chat & Side chats Muse">Chats</button>
+                    <button id="roomHandoffBtn" class="btn soft sm" type="button" hidden title="Pindahkan konteks chat ke akun Muse terlonggar">Lanjut di Akun Lain</button>
+                    <button id="roomTalkBtn" class="btn soft sm" type="button" title="Bicara langsung dengan suara Muse"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></svg><span>Talk</span></button>
+                    <button id="toggleDeskBtn" class="btn soft sm" type="button" aria-pressed="false">Meja Kerja</button>
                     <div class="popover-wrap">
                         <button id="roomMoreBtn" class="icon-btn" type="button" title="Menu Ruang Kerja" aria-label="Menu Ruang Kerja" aria-haspopup="menu" aria-expanded="false">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
@@ -157,20 +168,37 @@
                 </div>
             </section>
 
-            <!-- Lower Split: Collaboration Stream + Collapsible Workspace Desk -->
+            <!-- Lower Split: 1-on-1 Session Sidebar + Collaboration Stream + Collapsible Workspace Desk -->
             <div class="workspace-body">
+                <aside id="sessionSidebar" class="session-sidebar" aria-label="Main chat dan Side chats Muse" hidden>
+                    <div class="session-search-row">
+                        <div class="session-search-wrap">
+                            <svg class="session-search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                            <input id="sessionSearchInput" type="search" placeholder="Search" aria-label="Cari side chat">
+                        </div>
+                        <button id="refreshSessionsBtn" class="icon-btn sm" type="button" title="Muat ulang daftar chat VM" aria-label="Muat ulang daftar chat VM"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></button>
+                        <button id="closeSessionsBtn" class="icon-btn sm mobile-only" type="button" aria-label="Tutup daftar chat"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+                    </div>
+                    <div id="mainChatSlot" class="main-chat-slot"></div>
+                    <div class="side-chats-head">
+                        <span>Side chats</span>
+                        <button id="newSideChatBtn" class="icon-btn sm" type="button" title="Buat side chat baru" aria-label="Buat side chat baru"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg></button>
+                    </div>
+                    <div id="sessionList" class="session-list" role="navigation" aria-label="Daftar side chats"></div>
+                </aside>
                 <section class="collab-col glass">
                     <div id="messageList" class="messages" role="log" aria-live="polite"></div>
 
                     <form id="composer" class="composer">
                         <div id="mentionMenu" class="mention-menu glass" hidden></div>
+                        <div id="replyTray" class="reply-tray" hidden></div>
                         <div id="attachTray" class="attach-tray" hidden></div>
                         <div class="composer-box">
                             <input id="fileInput" type="file" multiple hidden>
                             <button id="attachBtn" class="icon-btn" type="button" title="Lampirkan gambar / dokumen ke VM Muse" aria-label="Lampirkan file">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                             </button>
-                            <textarea id="composerInput" rows="1" maxlength="12000" placeholder="Beri arahan ke ruang kerja… (@nama untuk panggil agen, Enter kirim)"></textarea>
+                            <textarea id="composerInput" rows="1" maxlength="12000" placeholder="Tulis arahan…"></textarea>
                             <button id="stopBtn" class="icon-btn danger" type="button" title="Hentikan giliran" aria-label="Hentikan giliran" hidden>
                                 <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
                             </button>
@@ -193,11 +221,11 @@
                     </form>
                 </section>
 
-                <!-- Collapsible Workspace Desk (Brief, Kuota, Artefak, File) -->
-                <aside id="workspaceDesk" class="desk-panel glass" aria-label="Meja Workspace">
+                <!-- Collapsible Workspace Desk (Brief, Kuota, Artefak, File) — closed by default for calm chat focus -->
+                <aside id="workspaceDesk" class="desk-panel glass" aria-label="Meja Workspace" hidden>
                     <div class="desk-sheet-head">
                         <strong>Meja Kerja</strong>
-                        <button id="closeDeskBtn" class="icon-btn" type="button" aria-label="Tutup Meja Kerja">✕</button>
+                        <button id="closeDeskBtn" class="icon-btn" type="button" aria-label="Tutup Meja Kerja"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
                     </div>
                     <div class="desk-tabs" role="tablist">
                         <button type="button" class="desk-tab active" data-desk-tab="deskWork" role="tab" aria-selected="true">Brief</button>
@@ -313,10 +341,12 @@
                     </div>
                     <div class="page-head-acts">
                         <button id="refreshUsageBtn" class="btn soft sm" type="button">Muat Ulang</button>
-                        <button id="syncAllUsageBtn" class="btn primary sm" type="button">Coba Sync Semua</button>
+                        <button id="syncAllReferralsBtn" class="btn soft sm" type="button">Sync Referral</button>
+                        <button id="syncAllUsageBtn" class="btn primary sm btn-magnetic" type="button">Sync Semua</button>
                     </div>
                 </header>
                 <div id="quotaSummaryStrip" class="kpi-strip"></div>
+                <div id="quotaSyncStatus" class="sync-notice" hidden></div>
                 <div class="page-split-2">
                     <div>
                         <h3 class="sub-heading">Token &amp; Kuota per Akun</h3>
@@ -342,22 +372,22 @@
                     <div class="org-toolbar-group">
                         <span class="org-group-label mono">OPERASIONAL</span>
                         <div class="row-gap">
-                            <button id="dashboardBtn" class="btn soft sm" type="button">Dashboard</button>
-                            <button id="coordinationBtn" class="btn soft sm" type="button">Ruang Koordinasi</button>
-                            <button id="employeesBtn" class="btn soft sm" type="button">Karyawan</button>
-                            <button id="skillCenterBtn" class="btn soft sm" type="button">Skill Center</button>
+                            <button id="dashboardBtn" class="btn soft sm" data-org-tab="dashboard" type="button" aria-pressed="false">Dashboard</button>
+                            <button id="coordinationBtn" class="btn soft sm" data-org-tab="coordination" type="button" aria-pressed="false">Ruang Koordinasi</button>
+                            <button id="employeesBtn" class="btn soft sm" data-org-tab="employees" type="button" aria-pressed="false">Karyawan</button>
+                            <button id="skillCenterBtn" class="btn soft sm" data-org-tab="skills" type="button" aria-pressed="false">Skill Center</button>
                         </div>
                     </div>
                     <div class="org-toolbar-group">
                         <span class="org-group-label mono">ADMINISTRASI</span>
                         <div class="row-gap">
-                            <button id="approvalsBtn" class="btn soft sm" type="button">Approval</button>
-                            <button id="accountCreatorBtn" class="btn soft sm" type="button">Buat Akun</button>
-                            <button id="devToolsBtn" class="btn soft sm" type="button">Dev Tools</button>
+                            <button id="approvalsBtn" class="btn soft sm" data-org-tab="approvals" type="button" aria-pressed="false">Approval</button>
+                            <button id="accountCreatorBtn" class="btn soft sm" data-org-tab="creator" type="button" aria-pressed="false">Buat Akun</button>
+                            <button id="devToolsBtn" class="btn soft sm" data-org-tab="devtools" type="button" aria-pressed="false">Dev Tools</button>
                         </div>
                     </div>
                 </div>
-                <div id="orgPanel" class="agent-cards page-scroll-grid"></div>
+                <div id="orgPanel" class="org-stage"></div>
             </div>
 
             <!-- 4. Jaringan: Pool Proxy & Native WireGuard Bridge -->
@@ -386,8 +416,14 @@
                                 <option value="AU">AU</option>
                                 <option value="ID">ID</option>
                             </select>
-                            <input id="proxyUrl" type="text" placeholder="socks5://user:pass@host:port atau http://…">
-                            <button id="addProxyBtn" class="btn primary sm" type="button">Tambah ke Pool</button>
+                            <div class="proxy-url-row">
+                                <input id="proxyUrl" type="text" placeholder="socks5://user:pass@host:port atau http://host:port">
+                                <button id="addProxyBtn" class="btn primary sm btn-magnetic" type="button">Tambah ke Pool</button>
+                            </div>
+                        </div>
+                        <div class="row-gap" style="margin:8px 0">
+                            <button id="checkAllProxiesBtn" class="btn soft sm" type="button">Uji Semua TLS muse.ai</button>
+                            <button id="pruneProxiesBtn" class="btn danger sm" type="button">Buang Proxy Rusak</button>
                         </div>
                         <div id="proxyPanel" class="agent-cards"></div>
                     </div>
@@ -408,10 +444,18 @@
                             </select>
                             <button id="reloadWgBtn" class="btn soft sm" type="button">Reload</button>
                         </div>
-                        <textarea id="wgConf" rows="4" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.2.0.2/32&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = host:51820"></textarea>
+                        <textarea id="wgConf" rows="7" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.2.0.2/32&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = host:51820"></textarea>
                         <button id="importWgBtn" class="btn soft sm block" type="button">Impor .conf WireGuard → Port SOCKS5 Lokal</button>
                         <div id="wgPanel" class="agent-cards"></div>
                     </details>
+                </div>
+                <div class="net-guide bento-cell org-section-card">
+                    <h3 class="sub-heading">Panduan Keamanan &amp; Isolasi IP</h3>
+                    <div class="ledger-list">
+                        <div class="ledger-row"><span class="org-pill mono ok">1</span><small class="muted">Gunakan maksimal 2 akun per Exit IP untuk menjaga reputasi sesi. <code>socks5://</code> otomatis di-upgrade ke <code>socks5h://</code> (anti DNS leak) dan tunnel <code>wss://</code> ikut ter-proxy.</small></div>
+                        <div class="ledger-row"><span class="org-pill mono warn">2</span><small class="muted">Hindari VPN desktop global saat menjalankan banyak akun tanpa proxy khusus: semua akun akan berbagi satu IP datacenter.</small></div>
+                        <div class="ledger-row"><span class="org-pill mono">3</span><small class="muted">Cloudflare WARP lokal (<code>socks5://127.0.0.1:40000</code>) kini didukung probe otomatis lewat fallback <code>cdn-cgi/trace</code> (Exit IP <code>ID</code>, shared Cloudflare).</small></div>
+                    </div>
                 </div>
             </div>
 
@@ -425,18 +469,49 @@
                     </div>
                     <span id="lockBadge" class="room-mode-tag mono">NONAKTIF</span>
                 </header>
-                <div class="security-grid">
-                    <div class="security-box">
-                        <h3 class="sub-heading">Kunci Password Studio</h3>
-                        <p class="muted">Kunci password aktif secara default (min. 8 karakter). Isi password baru untuk mengganti, atau kosongkan untuk mematikan.</p>
-                        <div class="row-gap">
-                            <input id="studioLockPw" type="password" placeholder="Password baru (kosongkan untuk matikan)">
-                            <button id="saveLockBtn" class="btn primary sm" type="button">Atur</button>
+                <div class="security-panel-grid">
+                    <div class="security-col">
+                        <div class="security-box">
+                            <h3 class="sub-heading">Kunci Password Studio</h3>
+                            <p class="muted">Kunci password aktif secara default (min. 8 karakter). Isi password baru untuk mengganti, atau kosongkan untuk mematikan.</p>
+                            <div class="row-gap">
+                                <input id="studioLockPw" type="password" placeholder="Password baru (kosongkan untuk matikan)">
+                                <button id="saveLockBtn" class="btn primary sm btn-magnetic" type="button">Atur</button>
+                            </div>
+                        </div>
+                        <div class="security-box">
+                            <h3 class="sub-heading">Postur Enkripsi &amp; Isolasi</h3>
+                            <div class="ledger-list">
+                                <div class="ledger-row"><span class="muted">Cookie &amp; Kredensial</span><span class="org-pill mono ok">AES-256-GCM</span></div>
+                                <div class="ledger-row"><span class="muted">Anti DNS Leak</span><span class="org-pill mono ok">socks5h:// Auto</span></div>
+                                <div class="ledger-row"><span class="muted">Mode Workspace</span><span class="org-pill mono">Pure muse.ai</span></div>
+                                <div class="ledger-row"><span class="muted">Cache Offline PWA</span><span class="org-pill mono">majelis-shell-v27</span></div>
+                            </div>
                         </div>
                     </div>
-                    <div class="security-box">
-                        <h3 class="sub-heading">Pintasan &amp; Navigasi Cepat</h3>
-                        <p class="muted">Tekan <strong>Ctrl+K</strong> (atau ikon kaca pembesar) dari halaman mana pun untuk melompat ke ruang kerja, agen, kode referral, proxy, atau tindakan cepat.</p>
+                    <div class="security-col">
+                        <div class="security-box">
+                            <h3 class="sub-heading">Suasana &amp; Mood Warna</h3>
+                            <p class="muted">Pilih mode cahaya &amp; aksen warna studio dengan transisi halus.</p>
+                            <div class="row-gap">
+                                <button id="moodModeToggleBtn" class="btn soft sm" type="button">Ganti Daylight / Twilight</button>
+                            </div>
+                            <div class="mood-row" role="group" aria-label="Pilih aksen warna studio">
+                                <button class="mood-swatch active" type="button" data-accent-choice="terracotta" aria-pressed="true"><span class="mood-dot terracotta" aria-hidden="true"></span>Amber</button>
+                                <button class="mood-swatch" type="button" data-accent-choice="sage" aria-pressed="false"><span class="mood-dot sage" aria-hidden="true"></span>Sage</button>
+                                <button class="mood-swatch" type="button" data-accent-choice="cobalt" aria-pressed="false"><span class="mood-dot cobalt" aria-hidden="true"></span>Cobalt</button>
+                                <button class="mood-swatch" type="button" data-accent-choice="plum" aria-pressed="false"><span class="mood-dot plum" aria-hidden="true"></span>Plum</button>
+                            </div>
+                        </div>
+                        <div class="security-box">
+                            <h3 class="sub-heading">Pintasan Keyboard Studio</h3>
+                            <div class="ledger-list">
+                                <div class="ledger-row"><span class="muted">Pencarian Cepat &amp; Lompat</span><kbd class="kbd-chip mono">Ctrl + K</kbd></div>
+                                <div class="ledger-row"><span class="muted">Kirim Arahan Chat</span><kbd class="kbd-chip mono">Enter</kbd></div>
+                                <div class="ledger-row"><span class="muted">Baris Baru di Komposer</span><kbd class="kbd-chip mono">Shift + Enter</kbd></div>
+                                <div class="ledger-row"><span class="muted">Tutup Dialog / Palette</span><kbd class="kbd-chip mono">Esc</kbd></div>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -484,7 +559,7 @@
         </div>
         <div class="row-gap">
             <button id="cancelEditAgentBtn" class="text-action" type="button" hidden>Batal Edit</button>
-            <button id="closeAgentsBtn" class="icon-btn" type="button" aria-label="Tutup form agen">✕</button>
+            <button id="closeAgentsBtn" class="icon-btn" type="button" aria-label="Tutup form agen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
         </div>
     </header>
     <div class="drawer-body">
@@ -499,6 +574,8 @@
         <div id="tabCookie" class="tab-pane active">
             <label for="cName">Nama Agen (dipakai untuk @tag)</label>
             <input id="cName" type="text" placeholder="Mis. Muse-Riset / Muse-Kreatif" maxlength="48">
+            <label for="cEmail">Email Tertaut muse.ai (opsional)</label>
+            <input id="cEmail" type="email" placeholder="nama@email.com (terisi otomatis saat login OTP)" maxlength="160">
             <label for="cDeskRole">Jabatan di Workspace</label>
             <input id="cDeskRole" type="text" placeholder="Mis. Analis Riset · Penulis Skrip" maxlength="48">
             <label for="cRolePrompt">Instruksi Khusus (opsional)</label>
@@ -547,13 +624,101 @@
     </div>
 </aside>
 
+<!-- In-App Image Lightbox Viewer -->
+<div id="imgLightbox" class="modal lb-modal" role="dialog" aria-modal="true" aria-label="Pratinjau Gambar">
+    <div class="lb-card">
+        <div class="lb-head">
+            <span id="lbCaption" class="mono lb-caption">—</span>
+            <div class="row-gap">
+                <button id="lbPickBtn" class="btn primary sm" type="button">Pilih Gambar</button>
+                <button id="lbAvatarBtn" class="btn soft sm" type="button" hidden>Jadikan Avatar</button>
+                <a id="lbDownloadLink" class="btn soft sm" href="#" download>Unduh</a>
+                <button id="lbCloseBtn" class="icon-btn" type="button" aria-label="Tutup pratinjau"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+            </div>
+        </div>
+        <div class="lb-stage">
+            <button id="lbPrevBtn" class="icon-btn lb-nav lb-prev" type="button" aria-label="Gambar sebelumnya"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+            <img id="lbImage" src="" alt="Pratinjau gambar">
+            <button id="lbNextBtn" class="icon-btn lb-nav lb-next" type="button" aria-label="Gambar berikutnya"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+        </div>
+    </div>
+</div>
+
+<!-- In-App Unified File Preview Modal (.md, text/code, video, audio, pdf) -->
+<div id="filePreviewModal" class="modal fp-modal" role="dialog" aria-modal="true" aria-label="Pratinjau File">
+    <div class="fp-card">
+        <div class="fp-head">
+            <div class="fp-title-wrap">
+                <strong id="fpTitle" class="fp-title">—</strong>
+                <span id="fpMeta" class="mono muted fp-meta">—</span>
+            </div>
+            <div class="row-gap">
+                <button id="fpToggleBtn" class="btn soft sm" type="button" hidden>Sumber</button>
+                <button id="fpCopyBtn" class="btn soft sm" type="button" hidden>Salin</button>
+                <a id="fpDownloadLink" class="btn soft sm" href="#" download>Unduh</a>
+                <button id="fpCloseBtn" class="icon-btn" type="button" aria-label="Tutup pratinjau file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+            </div>
+        </div>
+        <div id="fpStage" class="fp-stage"></div>
+    </div>
+</div>
+
+<!-- Talk to Muse Voice Modal -->
+<div id="talkModal" class="modal" role="dialog" aria-modal="true" aria-label="Talk to Muse">
+    <div class="modal-card talk-card glass">
+        <div class="modal-head">
+            <div>
+                <span class="mono drawer-eyebrow">LIVE VOICE · NATIVE MUSE</span>
+                <h2>Talk to Muse</h2>
+            </div>
+            <div class="row-gap">
+                <span id="talkVoiceBadge" class="room-mode-tag mono">Muse Voice</span>
+                <button id="talkCloseBtn" class="icon-btn" type="button" aria-label="Tutup Talk to Muse"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+            </div>
+        </div>
+        <div class="modal-body talk-body">
+            <div class="talk-selectors">
+                <select id="talkAgentSelect" aria-label="Pilih agen Muse"></select>
+                <select id="talkVoiceSelect" aria-label="Pilih suara Muse"></select>
+                <select id="talkLangSelect" aria-label="Bahasa mikrofon">
+                    <option value="id-ID">ID (Mic)</option>
+                    <option value="en-US">EN (Mic)</option>
+                </select>
+            </div>
+            <div id="talkOrbWrap" class="talk-orb-wrap" data-state="idle">
+                <div class="talk-orb-ring" aria-hidden="true"></div>
+                <div class="talk-orb-ring talk-orb-ring-2" aria-hidden="true"></div>
+                <div id="talkAvatarHolder" class="talk-avatar-holder"></div>
+            </div>
+            <p id="talkStatusText" class="talk-status mono" role="status">Siap berbicara dengan Muse.</p>
+            <div class="talk-transcript">
+                <p id="talkUserLine" class="talk-user-line"></p>
+                <p id="talkAgentLine" class="talk-agent-line"></p>
+            </div>
+            <div class="talk-controls">
+                <button id="talkMicBtn" class="btn primary talk-mic-btn btn-magnetic" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></svg><span>Mulai Bicara</span></button>
+                <button id="talkTestVoiceBtn" class="btn soft sm" type="button">Tes Suara</button>
+                <button id="talkStopAudioBtn" class="btn soft sm" type="button">Stop Suara</button>
+                <label class="talk-loop-label">
+                    <input id="talkLoopToggle" type="checkbox">
+                    <span>Hands-Free Loop</span>
+                </label>
+            </div>
+            <div class="talk-text-row">
+                <input id="talkTextInput" type="text" placeholder="Atau ketik pesan untuk dijawab dengan suara asli Muse…">
+                <button id="talkTextSendBtn" class="btn soft sm" type="button">Kirim</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- Command Palette (Ctrl+K) -->
 <div id="paletteModal" class="modal" role="dialog" aria-modal="true" aria-label="Pencarian Cepat">
     <div class="modal-card palette-card glass">
         <div class="palette-search-wrap">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" width="18" height="18"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input id="paletteInput" type="search" placeholder="Cari ruang, agen, referral, proxy, atau aksi…" aria-label="Cari perintah" autocomplete="off">
-            <button class="icon-btn" data-close="paletteModal" type="button" aria-label="Tutup">✕</button>
+            <button class="icon-btn" data-close="paletteModal" type="button" aria-label="Tutup"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
         </div>
         <div id="paletteList" class="palette-list" role="listbox"></div>
     </div>
@@ -564,9 +729,13 @@
     <div class="modal-card glass">
         <div class="modal-head">
             <div><span class="mono drawer-eyebrow">RUANG BARU</span><h2 id="newRoomTitle">Buat Ruang Kerja Agen</h2></div>
-            <button class="icon-btn" data-close="newRoomModal" type="button" aria-label="Tutup">✕</button>
+            <button class="icon-btn" data-close="newRoomModal" type="button" aria-label="Tutup"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
         </div>
         <div class="modal-body">
+            <div id="rPresetsWrap">
+                <label>Preset Tim Cepat (opsional)</label>
+                <div id="rPresetsRow" class="team-preset-grid"></div>
+            </div>
             <label for="rKind">Tipe Ruang</label>
             <select id="rKind">
                 <option value="group">Ruang Tim (2+ Agen muse.ai berkolaborasi)</option>
@@ -583,6 +752,7 @@
                     <option value="all">Giliran 1 Putaran</option>
                     <option value="none">Manual (hanya saat di-@tag)</option>
                 </select>
+                <p id="rSynthesizerHint" class="synth-hint" hidden></p>
             </div>
             <label for="rBrief">Brief Awal Ruang (opsional)</label>
             <textarea id="rBrief" rows="2" placeholder="Tujuan atau konteks kerja untuk semua agen di ruang ini"></textarea>
@@ -602,7 +772,7 @@
     <div class="modal-card glass">
         <div class="modal-head">
             <div><span class="mono drawer-eyebrow">PENGATURAN</span><h2 id="roomSettingsTitle">Atur Ruang Kerja</h2></div>
-            <button class="icon-btn" data-close="roomSettingsModal" type="button" aria-label="Tutup">✕</button>
+            <button class="icon-btn" data-close="roomSettingsModal" type="button" aria-label="Tutup"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
         </div>
         <div class="modal-body">
             <label for="editRoomName">Nama Ruang</label>
@@ -617,6 +787,7 @@
             </select>
             <label for="editSynthesizer">Penyintesis Majelis (fase 3)</label>
             <select id="editSynthesizer"></select>
+            <p id="editSynthHint" class="synth-hint" hidden></p>
             <label for="editMajelisBudget">Anggaran Majelis (maks balasan, 0 = penuh 2N+1)</label>
             <input id="editMajelisBudget" type="number" min="0" max="100" step="1" value="0">
             <p id="majelisEstimate" class="muted"></p>
@@ -629,6 +800,29 @@
             <button id="deleteRoomBtn" class="btn danger" type="button">Hapus Ruang</button>
             <button class="btn soft" data-close="roomSettingsModal" type="button">Batal</button>
             <button id="saveRoomBtn" class="btn primary" type="button">Simpan Perubahan</button>
+        </div>
+    </div>
+</div>
+
+<!-- Best-Quota Cross-Account Handoff Modal (v8.8) -->
+<div id="handoffModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="handoffTitle">
+    <div class="modal-card glass">
+        <div class="modal-head">
+            <div><span class="mono drawer-eyebrow">BEST QUOTA HANDOFF</span><h2 id="handoffTitle">Lanjut di Akun Muse Lain</h2></div>
+            <button class="icon-btn" data-close="handoffModal" type="button" aria-label="Tutup"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+        </div>
+        <div class="modal-body">
+            <label>Pilih Akun Tujuan (diurutkan dari kuota tersisa &amp; latensi terbaik)</label>
+            <div id="hoCandidates" class="handoff-list"></div>
+            <label for="hoSummary">Ringkasan Konteks yang Dibawa</label>
+            <textarea id="hoSummary" rows="4" placeholder="Ringkasan pesan terakhir akan dimuat otomatis…"></textarea>
+            <label for="hoInstruction">Arahan Lanjutan (opsional)</label>
+            <input id="hoInstruction" type="text" maxlength="2000" placeholder="Mis. Lanjutkan draf bagian 3 dan periksa hasilnya">
+            <p id="hoErr" class="error-line" role="alert"></p>
+        </div>
+        <div class="modal-foot">
+            <button class="btn soft" data-close="handoffModal" type="button">Batal</button>
+            <button id="hoSubmitBtn" class="btn primary" type="button">Pindah &amp; Lanjut</button>
         </div>
     </div>
 </div>

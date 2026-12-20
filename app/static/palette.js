@@ -13,7 +13,11 @@ function buildBasePaletteItems(app) {
         { group: "Aksi Cepat", label: "Buat Ruang Kerja Baru", hint: "Grup tim atau 1-on-1", run: () => { app.switchView("chat"); app.openNewRoom(); } },
         { group: "Aksi Cepat", label: "Buka Ruang Koordinasi", hint: "Pantau tugas lintas ruang", run: () => { app.switchView("org"); app.loadCoordination(); } },
         { group: "Aksi Cepat", label: "Muat Ulang Kuota", hint: "Snapshot & estimasi lokal", run: () => { app.switchView("quota"); app.loadUsage(false); } },
-        { group: "Aksi Cepat", label: "Ganti Tema Daylight / Twilight", hint: "Tampilan studio", run: () => app.toggleTheme() },
+        { group: "Aksi Cepat", label: "Ganti Tema Daylight / Twilight", hint: "Circular View Transition", run: () => app.toggleTheme() },
+        { group: "Mood Warna", label: "Mood: Amber (Warm Cozy)", hint: "Aksen default", run: () => app.setAccentMood("terracotta") },
+        { group: "Mood Warna", label: "Mood: Sage (Forest Focus)", hint: "Aksen hijau tenang", run: () => app.setAccentMood("sage") },
+        { group: "Mood Warna", label: "Mood: Cobalt (Midnight)", hint: "Aksen biru jernih", run: () => app.setAccentMood("cobalt") },
+        { group: "Mood Warna", label: "Mood: Plum (Creative)", hint: "Aksen plum hangat", run: () => app.setAccentMood("plum") },
     ];
 }
 
@@ -31,7 +35,7 @@ function buildDynamicPaletteItems(app) {
         out.push({
             group: "Agen",
             label: a.name,
-            hint: `${a.desk_role || "Agen"}${a.referral_code ? " · Ref " + a.referral_code : ""}`,
+            hint: `${a.linked_email ? a.linked_email + " · " : ""}${a.desk_role || "Agen"}${a.referral_code ? " · Ref " + a.referral_code : ""}`,
             run: () => { app.selectedAgentId = a.id; app.switchView("agents"); },
         });
         out.push({
@@ -39,6 +43,12 @@ function buildDynamicPaletteItems(app) {
             label: `Kode Referral ${a.name}`,
             hint: a.referral_code || "Cek / simpan manual",
             run: () => { app.selectedAgentId = a.id; app.agentDetailTab = "quota"; app.switchView("agents"); },
+        });
+        out.push({
+            group: "Talk to Muse",
+            label: `Bicara dengan ${a.name}`,
+            hint: "Suara asli Muse (TTS + Mic)",
+            run: () => app.openTalkModal?.(a),
         });
     }
     return out;
