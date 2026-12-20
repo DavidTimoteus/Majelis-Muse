@@ -1754,7 +1754,7 @@ def update_check() -> dict:
     try:
         req = _u.Request("https://api.github.com/repos/DavidTimoteus/Majelis-Muse/releases/latest",
                          headers={"Accept": "application/vnd.github+json", "User-Agent": "MajelisMuse"})
-        with _u.urlopen(req, timeout=8) as r:
+        with _u.urlopen(req, timeout=8) as r:  # noqa: S310 URL https tetap
             d = _json.load(r)
         return {"latest": d.get("tag_name", ""), "url": d.get("html_url", ""), "rollback": "git checkout v6.10.0"}
     except Exception as e:
