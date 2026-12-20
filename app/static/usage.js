@@ -55,12 +55,13 @@ function appendQuotaDetails(app, container, a) {
 
 async function runAvatarFeature(app, account, box) {
     try {
-        await app.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
+        const r = await app.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
             method: "POST", body: JSON.stringify({ action: "avatar" }),
         });
+        await app.loadAccounts?.();
         box.replaceChildren(
-            app.renderFeatureBoxHeader(box, `${account.name} — Avatar`),
-            app.el("p", "muted", "Permintaan terkirim. Agent memilih wajahnya sendiri, avatar berubah sesudah ia membalas. Kamu juga bisa ganti manual lewat Edit Agen."),
+            app.renderFeatureBoxHeader(box, `${account.name} — Avatar (sesi khusus)`),
+            app.el("p", "muted", r.reply || "Permintaan avatar selesai di sesi khusus tanpa mengotori Main chat."),
         );
     } catch (e) {
         box.replaceChildren(app.renderFeatureBoxHeader(box, `${account.name} — Avatar`), app.el("p", "error-line", e.message));
@@ -256,13 +257,21 @@ export function attachUsage(AppClass) {
         },
 
         async askAgentForQuota(account) {
-            const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
-                method: "POST",
-                body: JSON.stringify({ action: "quota" }),
-            });
-            this.closeDrawer();
-            await this.loadRooms();
-            await this.selectRoom(r.room_id);
+            if (typeof this.toast === "function") this.toast(`Menyinkron kuota ${account.name} di sesi khusus…`, false);
+            try {
+                const r = await this.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
+                    method: "POST",
+                    body: JSON.stringify({ action: "quota" }),
+                });
+                await this.loadUsage(false);
+                if (r.ok) {
+                    if (typeof this.toast === "function") this.toast(`Kuota ${account.name} diperbarui di sesi khusus (Main chat tetap bersih).`, false);
+                } else if (typeof this.toast === "function") {
+                    this.toast(r.detail || r.error || `Gagal sinkron kuota ${account.name}.`, true);
+                }
+            } catch (e) {
+                if (typeof this.toast === "function") this.toast(`Gagal sinkron kuota: ${e.message}`, true);
+            }
         },
 
         renderFeatureBoxHeader(box, title) {

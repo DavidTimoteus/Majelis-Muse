@@ -31,6 +31,20 @@ class SessionKeepalive:
         self.startup_delay = startup_delay
         self.jitter_max_seconds = jitter_max_seconds
         self._task: asyncio.Task | None = None
+        self._last_ping: dict[str, dict] = {}
+
+    def get_last_ping(self, account_id: str) -> dict | None:
+        return self._last_ping.get(account_id)
+
+    async def ping_account_now(self, account_id: str) -> dict:
+        with db.get_db() as conn:
+            accounts = db.list_accounts(conn, include_secret=True)
+        acct = next((a for a in accounts if a["id"] == account_id), None)
+        if not acct:
+            return {"ok": False, "error": "Akun tidak ditemukan."}
+        ok = await self._ping_one(acct, asyncio.Semaphore(1), skip_breaker=True, jitter=False)
+        info = self._last_ping.get(account_id) or {}
+        return {"ok": ok, **info}
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -70,17 +84,17 @@ class SessionKeepalive:
         except Exception as exc:
             log.debug("auto-failover skipped for %s: %s", account_id, exc)
 
-    async def _ping_one(self, acct: dict, sem: asyncio.Semaphore) -> bool:
+    async def _ping_one(self, acct: dict, sem: asyncio.Semaphore, *, skip_breaker: bool = False, jitter: bool = True) -> bool:
         aid = acct["id"]
-        if self._should_skip_account(aid):
+        if not skip_breaker and self._should_skip_account(aid):
             return False
         async with sem:
-            if self.jitter_max_seconds > 0:
+            if jitter and self.jitter_max_seconds > 0:
                 await asyncio.sleep(random.uniform(0.0, self.jitter_max_seconds))  # noqa: S311 jitter
+            _t0 = time.monotonic()
             try:
                 cookies = self.hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
                 real_proxy = self.hub.resolve_proxy(acct)
-                _t0 = time.monotonic()
                 info = await asyncio.wait_for(
                     asyncio.to_thread(
                         fetch_session_info,
@@ -90,18 +104,22 @@ class SessionKeepalive:
                     ),
                     timeout=40,
                 )
+                lat_ms = int((time.monotonic() - _t0) * 1000)
                 vm_id = str(info.get("vm_id") or acct.get("vm_id") or "")
                 self.hub.put_cached_session_info(aid, info)
                 with db.get_db() as conn:
                     self.hub._record_breaker_outcome(conn, aid, True)
                     db.set_account_status(conn, aid, "online", error="", vm_id=vm_id or None)
-                    db.set_latency(conn, aid, (time.monotonic() - _t0) * 1000)
+                    db.set_latency(conn, aid, lat_ms)
+                self._last_ping[aid] = {"at": db.now_iso(), "ok": True, "latency_ms": lat_ms, "error": "", "vm_id": vm_id}
                 await self.hub.sync_usage(aid)
                 return True
             except Exception as exc:
+                lat_ms = int((time.monotonic() - _t0) * 1000)
                 clean = sanitize_error_text(str(exc))
                 err_msg = f"[{classify_error(clean)}] {clean}"[:240]
                 log.debug("keepalive failed for %s: %s", aid, clean)
+                self._last_ping[aid] = {"at": db.now_iso(), "ok": False, "latency_ms": lat_ms, "error": err_msg}
                 with db.get_db() as conn:
                     acct_b, proxy_b = self.hub._record_breaker_outcome(conn, aid, False, err_msg)
                     if acct_b.get("state") == "open":

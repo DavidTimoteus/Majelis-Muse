@@ -200,7 +200,16 @@ async def _poll_account_pending(hub, acct: dict) -> list[dict]:
         panel = await _asyncio.wait_for(hub.get_permissions_panel(acct["id"]), timeout=6.0)
     except Exception:
         return []
-    pending = panel.get("pending") if isinstance(panel, dict) else []
+    if not isinstance(panel, dict):
+        return []
+    approvals = panel.get("approvals") if isinstance(panel.get("approvals"), dict) else {}
+    pending = (
+        approvals.get("pending_approvals")
+        or approvals.get("pending")
+        or panel.get("pending_approvals")
+        or panel.get("pending")
+        or []
+    )
     if not isinstance(pending, list):
         return []
     items = [_normalize_pending_item(acct, p) for p in pending]
@@ -226,7 +235,9 @@ async def get_all_pending_approvals() -> dict:
 async def get_permissions(account_id: str) -> dict:
     assert _hub_getter is not None
     try:
-        return {"ok": True, **(await _hub_getter().get_permissions_panel(account_id))}
+        hub = _hub_getter()
+        data = await hub.get_permissions_panel(account_id)
+        return {"ok": True, **data}
     except KeyError:
         raise HTTPException(status_code=404, detail="Akun tidak ditemukan") from None
     except Exception as exc:

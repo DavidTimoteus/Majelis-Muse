@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from app import db
+from app import db, resilience
 from app.attachments import MAX_GENERATED_MEDIA_BYTES, AttachmentStore
 from app.crypto import SecretStore
 from app.events import bus
@@ -266,6 +266,7 @@ MAJELIS_PHASES = {1: "Usulan", 2: "Kritik", 3: "Sintesis"}
 QUOTA_MARKER = "[MAJELIS-QUOTA]"
 AVATAR_MARKER = "[MAJELIS-AVATAR]"
 REFERRAL_MARKER = "[MAJELIS-REFERRAL]"
+SYSTEM_SESSION_TITLE = "Majelis · Sync & Utilitas"
 
 FEATURE_PROMPTS = {
     "quota": (
@@ -664,7 +665,10 @@ class MuseHub:
         return await self._client_for(account_id).import_memory_files(files, append=append)
 
     async def get_permissions_panel(self, account_id: str) -> dict:
-        return await self._client_for(account_id).get_permissions_panel()
+        client = self._client_for(account_id)
+        if hasattr(client, "get_permissions_full"):
+            return await client.get_permissions_full()
+        return await client.get_permissions_panel()
 
     async def set_hitl_mode(self, account_id: str, mode: str) -> dict:
         return await self._client_for(account_id).set_hitl_mode(mode)
@@ -730,7 +734,18 @@ class MuseHub:
         """Fetch live Main chat & Side chats for a 1-on-1 direct room."""
         _room, member, acct = self._direct_room_member(room_id)
         client = self._get_client(acct)
-        sessions = await client.list_sessions()
+        sys_sid = str(acct.get("system_session_id") or "")
+        raw_sessions = await client.list_sessions()
+        sessions = [
+            {
+                **s,
+                "is_system": bool(
+                    (sys_sid and s.get("session_id") == sys_sid)
+                    or str(s.get("title") or "").strip().lower() == SYSTEM_SESSION_TITLE.lower()
+                ),
+            }
+            for s in raw_sessions
+        ]
         active_sid = str(member.get("muse_session_id") or "")
         if not active_sid and sessions:
             prim = next((s for s in sessions if s.get("is_primary")), sessions[0])
@@ -739,8 +754,216 @@ class MuseHub:
             "account_id": acct["id"],
             "agent_name": acct["name"],
             "active_session_id": active_sid,
+            "system_session_id": sys_sid,
             "sessions": sessions,
         }
+
+    def _tag_system_sessions(self, sessions: list[dict], sys_sid: str) -> list[dict]:
+        low_title = SYSTEM_SESSION_TITLE.lower()
+        return [
+            {
+                **s,
+                "is_system": bool(
+                    (sys_sid and s.get("session_id") == sys_sid)
+                    or str(s.get("title") or "").strip().lower() == low_title
+                ),
+            }
+            for s in sessions
+        ]
+
+    async def _load_session_messages_hybrid(self, room_id: str, acct: dict, sid: str) -> list[dict]:
+        from datetime import datetime, timezone
+
+        with db.get_db() as conn:
+            local_msgs = [m for m in db.list_messages(conn, room_id, limit=120) if m.get("muse_session_id") == sid]
+        client = self._get_client(acct)
+        try:
+            vm_msgs = await client.fetch_session_history(
+                sid, limit=60, agent_id=acct["id"], agent_name=acct["name"], room_id=room_id
+            )
+        except Exception:
+            vm_msgs = []
+        for m in vm_msgs:
+            ms = m.pop("created_at_ms", 0)
+            m["created_at"] = (
+                datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat() if ms > 0 else db.now_iso()
+            )
+        return local_msgs if len(local_msgs) >= len(vm_msgs) and local_msgs else vm_msgs
+
+    async def _maybe_switch_to_primary(self, room_id: str, acct: dict, deleted_sid: str, member: dict, refreshed: list[dict]) -> tuple[bool, str, list[dict]]:
+        active_sid = str(member.get("muse_session_id") or "")
+        if active_sid and active_sid != deleted_sid:
+            return False, active_sid, []
+        prim = next((s for s in refreshed if s.get("is_primary")), refreshed[0] if refreshed else None)
+        new_active = str(prim.get("session_id") or "") if prim else ""
+        with db.get_db() as conn:
+            db.set_member_muse_session(conn, room_id, acct["id"], new_active)
+        msgs = await self._load_session_messages_hybrid(room_id, acct, new_active) if new_active else []
+        return True, new_active, msgs
+
+    async def delete_direct_session(self, room_id: str, session_id: str) -> dict:
+        """Delete (or archive fallback) one sidechat and auto-switch to Main chat if active."""
+        _room, member, acct = self._direct_room_member(room_id)
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id kosong.")
+        client = self._get_client(acct)
+        target = next((s for s in await client.list_sessions() if s.get("session_id") == sid), None)
+        if target and target.get("is_primary"):
+            raise ValueError("Main chat tidak boleh dihapus.")
+        del_res = await client.delete_side_chat(sid)
+        sys_sid = str(acct.get("system_session_id") or "")
+        with db.get_db() as conn:
+            db.delete_messages_by_session(conn, room_id, sid)
+            if sys_sid == sid:
+                db.set_account_system_session(conn, acct["id"], "")
+                sys_sid = ""
+        refreshed = [s for s in await client.list_sessions() if s.get("session_id") != sid]
+        switched, active_sid, messages = await self._maybe_switch_to_primary(room_id, acct, sid, member, refreshed)
+        bus.publish("rooms.changed", {"room_id": room_id})
+        return {
+            "ok": True, "deleted": sid, "mode": (del_res or {}).get("mode", "delete"),
+            "switched_to_primary": switched, "active_session_id": active_sid,
+            "system_session_id": sys_sid, "sessions": self._tag_system_sessions(refreshed, sys_sid), "messages": messages,
+        }
+
+    async def rename_direct_session(self, room_id: str, session_id: str, title: str) -> dict:
+        """Rename one sidechat on the agent VM."""
+        _room, _member, acct = self._direct_room_member(room_id)
+        sid = (session_id or "").strip()
+        clean = (title or "").strip()[:80]
+        if not sid or not clean:
+            raise ValueError("session_id dan judul baru wajib diisi.")
+        client = self._get_client(acct)
+        await client.rename_side_chat(sid, clean)
+        sessions = self._tag_system_sessions(await client.list_sessions(), str(acct.get("system_session_id") or ""))
+        return {"ok": True, "session_id": sid, "title": clean, "sessions": sessions}
+
+    async def list_vm_files(self, account_id: str, path: str = "") -> list[dict]:
+        return await self._client_for(account_id).list_vm_files(path)
+
+    async def delete_vm_file(self, account_id: str, path: str) -> dict:
+        return await self._client_for(account_id).delete_vm_file(path)
+
+    async def search_memory(self, account_id: str, query: str, limit: int = 12) -> dict:
+        return await self._client_for(account_id).search_memory(query, limit=limit)
+
+    async def consolidate_memory(self, account_id: str) -> dict:
+        return await self._client_for(account_id).consolidate_memory()
+
+    async def reindex_memory(self, account_id: str) -> dict:
+        return await self._client_for(account_id).reindex_memory()
+
+    async def get_vm_activity(self, account_id: str, limit: int = 25) -> dict:
+        return await self._client_for(account_id).get_vm_activity(limit=limit)
+
+    async def get_subagents_state(self, account_id: str) -> dict:
+        return await self._client_for(account_id).get_subagents_state()
+
+    async def get_permissions_full(self, account_id: str) -> dict:
+        client = self._client_for(account_id)
+        if hasattr(client, "get_permissions_full"):
+            return await client.get_permissions_full()
+        return await client.get_permissions_panel()
+
+    async def revoke_permission(self, account_id: str, payload: dict) -> dict:
+        return await self._client_for(account_id).revoke_permission(payload)
+
+    async def reset_permissions(self, account_id: str) -> dict:
+        return await self._client_for(account_id).reset_permissions()
+
+    async def connector_reconnect(self, account_id: str, connector_id: str) -> dict:
+        return await self._client_for(account_id).connector_reconnect(connector_id)
+
+    async def connector_accounts(self, account_id: str, connector_id: str) -> dict:
+        return await self._client_for(account_id).connector_accounts(connector_id)
+
+    async def list_vm_skills(self, account_id: str) -> dict:
+        return await self._client_for(account_id).list_vm_skills()
+
+    async def set_vm_skill_disabled(self, account_id: str, skill_id: str, disabled: bool) -> dict:
+        return await self._client_for(account_id).set_vm_skill_disabled(skill_id, disabled)
+
+    async def list_vm_goals(self, account_id: str) -> dict:
+        return await self._client_for(account_id).list_vm_goals()
+
+    async def delete_vm_goal(self, account_id: str, goal_id: str) -> dict:
+        return await self._client_for(account_id).delete_vm_goal(goal_id)
+
+    async def list_vm_tasks(self, account_id: str) -> dict:
+        return await self._client_for(account_id).list_vm_tasks()
+
+    async def act_vm_task(self, account_id: str, job_id: str, action: str) -> dict:
+        return await self._client_for(account_id).act_vm_task(job_id, action)
+
+    def _runtime_flags(self, account_id: str, keepalive: Any) -> dict:
+        client = self._clients.get(account_id)
+        lock = self._account_locks.get(account_id)
+        ka_fn = getattr(keepalive, "get_last_ping", None)
+        return {
+            "tunnel_open": bool(client.is_tunnel_open()) if client and hasattr(client, "is_tunnel_open") else False,
+            "busy": bool(lock.locked()) if lock else False,
+            "watchdog_seconds": WATCHDOG_SECONDS,
+            "last_keepalive": ka_fn(account_id) if callable(ka_fn) else None,
+        }
+
+    def get_account_watchdog_status(self, account_id: str, keepalive: Any = None) -> dict:
+        with db.get_db() as conn:
+            acct = db.get_account(conn, account_id)
+            if not acct:
+                raise KeyError(account_id)
+            acct_breaker = resilience.get_breaker(conn, "account", account_id)
+            proxy_row = resilience.find_account_pool_proxy(conn, account_id)
+            proxy_breaker = resilience.get_breaker(conn, "proxy", proxy_row["id"]) if proxy_row else None
+        return {
+            "account_id": account_id, "name": acct["name"], "enabled": bool(acct.get("enabled", 1)),
+            "status": acct.get("status") or "idle", "latency_ms": int(acct.get("latency_ms") or 0),
+            "last_error": acct.get("last_error") or "", "last_exit_ip": acct.get("last_exit_ip") or "",
+            "last_exit_country": acct.get("last_exit_country") or "",
+            "system_session_id": acct.get("system_session_id") or "",
+            "account_breaker": acct_breaker, "proxy": proxy_row, "proxy_breaker": proxy_breaker,
+            **self._runtime_flags(account_id, keepalive),
+        }
+
+    async def check_account_watchdog(self, account_id: str, keepalive: Any = None) -> dict:
+        ping_res: dict | None = None
+        if keepalive and hasattr(keepalive, "ping_account_now"):
+            ping_res = await keepalive.ping_account_now(account_id)
+        vm_bundle: dict = {"health": None, "enrollment": None}
+        try:
+            client = self._client_for(account_id)
+            if hasattr(client, "get_vm_health_bundle"):
+                vm_bundle = await asyncio.wait_for(client.get_vm_health_bundle(), timeout=20.0)
+        except Exception as exc:
+            vm_bundle["error"] = str(exc)[:180]
+        snap = self.get_account_watchdog_status(account_id, keepalive=keepalive)
+        return {**snap, "ping": ping_res, "vm_health": vm_bundle.get("health"), "enrollment_health": vm_bundle.get("enrollment"), "vm_error": vm_bundle.get("error", "")}
+
+    def reset_account_watchdog(self, account_id: str) -> dict:
+        with db.get_db() as conn:
+            acct = db.get_account(conn, account_id)
+            if not acct:
+                raise KeyError(account_id)
+            resilience.record_success(conn, "account", account_id)
+            proxy_row = resilience.find_account_pool_proxy(conn, account_id)
+            if proxy_row:
+                resilience.record_success(conn, "proxy", proxy_row["id"])
+            db.set_account_status(conn, account_id, "online", error="")
+        bus.publish("accounts.changed", {"account_id": account_id})
+        return self.get_account_watchdog_status(account_id)
+
+    async def reconnect_account_tunnel(self, account_id: str) -> dict:
+        await self.drop_client(account_id)
+        self.invalidate_session_cache(account_id)
+        wake_res = await self.wake_account(account_id)
+        warmed = False
+        try:
+            client = self._client_for(account_id)
+            if hasattr(client, "warm"):
+                warmed = bool(await asyncio.wait_for(client.warm(""), timeout=25.0))
+        except Exception:
+            warmed = False
+        return {"ok": bool(wake_res.get("ok") or warmed), "wake": wake_res, "warmed": warmed}
 
     async def create_direct_session(self, room_id: str) -> dict:
         """Create a fresh Side chat on the agent VM and select it for the direct room."""
@@ -880,53 +1103,199 @@ class MuseHub:
             self.prewarm_account(m["id"], m.get("muse_session_id") or "")
         return {"ok": True, "warmed": len(members)}
 
+    async def ensure_system_session(self, account_id: str, client: Any) -> str:
+        """Return one dedicated persistent sidechat id per account for sync/utilities."""
+        with db.get_db() as conn:
+            acct = db.get_account(conn, account_id)
+        if not acct:
+            return ""
+        saved = str(acct.get("system_session_id") or "").strip()
+        if saved:
+            return saved
+        found = await self._find_named_system_session(client)
+        if found:
+            with db.get_db() as conn:
+                db.set_account_system_session(conn, account_id, found)
+            return found
+        created = await self._create_named_system_session(client)
+        if created:
+            with db.get_db() as conn:
+                db.set_account_system_session(conn, account_id, created)
+        return created
+
+    async def _find_named_system_session(self, client: Any) -> str:
+        if not hasattr(client, "list_sessions"):
+            return ""
+        try:
+            items = await client.list_sessions()
+        except Exception:
+            return ""
+        low = SYSTEM_SESSION_TITLE.lower()
+        for s in items or []:
+            if not s.get("is_primary") and str(s.get("title") or "").strip().lower() == low:
+                return str(s.get("session_id") or "")
+        return ""
+
+    async def _create_named_system_session(self, client: Any) -> str:
+        import inspect as _inspect
+
+        if not hasattr(client, "create_side_chat"):
+            return ""
+        try:
+            sig = _inspect.signature(client.create_side_chat)
+            if "title" in sig.parameters:
+                return str(await client.create_side_chat(title=SYSTEM_SESSION_TITLE) or "")
+            sid = str(await client.create_side_chat() or "")
+            if sid and hasattr(client, "rename_side_chat"):
+                try:
+                    await client.rename_side_chat(sid, SYSTEM_SESSION_TITLE)
+                except Exception:
+                    pass
+            return sid
+        except Exception:
+            return ""
+
+    async def _run_in_system_session(
+        self, account_id: str, prompt: str, *, room_title: str = SYSTEM_SESSION_TITLE, timeout: float = 90.0
+    ) -> tuple[Any, ReplyResult, str]:
+        with db.get_db() as conn:
+            acct = db.get_account(conn, account_id)
+        if not acct:
+            raise KeyError(account_id)
+        client = self._get_client(acct)
+        acct_lock = self._account_locks.setdefault(account_id, asyncio.Lock())
+        async with acct_lock:
+            sid = await self.ensure_system_session(account_id, client)
+            res: ReplyResult = await asyncio.wait_for(
+                client.reply(prompt, session_id=sid, room_title=room_title, timeout=timeout),
+                timeout=timeout,
+            )
+            final_sid = str(res.session_id or sid or "")
+            if final_sid and final_sid != sid:
+                with db.get_db() as conn:
+                    db.set_account_system_session(conn, account_id, final_sid)
+                if hasattr(client, "rename_side_chat"):
+                    try:
+                        await client.rename_side_chat(final_sid, SYSTEM_SESSION_TITLE)
+                    except Exception:
+                        pass
+            return client, res, final_sid
+
+    async def run_isolated_prompt(self, account_id: str, prompt: str, *, timeout: float = 90.0) -> dict:
+        """Run a scheduled/utility prompt inside the account's dedicated system sidechat."""
+        try:
+            _client, res, sid = await self._run_in_system_session(account_id, prompt, timeout=timeout)
+            with db.get_db() as conn:
+                db.record_usage(conn, account_id, "", len(prompt), len(res.text or ""), ok=res.ok)
+            bus.publish("usage.changed", {"account_id": account_id})
+            return {"ok": res.ok, "reply": res.text, "error": res.error, "system_session_id": sid}
+        except Exception as exc:
+            return {"ok": False, "reply": "", "error": str(exc)[:180], "system_session_id": ""}
+
+    def _extract_valid_quota_msg(self, msgs: list[dict], baseline_seq: int) -> str:
+        for m in reversed(msgs or []):
+            if m.get("sender_kind") == "user":
+                continue
+            seq = int(m.get("vm_seq") or m.get("seq") or 0)
+            if baseline_seq > 0 and seq > 0 and seq <= baseline_seq:
+                continue
+            txt = str(m.get("content") or "").strip()
+            if txt and db.is_valid_quota_report(db.parse_quota_report(txt), txt):
+                return txt
+        return ""
+
     async def _poll_quota_followup(self, client: Any, session_id: str, baseline_seq: int, window_s: float = 35.0) -> str:
         import time as _t
         deadline = _t.monotonic() + window_s
+        fetch_fn = getattr(client, "fetch_session_history", None) or getattr(client, "fetch_session_messages", None)
+        if not callable(fetch_fn):
+            return ""
         while _t.monotonic() < deadline:
             await asyncio.sleep(2.5)
             try:
-                if not hasattr(client, "fetch_session_messages"):
-                    break
-                msgs = await client.fetch_session_messages(session_id, limit=12)
+                msgs = await fetch_fn(session_id, limit=12)
             except Exception:
                 continue
-            for m in reversed(msgs or []):
-                if m.get("sender_kind") == "user":
-                    continue
-                txt = str(m.get("content") or "").strip()
-                seq = int(m.get("created_at_ms") or m.get("seq") or 0)
-                if txt and seq >= 0 and db.is_valid_quota_report(db.parse_quota_report(txt), txt):
-                    return txt
+            found = self._extract_valid_quota_msg(msgs, baseline_seq)
+            if found:
+                return found
         return ""
 
     async def sync_quota_via_agent(self, account_id: str) -> dict:
-        """Sync quota on an isolated session without polluting the user's Main 1-on-1 chat."""
+        """Sync quota on the account's dedicated system sidechat without polluting Main chat."""
         with db.get_db() as conn:
             acct = db.get_account(conn, account_id)
         if not acct:
             return {"account_id": account_id, "ok": False, "detail": "Akun tidak ditemukan."}
         try:
-            client = self._get_client(acct)
-            acct_lock = self._account_locks.setdefault(account_id, asyncio.Lock())
-            async with self._quota_watch_sem, acct_lock:
-                res: ReplyResult = await asyncio.wait_for(
-                    client.reply(FEATURE_PROMPTS["quota"], session_id="", room_title="Quota Sync"),
-                    timeout=90.0,
+            async with self._quota_watch_sem:
+                client, res, sid = await self._run_in_system_session(
+                    account_id, FEATURE_PROMPTS["quota"], room_title=SYSTEM_SESSION_TITLE, timeout=90.0
                 )
             text = (res.text or "").strip() if res.ok else ""
             if res.ok and not db.is_valid_quota_report(db.parse_quota_report(text), text):
-                text = await self._poll_quota_followup(client, res.session_id, res.baseline_seq)
+                text = await self._poll_quota_followup(client, sid, res.baseline_seq)
+            with db.get_db() as conn:
+                db.record_usage(conn, account_id, "", len(FEATURE_PROMPTS["quota"]), len(text), ok=bool(text))
             if not text:
-                return {"account_id": account_id, "name": acct["name"], "ok": False, "detail": res.error or "Balasan kuota kosong / masih preamble."}
+                return {"account_id": account_id, "name": acct["name"], "ok": False, "system_session_id": sid, "detail": res.error or "Balasan kuota kosong / masih preamble."}
             with db.get_db() as conn:
                 saved = db.save_quota_snapshot(conn, account_id, text)
+            bus.publish("usage.changed", {"account_id": account_id})
             if saved:
-                bus.publish("usage.changed", {"account_id": account_id})
-                return {"account_id": account_id, "name": acct["name"], "ok": True, "quota": db.parse_quota_report(text)}
-            return {"account_id": account_id, "name": acct["name"], "ok": False, "detail": "Format kuota belum valid."}
+                return {"account_id": account_id, "name": acct["name"], "ok": True, "system_session_id": sid, "quota": db.parse_quota_report(text)}
+            return {"account_id": account_id, "name": acct["name"], "ok": False, "system_session_id": sid, "detail": "Format kuota belum valid."}
         except Exception as exc:
             return {"account_id": account_id, "name": acct["name"], "ok": False, "detail": str(exc)[:180]}
+
+    async def _apply_isolated_avatar(self, account_id: str, client: Any, res: ReplyResult) -> bool:
+        from app.avatar_utils import MAX_AVATAR_BYTES, save_avatar_bytes
+        updated = False
+        m = re.search(r"AVATAR[*`\s]*:\s*[*`\s]*([a-z]+)", res.text or "", re.I)
+        if m:
+            with db.get_db() as conn:
+                updated = bool(db.set_avatar(conn, account_id, m.group(1).lower())) or updated
+        if res.media_refs and hasattr(client, "download_media"):
+            for ref in res.media_refs:
+                try:
+                    raw, _fname = await client.download_media(ref)
+                    if raw and len(raw) <= MAX_AVATAR_BYTES:
+                        rel = save_avatar_bytes(db.DB_FILE.parent / "avatars", account_id, raw)
+                        with db.get_db() as conn:
+                            db.set_avatar_image(conn, account_id, rel)
+                        updated = True
+                        break
+                except Exception:
+                    continue
+        return updated
+
+    async def run_account_feature_isolated(self, account_id: str, action: str) -> dict:
+        """Run any built-in agent feature inside the dedicated system sidechat (never touches Main chat)."""
+        prompt = FEATURE_PROMPTS.get(action)
+        if not prompt:
+            raise ValueError("Aksi fitur tidak dikenal.")
+        if action == "quota":
+            res_q = await self.sync_quota_via_agent(account_id)
+            return {**res_q, "action": "quota", "isolated": True}
+        client, res, sid = await self._run_in_system_session(account_id, prompt, timeout=120.0)
+        text = (res.text or "").strip()
+        with db.get_db() as conn:
+            db.record_usage(conn, account_id, "", len(prompt), len(text), ok=res.ok)
+            if res.ok and action == "referral" and text:
+                if self._apply_referral_reply(conn, account_id, text):
+                    bus.publish("accounts.changed", {"account_id": account_id})
+        if res.ok and action == "avatar":
+            if await self._apply_isolated_avatar(account_id, client, res):
+                bus.publish("accounts.changed", {"account_id": account_id})
+        bus.publish("usage.changed", {"account_id": account_id})
+        return {
+            "ok": res.ok,
+            "action": action,
+            "isolated": True,
+            "system_session_id": sid,
+            "reply": text,
+            "error": "" if res.ok else res.error,
+        }
 
     async def sync_all_quotas_via_agents(self) -> dict:
         with db.get_db() as conn:

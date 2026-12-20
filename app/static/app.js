@@ -20,6 +20,7 @@ import { attachNetworkUI } from "/static/network_ui.js";
 import { attachApprovalInbox } from "/static/approvals_inbox.js";
 import { attachAgentsMatrix } from "/static/matrix.js";
 import { attachSkillCenter } from "/static/skill_center.js";
+import { attachAgentOps } from "/static/agent_ops.js";
 import { createIcon, setBtnIconLabel } from "/static/icons.js";
 
 const MODE_LABELS = {
@@ -1988,6 +1989,7 @@ attachNetworkUI(MuseStudioApp);
 attachApprovalInbox(MuseStudioApp);
 attachAgentsMatrix(MuseStudioApp);
 attachSkillCenter(MuseStudioApp);
+attachAgentOps(MuseStudioApp);
 
 document.addEventListener("DOMContentLoaded", () => {
     const app = new MuseStudioApp();

@@ -26,6 +26,7 @@ from app.keepalive import SessionKeepalive
 from app.muse_cookies import CookieParseError, mask_cookies, parse_cookies
 from app.muse_login import BrowserLoginError, BrowserLoginManager
 from app.proxy_utils import is_masked_proxy, mask_proxy_url, normalize_proxy_url
+from app.routes_agent_ops import bind_ops_hub
 from app.routes_muse_power import bind_power_hub
 from app.routes_v1 import bind_v1_hub
 from app.routes_workspace import bind_hub_getter, bind_wg_bridge, reload_wg_from_db
@@ -62,7 +63,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-APP_VERSION = "9.4.0"
+APP_VERSION = "9.5.0"
 app = FastAPI(title="Majelis Muse Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -74,6 +75,7 @@ def service_worker() -> FileResponse:
 bind_wg_bridge(lambda: WG_BRIDGE)
 app.include_router(bind_hub_getter(lambda: HUB))
 app.include_router(bind_power_hub(lambda: HUB))
+app.include_router(bind_ops_hub(lambda: HUB, lambda: KEEPALIVE))
 app.include_router(bind_v1_hub(lambda: HUB))
 
 
@@ -145,6 +147,7 @@ class ScheduleIn(BaseModel):
     time_hm: str = Field(default="09:00", max_length=8)
     interval_minutes: int = Field(default=60, ge=1, le=1440)
     weekdays: str = Field(default="1,2,3,4,5", max_length=32)
+    isolated: bool = False
 
 
 def _validate_proxy(proxy_url: str) -> str:

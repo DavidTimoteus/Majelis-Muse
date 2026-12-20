@@ -7,9 +7,10 @@ const VIEW_PAGES = ["agents", "quota", "org", "network", "security"];
 const DETAIL_TABS = [
     ["profile", "Profil"],
     ["power", "Kontrol Muse"],
+    ["perms", "Izin & Alat"],
+    ["ops", "Watchdog & Jadwal"],
     ["quota", "Kuota & Referral"],
     ["network", "Jaringan"],
-    ["perms", "Izin & Alat"],
 ];
 
 function showToast(app, msg, isError = false) {
@@ -238,15 +239,15 @@ function buildReferralActions(app, account, probeOut) {
     const agentBtn = app.el("button", "btn soft sm", "Cek via Agent");
     agentBtn.type = "button";
     agentBtn.addEventListener("click", async () => {
+        agentBtn.textContent = "Mengecek…";
         try {
             const r = await app.api(`/api/accounts/${encodeURIComponent(account.id)}/feature`, {
                 method: "POST", body: JSON.stringify({ action: "referral" }),
             });
-            app.toast(`Permintaan kode referral dikirim ke ${account.name}.`);
-            app.switchView("chat");
-            await app.loadRooms();
-            await app.selectRoom(r.room_id);
-        } catch (e) { app.toast(e.message, true); }
+            app.toast(r.ok ? `Cek referral ${account.name} selesai di sesi khusus.` : (r.error || "Gagal cek referral."), !r.ok);
+            await app.loadAccounts();
+            app.renderReferralOverview();
+        } catch (e) { app.toast(e.message, true); } finally { agentBtn.textContent = "Cek via Agent"; }
     });
     const probeBtn = app.el("button", "btn soft sm", "Probe Endpoint");
     probeBtn.type = "button";
@@ -422,6 +423,8 @@ const viewMethods = {
             featOut.hidden = true;
             if (activeTab === "profile") this.fillDetailProfile(body, a, featOut);
             else if (activeTab === "power" && typeof this.fillDetailPower === "function") this.fillDetailPower(body, a);
+            else if (activeTab === "perms" && typeof this.fillDetailPermsCenter === "function") this.fillDetailPermsCenter(body, a);
+            else if (activeTab === "ops" && typeof this.fillDetailOps === "function") this.fillDetailOps(body, a);
             else if (activeTab === "quota") this.fillDetailQuotaReferral(body, a, featOut);
             else if (activeTab === "network") this.fillDetailNetwork(body, a);
             else this.fillDetailPerms(body, a, featOut);

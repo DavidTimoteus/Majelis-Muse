@@ -481,26 +481,23 @@ class FeatureIn(BaseModel):
 
 @router.post("/api/accounts/{account_id}/feature")
 async def run_account_feature(account_id: str, payload: FeatureIn) -> dict:
-    """Maximize built-in Muse features via the agent itself: quota check,
-    status/memory recap, goals, schedules, VM health — sent to its direct room."""
-    prompt = FEATURE_PROMPTS.get(payload.action)
-    if not prompt:
+    """Run built-in Muse features on the account's dedicated system sidechat (zero Main chat pollution)."""
+    if payload.action not in FEATURE_PROMPTS:
         raise HTTPException(status_code=422, detail="Aksi fitur tidak dikenal.")
     assert _hub_getter is not None
     with db.get_db() as conn:
         acct = db.get_account(conn, account_id)
         if not acct:
             raise HTTPException(status_code=404, detail="Akun tidak ditemukan.")
-        room = db.find_direct_room(conn, account_id)
-        if not room:
-            rid = db.create_room(conn, acct["name"], "direct", [account_id], auto_mode="none")
-            room = db.get_room(conn, rid)
     try:
-        msg = _hub_getter().submit_user_message(room["id"], prompt)
-    except QueueFullError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
+        res = await _hub_getter().run_account_feature_isolated(account_id, payload.action)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        from app.proxy_utils import sanitize_error_text
+        raise HTTPException(status_code=502, detail=sanitize_error_text(str(exc))[:240]) from exc
     log_event("account.feature", account_id=account_id, status=payload.action)
-    return {"ok": True, "room_id": room["id"], "message_id": msg["id"], "action": payload.action}
+    return {**res, "account_id": account_id, "action": payload.action}
 
 
 @router.post("/api/usage/sync")
@@ -1145,7 +1142,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "9.4.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
+    return {"version": "9.5.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -2154,7 +2151,7 @@ async def check_github_updates() -> dict:
     """Check public GitHub Releases/commits for DavidTimoteus/Majelis-Muse (zero token required)."""
     import asyncio as _asyncio
 
-    current = "9.4.0"
+    current = "9.5.0"
     try:
         return await _asyncio.wait_for(_asyncio.to_thread(_fetch_github_latest, current), timeout=12.0)
     except Exception as exc:

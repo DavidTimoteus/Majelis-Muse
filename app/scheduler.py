@@ -142,10 +142,23 @@ class DiscussionScheduler:
                     db.record_schedule_result(conn, item["id"], "skipped", "Semua akun tidur")
                     continue
                 try:
-                    self.hub.submit_user_message(item["room_id"], item["prompt"])
+                    self._dispatch_schedule(conn, item)
                     db.record_schedule_result(conn, item["id"], "ok")
                     fired += 1
                 except Exception as exc:
                     db.record_schedule_result(conn, item["id"], "error", str(exc)[:100])
                 bus.publish("schedules.changed", {"room_id": item["room_id"]})
         return fired
+
+    def _dispatch_schedule(self, conn, item: dict) -> None:
+        if item.get("isolated"):
+            room = db.get_room(conn, item["room_id"])
+            members = [m for m in ((room or {}).get("members") or []) if m.get("enabled", 1)]
+            if room and room.get("kind") == "direct" and len(members) == 1 and hasattr(self.hub, "run_isolated_prompt"):
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(self.hub.run_isolated_prompt(members[0]["id"], item["prompt"]))
+                    return
+                except RuntimeError:
+                    pass
+        self.hub.submit_user_message(item["room_id"], item["prompt"])

@@ -63,34 +63,60 @@ ROUTES: dict[str, dict[str, Any]] = {
     "chat.subscribe": {"http": "POST", "path": "/chat/subscribe"},
     "chat.cancel": {"http": "POST", "path": "/chat/cancel"},
     "session.start": {"http": "POST", "path": "/session/start"},
+    "session.rename": {"http": "POST", "path": "/session/rename"},
+    "session.delete": {"http": "POST", "path": "/session/delete"},
+    "session.archive": {"http": "POST", "path": "/session/archive"},
+    "session.pin": {"http": "POST", "path": "/session/pin"},
+    "session.unpin": {"http": "POST", "path": "/session/unpin"},
     "vm.health": {"http": "GET", "path": "/health"},
+    "vm.enrollment_health": {"http": "GET", "path": "/health/enrollment"},
     "fs.list": {"http": "POST", "path": "/fs/list"},
     "fs.read": {"http": "POST", "path": "/fs/read"},
     "fs.write": {"http": "POST", "path": "/fs/write"},
+    "fs.delete": {"http": "POST", "path": "/fs/delete"},
     "memory.search": {"http": "POST", "path": "/memory/search"},
+    "memory.get": {"http": "POST", "path": "/memory/get"},
     "memory.reindex": {"http": "POST", "path": "/memory/reindex"},
     "memory.consolidate": {"http": "POST", "path": "/memory/consolidate"},
+    "subagents.list": {"http": "GET", "path": "/subagents"},
+    "subagents.status": {"http": "GET", "path": "/subagents/status"},
+    "activity.list": {"http": "GET", "path": "/activity"},
+    "config.get": {"http": "GET", "path": "/config"},
     "computer.context": {"http": "GET", "path": "/api/computer/context"},
+    "computer.preview": {"http": "GET", "path": "/api/computer/previews/{task_id}/{sha256}"},
     "browser.takeover": {"http": "POST", "path": "/api/browser-task/{task_id}/takeover"},
     "browser.release": {"http": "POST", "path": "/api/browser-task/{task_id}/release"},
     "browser.stop": {"http": "POST", "path": "/api/browser-task/{task_id}/stop"},
+    "browser.close": {"http": "POST", "path": "/api/browser-task/{task_id}/close"},
     "egress.approvals": {"http": "GET", "path": "/approvals", "service": 1},
     "egress.approvals.history": {"http": "GET", "path": "/approvals/history", "service": 1},
     "egress.approval.decide": {"http": "POST", "path": "/approvals/{approval_id}/decide", "service": 1},
     "egress.permissions": {"http": "GET", "path": "/permissions", "service": 1},
     "egress.permissions.active": {"http": "GET", "path": "/permissions/active", "service": 1},
     "egress.permissions.hitl": {"http": "PATCH", "path": "/permissions/hitl", "service": 1},
+    "egress.permissions.revoke": {"http": "POST", "path": "/permissions/revoke", "service": 1},
+    "egress.permissions.reset": {"http": "POST", "path": "/permissions/reset", "service": 1},
     "credentials.list": {"http": "GET", "path": "/v1/credentials/list", "service": 3},
     "credentials.register": {"http": "POST", "path": "/v1/credentials/register", "service": 3},
     "credentials.delete": {"http": "POST", "path": "/v1/credentials/delete", "service": 3},
-    "goals.list": {"http": "GET", "path": "/api/goals"},
-    "tasks.list": {"http": "GET", "path": "/api/tasks"},
-    "identity": {"http": "GET", "path": "/api/identity"},
+    "goals.list": {"http": "GET", "path": "/goals"},
+    "goals.delete": {"http": "DELETE", "path": "/goals/{id}"},
+    "tasks.list": {"http": "GET", "path": "/tasks"},
+    "tasks.runs": {"http": "GET", "path": "/tasks/runs"},
+    "tasks.run": {"http": "POST", "path": "/tasks/{job_id}/run"},
+    "tasks.pause": {"http": "POST", "path": "/api/tasks/{job_id}/pause"},
+    "tasks.resume": {"http": "POST", "path": "/api/tasks/{job_id}/resume"},
+    "tasks.delete": {"http": "DELETE", "path": "/api/tasks/{job_id}"},
+    "identity": {"http": "GET", "path": "/identity"},
     "sessions.list": {"http": "GET", "path": "/api/session/list"},
-    "skills.list": {"http": "GET", "path": "/api/skills"},
+    "skills.list": {"http": "GET", "path": "/skills"},
+    "skills.set_disabled": {"http": "POST", "path": "/skills/set-disabled"},
+    "skills.disconnect": {"http": "POST", "path": "/skills/disconnect"},
     "connectors.list": {"http": "GET", "path": "/connectors"},
+    "connectors.accounts": {"http": "GET", "path": "/connectors/{id}/accounts"},
     "connectors.connect_info": {"http": "GET", "path": "/connectors/{id}/connect/info"},
     "connectors.connect": {"http": "POST", "path": "/connectors/{id}/connect"},
+    "connectors.reconnect": {"http": "POST", "path": "/connectors/{id}/reconnect"},
     "connectors.disconnect": {"http": "POST", "path": "/connectors/{id}/disconnect"},
     "chat.unread_count": {"http": "GET", "path": "/chat/unread-count"},
     "voice.active": {"http": "GET", "path": "/api/voice/active-voice"},
@@ -1696,13 +1722,167 @@ class MuseAccountClient:
         out.sort(key=lambda x: (0 if x["is_primary"] else 1, 0 if x["pinned"] else 1, -x["updated_at"]))
         return out
 
-    async def create_side_chat(self) -> str:
+    async def create_side_chat(self, title: str = "") -> str:
         """Start a fresh persistent Side chat session on the agent's Muse VM."""
         gw = await self._gw_live()
         sid = await asyncio.to_thread(_start_fresh_session, gw)
         if not sid:
             raise MuseError("Gagal membuat side chat baru di VM Muse.")
+        clean_title = (title or "").strip()[:80]
+        if clean_title:
+            try:
+                await asyncio.to_thread(
+                    gw.call_json, "session.rename", body={"session_id": sid, "title": clean_title}, timeout=10
+                )
+            except Exception:
+                pass
         return sid
+
+    async def rename_side_chat(self, session_id: str, title: str) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(
+            gw.call_json, "session.rename", body={"session_id": session_id, "title": (title or "").strip()[:80]}, timeout=10
+        )
+        return res if isinstance(res, dict) else {"ok": True}
+
+    async def delete_side_chat(self, session_id: str) -> dict:
+        gw = await self._gw_live()
+        mode = "delete"
+        try:
+            await asyncio.to_thread(
+                gw.call_json, "session.delete", body={"method": "/api/session/delete", "session_id": session_id}, timeout=12
+            )
+        except Exception as exc:
+            msg = str(exc).lower()
+            if not any(k in msg for k in ("404", "405", "not found", "unknown", "disabled")):
+                raise
+            mode = "archive"
+            await asyncio.to_thread(
+                gw.call_json, "session.archive", body={"method": "/api/session/archive", "session_id": session_id}, timeout=12
+            )
+        self._session_seq.pop(session_id, None)
+        self._seen_media_by_session.pop(session_id, None)
+        return {"ok": True, "session_id": session_id, "mode": mode}
+
+    def is_tunnel_open(self) -> bool:
+        return self._gw is not None
+
+    async def list_vm_files(self, path: str = "") -> list[dict]:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(gw.call_json, "fs.list", body={"path": path}, timeout=12)
+        if isinstance(res, dict):
+            return list(res.get("entries") or res.get("files") or [])
+        return list(res) if isinstance(res, list) else []
+
+    async def delete_vm_file(self, path: str) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(gw.call_json, "fs.delete", body={"path": path}, timeout=12)
+        return res if isinstance(res, dict) else {"ok": True}
+
+    async def search_memory(self, query: str, limit: int = 12) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(
+            gw.call_json, "memory.search", body={"query": (query or "").strip()[:300], "limit": max(1, min(limit, 50))}, timeout=15
+        )
+        return res if isinstance(res, dict) else {"results": res if isinstance(res, list) else []}
+
+    async def consolidate_memory(self) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(gw.call_json, "memory.consolidate", body={}, timeout=25)
+        return res if isinstance(res, dict) else {"ok": True}
+
+    async def reindex_memory(self) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(gw.call_json, "memory.reindex", body={}, timeout=25)
+        return res if isinstance(res, dict) else {"ok": True}
+
+    async def _call_optional(self, gw: MuseGateway, method: str, **kwargs: Any) -> Any:
+        try:
+            return await asyncio.to_thread(gw.call_json, method, **kwargs)
+        except Exception:
+            return None
+
+    async def get_vm_health_bundle(self) -> dict:
+        gw = await self._gw_live()
+        health = await self._call_optional(gw, "vm.health", body=None, timeout=10)
+        enroll = await self._call_optional(gw, "vm.enrollment_health", body=None, timeout=10)
+        return {"health": health, "enrollment": enroll}
+
+    async def get_vm_activity(self, limit: int = 25) -> dict:
+        gw = await self._gw_live()
+        act = await self._call_optional(gw, "activity.list", query={"limit": limit}, timeout=12)
+        if act is None:
+            act = await self._call_optional(gw, "activity.list", body=None, timeout=12)
+        cfg = await self._call_optional(gw, "config.get", body=None, timeout=10)
+        return {"activity": act, "config": cfg}
+
+    async def get_subagents_state(self) -> dict:
+        gw = await self._gw_live()
+        items = await self._call_optional(gw, "subagents.list", body=None, timeout=10)
+        status = await self._call_optional(gw, "subagents.status", body=None, timeout=10)
+        return {"subagents": items, "status": status}
+
+    async def get_permissions_full(self) -> dict:
+        base = await self.get_permissions_panel()
+        gw = await self._gw_live()
+        active = await self._call_optional(gw, "egress.permissions.active", body=None, timeout=10)
+        history = await self._call_optional(gw, "egress.approvals.history", body=None, timeout=10)
+        return {**base, "active": active, "history": history}
+
+    async def revoke_permission(self, payload: dict) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(gw.call_json, "egress.permissions.revoke", body=payload, timeout=12)
+        return res if isinstance(res, dict) else {"ok": True}
+
+    async def reset_permissions(self) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(gw.call_json, "egress.permissions.reset", body={}, timeout=12)
+        return res if isinstance(res, dict) else {"ok": True}
+
+    async def connector_reconnect(self, connector_id: str) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(gw.call_json, "connectors.reconnect", path_params={"id": connector_id}, body={}, timeout=15)
+        return res if isinstance(res, dict) else {"ok": True}
+
+    async def connector_accounts(self, connector_id: str) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(gw.call_json, "connectors.accounts", path_params={"id": connector_id}, body=None, timeout=12)
+        return res if isinstance(res, dict) else {"accounts": res if isinstance(res, list) else []}
+
+    async def list_vm_skills(self) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(gw.call_json, "skills.list", body=None, timeout=12)
+        return res if isinstance(res, dict) else {"skills": res if isinstance(res, list) else []}
+
+    async def set_vm_skill_disabled(self, skill_id: str, disabled: bool) -> dict:
+        gw = await self._gw_live()
+        body = {"skill_id": skill_id, "name": skill_id, "disabled": bool(disabled)}
+        res = await asyncio.to_thread(gw.call_json, "skills.set_disabled", body=body, timeout=12)
+        return res if isinstance(res, dict) else {"ok": True}
+
+    async def list_vm_goals(self) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(gw.call_json, "goals.list", body=None, timeout=12)
+        return res if isinstance(res, dict) else {"goals": res if isinstance(res, list) else []}
+
+    async def delete_vm_goal(self, goal_id: str) -> dict:
+        gw = await self._gw_live()
+        res = await asyncio.to_thread(gw.call_json, "goals.delete", path_params={"id": goal_id}, body=None, timeout=12)
+        return res if isinstance(res, dict) else {"ok": True}
+
+    async def list_vm_tasks(self) -> dict:
+        gw = await self._gw_live()
+        tasks = await asyncio.to_thread(gw.call_json, "tasks.list", body=None, timeout=12)
+        runs = await self._call_optional(gw, "tasks.runs", body={}, timeout=10)
+        return {"tasks": tasks, "runs": runs}
+
+    async def act_vm_task(self, job_id: str, action: str) -> dict:
+        gw = await self._gw_live()
+        method_map = {"run": "tasks.run", "pause": "tasks.pause", "resume": "tasks.resume", "delete": "tasks.delete"}
+        method = method_map[action]
+        body = {"job_id": job_id} if action == "run" else None
+        res = await asyncio.to_thread(gw.call_json, method, path_params={"job_id": job_id}, body=body, timeout=15)
+        return res if isinstance(res, dict) else {"ok": True}
 
     async def fetch_session_history(
         self, session_id: str, *, limit: int = 50, agent_id: str = "", agent_name: str = "Muse", room_id: str = ""

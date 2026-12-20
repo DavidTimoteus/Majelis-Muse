@@ -111,7 +111,8 @@ class UsageApiTests(unittest.TestCase):
                     self.assertEqual(bad.status_code, 422)
                     ok = client.post(f"/api/accounts/{aid}/feature", json={"action": "quota"})
                     self.assertEqual(ok.status_code, 200, ok.text)
-                    self.assertTrue(ok.json()["room_id"])
+                    self.assertTrue(ok.json()["isolated"])
+                    self.assertEqual(ok.json()["action"], "quota")
                     with patch("app.hub.MuseHub.sync_all_usage", return_value=1):
                         synced = client.post("/api/usage/sync")
                     self.assertEqual(synced.json()["synced"], 1)
@@ -194,7 +195,7 @@ class OrgFeatureTests(unittest.TestCase):
                     delegated = client.post(f"/api/rooms/{rid}/delegate", json={
                         "title": "Buat klip", "assignee_id": aid}).json()
                     self.assertEqual(delegated["task"]["title"], "Buat klip")
-                    self.assertEqual(client.get("/api/dev/info").json()["version"], "9.4.0")
+                    self.assertEqual(client.get("/api/dev/info").json()["version"], "9.5.0")
                     self.assertEqual(len(client.get("/api/account-creator/plan").json()["steps"]), 4)
                     proxy = client.post(f"/api/accounts/{aid}/proxy-test").json()
                     self.assertFalse(proxy["proxy"])

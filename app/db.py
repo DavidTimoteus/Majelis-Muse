@@ -102,7 +102,9 @@ def _ensure_columns(conn) -> None:
                      "referral_updated_at": "TEXT NOT NULL DEFAULT ''",
                      "has_redeemed_invite": "INTEGER",
                      "avatar_videos_json": "TEXT NOT NULL DEFAULT '{}'",
-                     "linked_email": "TEXT NOT NULL DEFAULT ''"},
+                     "linked_email": "TEXT NOT NULL DEFAULT ''",
+                     "system_session_id": "TEXT NOT NULL DEFAULT ''"},
+        "scheduled_tasks": {"isolated": "INTEGER NOT NULL DEFAULT 0"},
         "workspace_tasks": {"code": "TEXT NOT NULL DEFAULT ''",
                             "expected_output": "TEXT NOT NULL DEFAULT ''",
                             "result_full": "TEXT NOT NULL DEFAULT ''",
@@ -157,6 +159,7 @@ def init_db() -> None:
                 has_redeemed_invite INTEGER,
                 avatar_videos_json TEXT NOT NULL DEFAULT '{}',
                 linked_email TEXT NOT NULL DEFAULT '',
+                system_session_id TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 encrypted_secret BLOB NOT NULL,
                 hint TEXT NOT NULL DEFAULT '',
@@ -241,6 +244,7 @@ def init_db() -> None:
                 last_status TEXT NOT NULL DEFAULT '',
                 last_error TEXT NOT NULL DEFAULT '',
                 run_count INTEGER NOT NULL DEFAULT 0,
+                isolated INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
             );
@@ -456,7 +460,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
              "last_exit_ip, last_exit_country, "
              "enabled, hint, status, org_role, auto_allow, avatar_image, "
              "referral_code, referral_uses_left, referral_reward, referral_updated_at, "
-             "has_redeemed_invite, avatar_videos_json, linked_email, "
+             "has_redeemed_invite, avatar_videos_json, linked_email, system_session_id, "
              "latency_ms, last_error, last_checked_at, color, created_at, updated_at"
     )
     rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
@@ -746,6 +750,20 @@ def update_room(
     if member_roles is not None:
         _apply_member_roles(conn, room_id, member_roles)
     return True
+
+
+def set_account_system_session(conn: sqlite3.Connection, account_id: str, session_id: str) -> None:
+    conn.execute(
+        "UPDATE accounts SET system_session_id = ?, updated_at = ? WHERE id = ?",
+        ((session_id or "")[:120], now_iso(), account_id),
+    )
+
+
+def delete_messages_by_session(conn: sqlite3.Connection, room_id: str, session_id: str) -> int:
+    return conn.execute(
+        "DELETE FROM messages WHERE room_id = ? AND muse_session_id = ?",
+        (room_id, session_id),
+    ).rowcount
 
 
 def set_member_muse_session(conn: sqlite3.Connection, room_id: str, account_id: str, session_id: str) -> None:
@@ -1072,13 +1090,40 @@ def get_schedule(conn: sqlite3.Connection, sid: int) -> dict | None:
     return dict(row) if row else None
 
 
+def list_schedules_for_account(conn: sqlite3.Connection, account_id: str) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT s.*, r.name AS room_name, r.kind AS room_kind
+        FROM scheduled_tasks s
+        JOIN rooms r ON r.id = s.room_id
+        JOIN room_members rm ON rm.room_id = s.room_id
+        WHERE rm.account_id = ?
+        ORDER BY s.id DESC
+        """,
+        (account_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def toggle_schedule(conn: sqlite3.Connection, sid: int, enabled: bool, next_run_at: str | None = None) -> bool:
+    if enabled and next_run_at is not None:
+        return conn.execute(
+            "UPDATE scheduled_tasks SET enabled = 1, next_run_at = ? WHERE id = ?",
+            (next_run_at, sid),
+        ).rowcount > 0
+    return conn.execute(
+        "UPDATE scheduled_tasks SET enabled = ? WHERE id = ?",
+        (1 if enabled else 0, sid),
+    ).rowcount > 0
+
+
 def create_schedule(conn: sqlite3.Connection, fields: dict) -> int:
     cur = conn.execute(
         """
         INSERT INTO scheduled_tasks
             (room_id, name, prompt, schedule_type, time_hm, interval_minutes, weekdays,
-             window_start, window_end, date_start, date_end, timezone, enabled, next_run_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             window_start, window_end, date_start, date_end, timezone, enabled, isolated, next_run_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             fields["room_id"], fields.get("name", "")[:80], fields["prompt"][:4000],
@@ -1087,6 +1132,7 @@ def create_schedule(conn: sqlite3.Connection, fields: dict) -> int:
             fields.get("window_start", ""), fields.get("window_end", ""),
             fields.get("date_start", ""), fields.get("date_end", ""),
             fields.get("timezone", "Asia/Jakarta"), int(bool(fields.get("enabled", True))),
+            int(bool(fields.get("isolated", False))),
             fields.get("next_run_at"), now_iso(),
         ),
     )
