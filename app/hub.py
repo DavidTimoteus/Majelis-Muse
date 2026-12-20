@@ -59,8 +59,13 @@ def extract_mentions(text: str, members: list[dict]) -> tuple[list[dict], bool]:
     return ordered, all_used
 
 
+def _default_synthesizer(enabled: list[dict]) -> dict:
+    return next((m for m in enabled if m.get("org_role") == "mandor"), enabled[0])
+
+
 def _plan_majelis(room: dict, enabled: list[dict]) -> list[tuple[dict, int]]:
-    synth = next((m for m in enabled if m["id"] == room.get("synthesizer_id")), enabled[0])
+    fallback = _default_synthesizer(enabled)
+    synth = next((m for m in enabled if m["id"] == room.get("synthesizer_id")), fallback)
     if len(enabled) == 1:
         return [(enabled[0], 1), (enabled[0], 3)]
     budget = int(room.get("majelis_budget") or 0)
@@ -344,6 +349,7 @@ class MuseHub:
         self._client_last_used: dict[str, float] = {}
         self._session_cache: dict[str, tuple[float, dict]] = {}
         self.max_open_tunnels: int = 10
+        self._media_watch_sem: asyncio.Semaphore = asyncio.Semaphore(3)
         self._room_locks: dict[str, asyncio.Lock] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._tasks: dict[str, asyncio.Task] = {}
@@ -967,15 +973,21 @@ class MuseHub:
         async def _watch() -> None:
             import hashlib as _hashlib
             try:
-                late = await client.poll_late_media(
-                    res.session_id, res.baseline_seq, set(res.media_refs), window_seconds=win
-                )
+                async with self._media_watch_sem:
+                    late = await client.poll_late_media(
+                        res.session_id, res.baseline_seq, set(res.media_refs), window_seconds=win
+                    )
                 if not late:
                     return
                 known_hashes = self._room_known_media_hashes(room_id)
                 fresh = [(d, n) for d, n in late if _hashlib.sha256(d).hexdigest() not in known_hashes]
                 if fresh:
-                    self._save_generated_files(room_id, msg_id, fresh)
+                    saved = self._save_generated_files(room_id, msg_id, fresh)
+                    if saved:
+                        bus.publish("media.ready", {
+                            "room_id": room_id, "message_id": msg_id,
+                            "count": len(saved), "filenames": [s["filename"] for s in saved],
+                        })
             except Exception:
                 log.debug('suppressed exception', exc_info=True)
 
@@ -1187,7 +1199,12 @@ class MuseHub:
             if best:
                 return db.get_account(conn, best["id"])
             for h in db.account_health(conn):
-                if h["id"] != failed_account_id and not h["cooldown"] and h["quota_alert"] != "habis":
+                if (
+                    h["id"] != failed_account_id
+                    and h.get("enabled", 1)
+                    and not h["cooldown"]
+                    and h["quota_alert"] != "habis"
+                ):
                     return db.get_account(conn, h["id"])
         return None
 
@@ -1303,7 +1320,7 @@ class MuseHub:
                 dissent="" if parsed["disent"].strip().lower() in ("tidak ada", "tidak ada.") else parsed["disent"],
                 source_sender=member["name"],
             )
-            if room.get("auto_allow"):
+            if room.get("auto_allow") and db.kv_get(conn, "auto_allow_kill", "0") != "1":
                 approved, _ = db.approve_decision_to_tasks(conn, room["id"], decision["id"])
                 if approved:
                     decision = approved
@@ -1388,6 +1405,12 @@ class MuseHub:
                 last_state_emit[0] = now
                 bus.publish("agent.state", {"room_id": room_id, "account_id": member["id"], "name": member["name"], "state": "typing", "round": round_idx, "total_rounds": total_rounds, "snippet": full_text[-90:]})
 
+        def on_activity(step: dict) -> None:
+            bus.publish("agent.activity", {
+                "room_id": room_id, "message_id": placeholder["id"],
+                "account_id": member["id"], "step": step,
+            })
+
         try:
             client = self._get_client(acct)
         except Exception as exc:
@@ -1395,12 +1418,22 @@ class MuseHub:
             updated = self._finalize_reply_message(room_id, member, placeholder["id"], res, [])
             bus.publish("message.updated", {"room_id": room_id, "message": updated})
             return prev_relay_output
+        import inspect as _inspect
+        reply_kwargs: dict[str, Any] = {
+            "session_id": member.get("muse_session_id") or "",
+            "room_title": room["name"],
+            "attachments": attachments,
+            "on_delta": on_delta,
+            "cancel_event": cancel_ev,
+        }
+        if "on_activity" in _inspect.signature(client.reply).parameters:
+            reply_kwargs["on_activity"] = on_activity
         acct_lock = self._account_locks.setdefault(member["id"], asyncio.Lock())
         approve_task = self._spawn_auto_allow(room, member, client)
         try:
             async with acct_lock:  # one in-flight turn per Muse account, across rooms
                 res: ReplyResult = await asyncio.wait_for(
-                    client.reply(prompt, session_id=member.get("muse_session_id") or "", room_title=room["name"], attachments=attachments, on_delta=on_delta, cancel_event=cancel_ev),
+                    client.reply(prompt, **reply_kwargs),
                     timeout=WATCHDOG_SECONDS,
                 )
         except asyncio.TimeoutError:

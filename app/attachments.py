@@ -29,10 +29,63 @@ class AttachmentError(ValueError):
     """Raised on invalid filename, disallowed type, or oversized upload."""
 
 
-def safe_filename(raw_name: str) -> str:
-    base = Path(raw_name or "file.bin").name
-    cleaned = _SAFE_NAME_RE.sub("_", base).strip(" .")
-    return (cleaned or "file.bin")[:120]
+_MAGIC_PREFIXES: Final[tuple[tuple[bytes, str], ...]] = (
+    (b"\x89PNG\r\n\x1a\n", ".png"),
+    (b"\xff\xd8\xff", ".jpg"),
+    (b"GIF87a", ".gif"),
+    (b"GIF89a", ".gif"),
+    (b"\x1a\x45\xdf\xa3", ".webm"),
+    (b"%PDF-", ".pdf"),
+    (b"PK\x03\x04", ".zip"),
+    (b"ID3", ".mp3"),
+    (b"OggS", ".ogg"),
+)
+
+
+_RIFF_EXT: Final[dict[bytes, str]] = {b"WEBP": ".webp", b"WAVE": ".wav"}
+_FTYP_EXT: Final[dict[bytes, str]] = {b"qt  ": ".mov", b"M4A ": ".m4a", b"M4B ": ".m4a"}
+
+
+def detect_extension_from_magic(data: bytes) -> str:
+    """Detect real media/document extension from magic bytes so files never download as .bin."""
+    head = data[:32] if data else b""
+    for sig, ext in _MAGIC_PREFIXES:
+        if head.startswith(sig):
+            return ext
+    if len(head) >= 12 and head[:4] == b"RIFF":
+        return _RIFF_EXT.get(head[8:12], "")
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return _FTYP_EXT.get(head[8:12], ".mp4")
+    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+        return ".mp3"
+    return ""
+
+
+def safe_filename(raw_name: str, data: bytes = b"") -> str:
+    base = Path(raw_name or "file").name
+    cleaned = _SAFE_NAME_RE.sub("_", base).strip(" .") or "file"
+    ext = Path(cleaned).suffix.lower()
+    if (not ext or ext in (".bin", ".octet-stream")) and data:
+        detected = detect_extension_from_magic(data)
+        if detected:
+            stem = Path(cleaned).stem.strip(" .") or "media"
+            cleaned = f"{stem}{detected}"
+    return cleaned[:120]
+
+
+def unique_target_path(directory: Path, filename: str) -> Path:
+    """Return a non-overwriting path inside directory: file.mp4 -> file (2).mp4."""
+    clean = safe_filename(filename)
+    candidate = directory / clean
+    if not candidate.exists():
+        return candidate
+    stem = Path(clean).stem
+    suffix = Path(clean).suffix
+    for idx in range(2, 1000):
+        alt = directory / f"{stem} ({idx}){suffix}"
+        if not alt.exists():
+            return alt
+    return directory / f"{stem}-{uuid.uuid4().hex[:6]}{suffix}"
 
 
 class AttachmentStore:
@@ -54,7 +107,7 @@ class AttachmentStore:
         if len(data) > limit:
             mb = limit // (1024 * 1024)
             raise AttachmentError(f"Ukuran file melebihi batas {mb} MB.")
-        clean = safe_filename(filename)
+        clean = safe_filename(filename, data)
         ext = Path(clean).suffix.lower()
         if ext not in ALLOWED_EXTENSIONS:
             raise AttachmentError(f"Format file {ext or '(tanpa ekstensi)'} tidak diizinkan.")

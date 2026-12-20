@@ -191,6 +191,154 @@ def maybe_auto_backup(db_file: Path, *, max_age_hours: float = 24.0, keep: int =
     return create_online_backup(db_file, target_dir, label="auto", keep=keep)
 
 
+def _resolve_backup_path(db_file: Path, filename: str, backup_dir: Path | None) -> tuple[Path, Path]:
+    target_dir = (backup_dir or (db_file.parent / "backup")).resolve()
+    clean_name = Path(filename or "").name
+    if not clean_name or not clean_name.startswith("musehub-") or not clean_name.endswith(".db"):
+        raise ValueError("Nama file backup tidak valid.")
+    src_path = (target_dir / clean_name).resolve()
+    if not src_path.is_relative_to(target_dir) or not src_path.is_file():
+        raise FileNotFoundError("File backup tidak ditemukan.")
+    return target_dir, src_path
+
+
+def _assert_integrity_ok(conn: sqlite3.Connection, label: str) -> None:
+    check = conn.execute("PRAGMA integrity_check").fetchone()
+    if not check or str(check[0]).lower() != "ok":
+        raise RuntimeError(f"{label} gagal integrity_check: {check}")
+
+
+_BUNDLE_MAGIC = b"MJLBK1"
+
+
+def _derive_bundle_key(passphrase: str, salt: bytes) -> bytes:
+    import hashlib
+
+    pw = (passphrase or "").encode("utf-8")
+    if len(pw) < 8:
+        raise ValueError("Passphrase backup minimal 8 karakter.")
+    return hashlib.scrypt(pw, salt=salt, n=2**16, r=8, p=1, dklen=32, maxmem=128 * 1024 * 1024)
+
+
+def export_encrypted_bundle(db_file: Path, key_path: Path, passphrase: str) -> bytes:
+    """Create a passphrase-encrypted portable bundle (musehub.db + secret.key) using scrypt + AES-256-GCM."""
+    import io
+    import zipfile
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    if not db_file.exists():
+        raise FileNotFoundError(f"Database file not found: {db_file}")
+    tmp_db = db_file.with_suffix(".bundle.tmp")
+    src = sqlite3.connect(str(db_file), timeout=15.0)
+    dst = sqlite3.connect(str(tmp_db), timeout=15.0)
+    try:
+        src.backup(dst)
+        dst.commit()
+        _assert_integrity_ok(dst, "Backup bundle")
+    finally:
+        dst.close()
+        src.close()
+    try:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("musehub.db", tmp_db.read_bytes())
+            if key_path.is_file():
+                zf.writestr("secret.key", key_path.read_bytes())
+    finally:
+        tmp_db.unlink(missing_ok=True)
+    salt = os.urandom(16)
+    nonce = os.urandom(12)
+    key = _derive_bundle_key(passphrase, salt)
+    ct = AESGCM(key).encrypt(nonce, buf.getvalue(), _BUNDLE_MAGIC)
+    return _BUNDLE_MAGIC + salt + nonce + ct
+
+
+def _extract_bundle_zip(bundle: bytes, passphrase: str) -> tuple[bytes, bytes | None]:
+    import io
+    import zipfile
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    if not bundle.startswith(_BUNDLE_MAGIC) or len(bundle) < 6 + 16 + 12 + 16:
+        raise ValueError("Format file backup terenkripsi (.mjbak) tidak valid.")
+    salt, nonce, ct = bundle[6:22], bundle[22:34], bundle[34:]
+    key = _derive_bundle_key(passphrase, salt)
+    try:
+        plain = AESGCM(key).decrypt(nonce, ct, _BUNDLE_MAGIC)
+    except InvalidTag as exc:
+        raise ValueError("Passphrase salah atau file backup rusak.") from exc
+    with zipfile.ZipFile(io.BytesIO(plain), "r") as zf:
+        if "musehub.db" not in zf.namelist():
+            raise ValueError("Arsip backup tidak memuat musehub.db.")
+        db_bytes = zf.read("musehub.db")
+        key_bytes = zf.read("secret.key") if "secret.key" in zf.namelist() else None
+    return db_bytes, key_bytes
+
+
+def import_encrypted_bundle(bundle: bytes, passphrase: str, db_file: Path, key_path: Path) -> dict[str, Any]:
+    """Verify & atomically restore a passphrase-encrypted .mjbak bundle with pre-restore safety backup."""
+    db_bytes, key_bytes = _extract_bundle_zip(bundle, passphrase)
+    tmp_in = db_file.with_suffix(".restore.tmp")
+    tmp_in.write_bytes(db_bytes)
+    try:
+        chk = sqlite3.connect(str(tmp_in), timeout=15.0)
+        try:
+            _assert_integrity_ok(chk, "Bundle DB")
+        finally:
+            chk.close()
+        safety = create_online_backup(db_file, label="pre-import", keep=10) if db_file.exists() else None
+        if key_bytes is not None and len(key_bytes) == 32:
+            key_path.parent.mkdir(parents=True, exist_ok=True)
+            k_tmp = key_path.with_suffix(".key.tmp")
+            fd = os.open(k_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(key_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(k_tmp, key_path)
+        src = sqlite3.connect(str(tmp_in), timeout=15.0)
+        dst = sqlite3.connect(str(db_file), timeout=15.0)
+        try:
+            src.backup(dst)
+            dst.commit()
+            _assert_integrity_ok(dst, "Pasca-impor DB")
+        finally:
+            dst.close()
+            src.close()
+    finally:
+        tmp_in.unlink(missing_ok=True)
+    return {
+        "ok": True,
+        "integrity": "ok",
+        "key_restored": bool(key_bytes is not None and len(key_bytes) == 32),
+        "safety_backup": safety["file"] if safety else "",
+    }
+
+
+def restore_online_backup(db_file: Path, filename: str, backup_dir: Path | None = None) -> dict[str, Any]:
+    """Restore a verified backup safely: validate path, verify integrity, take pre-restore safety backup, then swap."""
+    target_dir, src_path = _resolve_backup_path(db_file, filename, backup_dir)
+    src = sqlite3.connect(str(src_path), timeout=15.0)
+    try:
+        _assert_integrity_ok(src, "Backup korup /")
+        safety = create_online_backup(db_file, target_dir, label="pre-restore", keep=10) if db_file.exists() else None
+        dst = sqlite3.connect(str(db_file), timeout=15.0)
+        try:
+            src.backup(dst)
+            dst.commit()
+            _assert_integrity_ok(dst, "Verifikasi pasca-restore")
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    return {
+        "ok": True,
+        "restored_from": src_path.name,
+        "safety_backup": safety["file"] if safety else "",
+        "integrity": "ok",
+    }
+
+
 def list_backups(db_file: Path, backup_dir: Path | None = None) -> list[dict[str, Any]]:
     target_dir = backup_dir or (db_file.parent / "backup")
     if not target_dir.exists():

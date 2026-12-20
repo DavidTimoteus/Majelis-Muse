@@ -325,6 +325,40 @@ def rank_handoff_candidates(conn: sqlite3.Connection, source_account_id: str) ->
     return ranked
 
 
+def _pooled_sort_key(item: dict[str, Any], strategy: str, in_flight: dict[str, int]) -> tuple:
+    lat = item["latency_ms"] if item["latency_ms"] > 0 else 999_999
+    busy = int(in_flight.get(item["id"], 0))
+    if strategy == "lowest-latency":
+        return (not item["eligible"], lat, busy, -item["score"])
+    if strategy == "least-busy":
+        return (not item["eligible"], busy, -item["score"], lat)
+    return (not item["eligible"], -item["score"], busy, lat)
+
+
+def pick_pooled_account(
+    conn: sqlite3.Connection,
+    strategy: str = "best-quota",
+    *,
+    in_flight: dict[str, int] | None = None,
+    exclude_ids: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """Select an awake eligible account for /v1/chat/completions pooled routing."""
+    ensure_schema(conn)
+    excl = exclude_ids or set()
+    accounts = [a for a in db.list_accounts(conn) if a.get("enabled", 1) and a["id"] not in excl]
+    if not accounts:
+        return None
+    usage_map = {u["account_id"]: u for u in db.usage_summary(conn)}
+    breakers = {b["target_id"]: b for b in list_breakers(conn, scope="account")}
+    ranked = [
+        _score_candidate(a, usage_map.get(a["id"], {}), breakers.get(a["id"], {"state": "closed"}))
+        for a in accounts
+    ]
+    ranked.sort(key=lambda x: _pooled_sort_key(x, strategy, in_flight or {}))
+    best = ranked[0] if ranked else None
+    return best if best and best.get("eligible") else None
+
+
 def build_handoff_summary(messages: list[dict[str, Any]], *, max_messages: int = 12, max_chars: int = 2400) -> str:
     """Build a compact plain-text recap of the latest room turns for cross-account handoff."""
     lines: list[str] = []

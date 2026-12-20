@@ -1,4 +1,4 @@
-"""Majelis Muse Studio v6.10.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
+"""Majelis Muse Studio v9.3.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import db
-from app.attachments import AttachmentError, AttachmentStore
+from app.attachments import AttachmentError, AttachmentStore, safe_filename
 from app.auditlog import log_event
 from app.avatar_utils import delete_avatar_files
 from app.events import bus
@@ -27,6 +27,7 @@ from app.muse_cookies import CookieParseError, mask_cookies, parse_cookies
 from app.muse_login import BrowserLoginError, BrowserLoginManager
 from app.proxy_utils import is_masked_proxy, mask_proxy_url, normalize_proxy_url
 from app.routes_muse_power import bind_power_hub
+from app.routes_v1 import bind_v1_hub
 from app.routes_workspace import bind_hub_getter, bind_wg_bridge, reload_wg_from_db
 from app.scheduler import DiscussionScheduler, ScheduleError, compute_next_run
 from app.security import StudioSecurityMiddleware
@@ -61,7 +62,8 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-app = FastAPI(title="Majelis Muse Studio", version="6.10.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+APP_VERSION = "9.3.0"
+app = FastAPI(title="Majelis Muse Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -72,6 +74,7 @@ def service_worker() -> FileResponse:
 bind_wg_bridge(lambda: WG_BRIDGE)
 app.include_router(bind_hub_getter(lambda: HUB))
 app.include_router(bind_power_hub(lambda: HUB))
+app.include_router(bind_v1_hub(lambda: HUB))
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +177,7 @@ def index() -> FileResponse:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "mode": "pure-muse", "version": "6.10.0"}
+    return {"status": "ok", "mode": "pure-muse", "version": APP_VERSION}
 
 
 @app.get("/api/events")
@@ -405,6 +408,12 @@ async def muse_login_start(payload: LoginStartIn) -> dict:
 
 @app.post("/api/muse/login/complete")
 async def muse_login_complete(payload: LoginCompleteIn) -> dict:
+    with db.get_db() as conn:
+        dup = conn.execute(
+            "SELECT 1 FROM accounts WHERE name = ?", (payload.name.strip()[:48],)
+        ).fetchone()
+    if dup:
+        raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai. Ganti nama lalu klik Selesaikan lagi (tanpa ulang OTP).")
     try:
         res = await LOGIN_MANAGER.complete(payload.session_id, payload.code)
     except BrowserLoginError as exc:
@@ -447,7 +456,8 @@ async def muse_login_complete(payload: LoginCompleteIn) -> dict:
                 linked_email=str(res.get("email") or "").strip() or None,
             )
         except sqlite3.IntegrityError as exc:
-            raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai.") from exc
+            raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai. Ganti nama lalu klik Selesaikan lagi.") from exc
+    LOGIN_MANAGER.consume_completed(payload.session_id)
     bus.publish("accounts.changed", {"account_id": aid})
     return {"ok": True, "needs_more": False, "id": aid}
 
@@ -621,12 +631,14 @@ def serve_media(att_id: str, download: int = 0) -> FileResponse:
         path = UPLOAD_STORE.resolve_path(att["storage_rel"])
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="File tidak ada di disk.") from exc
+    raw_head = path.read_bytes()[:32] if download else b""
+    dl_name = safe_filename(att["filename"], raw_head)
     mime = str(att["mime_type"] or "").split(";")[0].strip().lower()
     is_inline = not download and (mime.startswith(_INLINE_SAFE_TYPES) or mime in _INLINE_DOC_MIMES)
     resp = FileResponse(
         path,
         media_type=mime or "application/octet-stream",
-        filename=att["filename"],
+        filename=dl_name,
         content_disposition_type="inline" if is_inline else "attachment",
     )
     resp.headers["Content-Security-Policy"] = "sandbox"

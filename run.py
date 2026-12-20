@@ -25,7 +25,7 @@ def ensure_port_free(host: str, port: int) -> None:
             raise RuntimeError(f"Port {port} sudah digunakan proses lain.") from exc
 
 
-def backup() -> None:
+def backup(passphrase: str = "") -> None:
     DATA.mkdir(parents=True, exist_ok=True)
     folder = DATA / "backup"
     folder.mkdir(parents=True, exist_ok=True)
@@ -34,13 +34,25 @@ def backup() -> None:
     if not src.exists():
         print("Belum ada musehub.db untuk dibackup.")
         return
+    key = DATA / "secret.key"
+    if passphrase:
+        from app.db_maintenance import export_encrypted_bundle
+
+        blob = export_encrypted_bundle(src, key, passphrase)
+        target = folder / f"musehub-{stamp}.mjbak"
+        target.write_bytes(blob)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        print(f"Backup terenkripsi (AES-256-GCM + scrypt) dibuat: {target}")
+        return
     target = folder / f"musehub-{stamp}.db"
     conn = sqlite3.connect(str(src))
     try:
         conn.execute("VACUUM INTO ?", (str(target),))
     finally:
         conn.close()
-    key = DATA / "secret.key"
     if key.exists():
         key_copy = folder / f"secret-{stamp}.key"
         shutil.copy2(key, key_copy)
@@ -50,8 +62,7 @@ def backup() -> None:
         except OSError:
             pass
         print("PERINGATAN: backup berisi secret.key plaintext di sebelah database.")
-        print("Siapa pun yang memegang folder backup bisa membuka cookie Muse.")
-        print("Enkripsi arsip backup sebelum dipindah/disimpan di tempat lain.")
+        print("Gunakan --passphrase <min 8 char> untuk membuat bundle .mjbak terenkripsi.")
     print(f"Backup dibuat: {target}")
 
 
@@ -59,9 +70,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Majelis Muse — Multi-Account muse.ai Hub")
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--backup", action="store_true")
+    parser.add_argument("--passphrase", default="", help="Passphrase (min 8 char) untuk backup terenkripsi .mjbak")
     args = parser.parse_args()
     if args.backup:
-        backup()
+        backup(args.passphrase)
         return
     ensure_port_free(HOST, args.port)
     import uvicorn

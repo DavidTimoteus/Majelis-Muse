@@ -110,25 +110,54 @@ function buildEmailRow(app, a) {
     return row;
 }
 
+function buildSleepSwitch(app, a, awake) {
+    const sw = app.el("button", `sleep-switch${awake ? " is-on" : ""}`);
+    sw.type = "button";
+    sw.title = awake ? `Tidurkan ${a.name} (hemat RAM, login tetap tersimpan)` : `Bangunkan ${a.name}`;
+    sw.setAttribute("role", "switch");
+    sw.setAttribute("aria-checked", String(awake));
+    sw.setAttribute("aria-label", sw.title);
+    sw.append(app.el("span", "sleep-knob"));
+    sw.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        sw.disabled = true;
+        try {
+            const next = !awake;
+            await app.api(`/api/accounts/${encodeURIComponent(a.id)}/enabled`, {
+                method: "POST",
+                body: JSON.stringify({ enabled: next }),
+            });
+            app.toast(`${a.name}: ${next ? "dibangunkan (aktif)." : "tidur hemat RAM (cookie aman)."}`);
+            await app.loadAccounts();
+        } catch (err) { app.toast(err.message, true); } finally { sw.disabled = false; }
+    });
+    return sw;
+}
+
+function agentSubLabel(a, awake) {
+    if (!awake) return "Tidur (hemat RAM)";
+    const parts = [a.desk_role || "Agen Muse"];
+    if (a.linked_email) parts.push(a.linked_email);
+    else if (a.referral_code) parts.push(`Ref ${a.referral_code}`);
+    return parts.join(" · ");
+}
+
 function buildAgentListItem(app, a, idx, active) {
+    const awake = a.enabled !== 0;
+    const row = app.el("div", `agent-list-row${active ? " active" : ""}${awake ? "" : " is-sleeping"}`);
     const card = app.el("button", `agent-list-item${active ? " active" : ""}`);
     card.type = "button";
-    card.append(app.avatarNode(a, idx, 38));
+    card.append(app.avatarNode(a, idx, 38, { animated: awake && a.status === "online" }));
     const meta = app.el("div", "agent-list-meta");
-    const subParts = [a.desk_role || "Agen Muse"];
-    if (a.linked_email) subParts.push(a.linked_email);
-    else if (a.referral_code) subParts.push(`Ref ${a.referral_code}`);
-    meta.append(
-        app.el("strong", "", a.name),
-        app.el("small", "muted", subParts.join(" · ")),
-    );
+    meta.append(app.el("strong", "", a.name), app.el("small", "muted", agentSubLabel(a, awake)));
     const u = app.usageById?.[a.id];
-    if (u) meta.append(app.buildMiniQuotaEl(u));
-    const dot = app.el("span", `status-dot${a.status === "online" ? " online" : ""}`);
-    dot.title = a.status === "online" ? "VM online" : (a.last_error || "siap");
+    if (u && awake) meta.append(app.buildMiniQuotaEl(u));
+    const dot = app.el("span", `status-dot${awake && a.status === "online" ? " online" : ""}`);
+    dot.title = !awake ? "Tidur (hemat RAM, sesi tersimpan)" : (a.status === "online" ? "VM online" : (a.last_error || "siap"));
     card.append(meta, dot);
     card.addEventListener("click", () => { app.selectedAgentId = a.id; app.renderAgentsView(); });
-    return card;
+    row.append(card, buildSleepSwitch(app, a, awake));
+    return row;
 }
 
 function agentStatusSummary(a) {
@@ -349,7 +378,10 @@ const viewMethods = {
             loadActiveViewData(this, valid);
         },
 
-        renderAgentsView() { this.renderAgentCards(); },
+        renderAgentsView() {
+            this.renderAgentCards();
+            if (this._agentsViewMode === "matrix") this.renderAgentsMatrix?.();
+        },
 
         renderAgentCards() {
             const listCol = document.getElementById("agentsListCol");

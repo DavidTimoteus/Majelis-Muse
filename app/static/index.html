@@ -49,6 +49,11 @@
         </button>
         <div class="act-spacer"></div>
         <span id="studioClock" class="rail-clock mono" title="Waktu studio (WIB)">--:--</span>
+        <button id="approvalInboxBtn" class="act-btn act-inbox-btn" type="button" title="Kotak Izin Menunggu (Sentinel)" aria-label="Buka Kotak Izin Menunggu">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            <span id="approvalInboxBadge" class="approval-badge mono" hidden>0</span>
+            <span>Izin</span>
+        </button>
         <button id="openTalkRailBtn" class="act-btn act-talk-btn" type="button" title="Talk to Muse (Suara Langsung)" aria-label="Buka Talk to Muse">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/></svg>
             <span>Talk</span>
@@ -320,6 +325,7 @@
                         <small id="agentsCountBadge" class="muted">Memuat…</small>
                     </div>
                     <div class="page-head-acts">
+                        <button id="agentsViewModeBtn" class="btn soft sm" type="button">Tampilan: Kartu</button>
                         <button id="autoApproveAllOnBtn" class="btn soft sm" type="button">Auto-Approve Semua: ON</button>
                         <button id="autoApproveAllOffBtn" class="btn soft sm" type="button">Matikan Semua</button>
                         <button id="addAgentBtn" class="btn primary sm" type="button">+ Tambah Agen</button>
@@ -329,6 +335,7 @@
                     <div id="agentsListCol" class="agents-list-col" aria-label="Daftar agen muse.ai"></div>
                     <div id="agentDetailCol" class="agent-detail-col" aria-label="Detail agen terpilih"></div>
                 </div>
+                <div id="agentsMatrixView" class="agents-matrix-view" hidden aria-label="Tabel matriks agen muse.ai"></div>
             </div>
 
             <!-- 2. Kuota & Referral -->
@@ -423,8 +430,10 @@
                         </div>
                         <div class="row-gap" style="margin:8px 0">
                             <button id="checkAllProxiesBtn" class="btn soft sm" type="button">Uji Semua TLS muse.ai</button>
+                            <button id="leakTestBtn" class="btn soft sm" type="button">Uji Kebocoran IP</button>
                             <button id="pruneProxiesBtn" class="btn danger sm" type="button">Buang Proxy Rusak</button>
                         </div>
+                        <div id="leakTestResult" class="leak-result" hidden></div>
                         <div id="proxyPanel" class="agent-cards"></div>
                     </div>
 
@@ -444,8 +453,29 @@
                             </select>
                             <button id="reloadWgBtn" class="btn soft sm" type="button">Reload</button>
                         </div>
+                        <div class="row-gap">
+                            <button id="installSingBoxBtn" class="btn primary sm" type="button" hidden>Pasang sing-box Otomatis</button>
+                        </div>
                         <textarea id="wgConf" rows="7" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.2.0.2/32&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = host:51820"></textarea>
                         <button id="importWgBtn" class="btn soft sm block" type="button">Impor .conf WireGuard → Port SOCKS5 Lokal</button>
+                        <div class="xray-import-box">
+                            <small class="muted">Atau tempel link <code>vless://</code> / <code>vmess://</code> (opsional, jalur sing-box non-UDP):</small>
+                            <div class="proxy-form-grid">
+                                <input id="xrayLabel" type="text" placeholder="Label (mis. VLESS-SG)" maxlength="80">
+                                <select id="xrayRegion" aria-label="Region VLESS/VMess">
+                                    <option value="SG">SG</option>
+                                    <option value="JP">JP</option>
+                                    <option value="US">US</option>
+                                    <option value="DE">DE</option>
+                                    <option value="NL">NL</option>
+                                    <option value="UK">UK</option>
+                                </select>
+                                <div class="proxy-url-row">
+                                    <input id="xrayUri" type="text" placeholder="vless://... atau vmess://...">
+                                    <button id="importXrayBtn" class="btn soft sm" type="button">Impor Link</button>
+                                </div>
+                            </div>
+                        </div>
                         <div id="wgPanel" class="agent-cards"></div>
                     </details>
                 </div>
@@ -485,7 +515,8 @@
                                 <div class="ledger-row"><span class="muted">Cookie &amp; Kredensial</span><span class="org-pill mono ok">AES-256-GCM</span></div>
                                 <div class="ledger-row"><span class="muted">Anti DNS Leak</span><span class="org-pill mono ok">socks5h:// Auto</span></div>
                                 <div class="ledger-row"><span class="muted">Mode Workspace</span><span class="org-pill mono">Pure muse.ai</span></div>
-                                <div class="ledger-row"><span class="muted">Cache Offline PWA</span><span class="org-pill mono">majelis-shell-v27</span></div>
+                                <div class="ledger-row"><span class="muted">Cache Offline PWA</span><span id="pwaCacheLabel" class="org-pill mono">majelis-shell-v42</span></div>
+                                <div class="ledger-row"><span class="muted">Notifikasi Browser</span><button id="notifOptInBtn" class="btn soft sm" type="button" aria-pressed="false">Aktifkan Notifikasi Browser</button></div>
                             </div>
                         </div>
                     </div>
@@ -823,6 +854,23 @@
         <div class="modal-foot">
             <button class="btn soft" data-close="handoffModal" type="button">Batal</button>
             <button id="hoSubmitBtn" class="btn primary" type="button">Pindah &amp; Lanjut</button>
+        </div>
+    </div>
+</div>
+
+<!-- Global Approval Inbox Modal -->
+<div id="approvalInboxModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="approvalInboxTitle">
+    <div class="modal-card glass">
+        <div class="modal-head">
+            <div><span class="mono drawer-eyebrow">SENTINEL APPROVAL INBOX</span><h2 id="approvalInboxTitle">Izin Agen Menunggu</h2></div>
+            <button class="icon-btn" data-close="approvalInboxModal" type="button" aria-label="Tutup"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+        </div>
+        <div class="modal-body">
+            <div class="row-between">
+                <small id="approvalInboxNote" class="muted">Memeriksa izin Sentinel…</small>
+                <button id="approvalInboxRefreshBtn" class="btn soft sm" type="button">Muat Ulang</button>
+            </div>
+            <div id="approvalInboxList" class="agent-cards"></div>
         </div>
     </div>
 </div>

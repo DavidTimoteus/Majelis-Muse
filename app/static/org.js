@@ -502,6 +502,97 @@ function appElRow(app, left, right) {
     return row;
 }
 
+function buildUpdateCheckBtn(app) {
+    const updBtn = app.el("button", "btn soft sm", "Cek Pembaruan GitHub");
+    updBtn.type = "button";
+    updBtn.addEventListener("click", async () => {
+        updBtn.disabled = true; updBtn.textContent = "Mengecek…";
+        try {
+            const u = await app.api("/api/admin/updates/check");
+            if (!u.ok) app.toast(u.detail || "Gagal mengecek pembaruan.", true);
+            else if (u.update_available) app.toast(`Tersedia versi baru: v${u.latest_version} (sekarang v${u.current_version}).`);
+            else if (u.source === "commit") app.toast(`Versi v${u.current_version} aktif · commit main terbaru: ${u.latest_version}.`);
+            else app.toast(`Sudah versi terbaru (v${u.current_version}).`);
+        } catch (e) { app.toast(e.message, true); } finally { updBtn.disabled = false; updBtn.textContent = "Cek Pembaruan GitHub"; }
+    });
+    return updBtn;
+}
+
+function buildBackupRow(app, bk, kb) {
+    const row = app.el("div", "ledger-row");
+    const right = app.el("div", "row-gap");
+    const resBtn = app.el("button", "btn soft sm", "Pulihkan");
+    resBtn.type = "button";
+    resBtn.addEventListener("click", async () => {
+        if (!window.confirm(`Pulihkan database dari ${bk.file}? Backup pengaman otomatis dibuat dulu.`)) return;
+        resBtn.disabled = true; resBtn.textContent = "Memulihkan…";
+        try {
+            const r = await app.api("/api/admin/db/restore", { method: "POST", body: JSON.stringify({ file: bk.file }) });
+            app.toast(`Database dipulihkan dari ${r.restored_from}. Backup pengaman: ${r.safety_backup}`);
+            await app.loadAccounts();
+            await app.loadRooms();
+            app.loadDevTools();
+        } catch (e) { app.toast(e.message, true); } finally { resBtn.disabled = false; resBtn.textContent = "Pulihkan"; }
+    });
+    right.append(app.el("small", "muted mono", kb(bk.bytes)), resBtn);
+    row.append(app.el("span", "mono", bk.file), right);
+    return row;
+}
+
+async function downloadEncryptedBackup(app, pw, btn) {
+    if (pw.length < 8) { app.toast("Passphrase minimal 8 karakter.", true); return; }
+    btn.disabled = true;
+    try {
+        const res = await fetch("/api/admin/db/export-encrypted", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Requested-With": "MajelisStudio" },
+            body: JSON.stringify({ passphrase: pw }),
+        });
+        if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.detail || `HTTP ${res.status}`); }
+        const url = URL.createObjectURL(await res.blob());
+        const a = document.createElement("a");
+        a.href = url; a.download = "majelis-backup.mjbak"; a.click();
+        URL.revokeObjectURL(url);
+        app.toast("Backup terenkripsi .mjbak berhasil diunduh.");
+    } catch (e) { app.toast(e.message, true); } finally { btn.disabled = false; }
+}
+
+async function uploadEncryptedBackup(app, file, pw, btn) {
+    if (!file || !window.confirm(`Pulihkan database & kunci dari ${file.name}?`)) return;
+    const fd = new FormData(); fd.append("file", file); fd.append("passphrase", pw);
+    btn.disabled = true;
+    try {
+        const r = await app.api("/api/admin/db/import-encrypted", { method: "POST", body: fd });
+        app.toast(`Backup terenkripsi dipulihkan (schema v${r.user_version ?? "?"}).`);
+        await app.loadAccounts(); await app.loadRooms(); app.loadDevTools();
+    } catch (e) { app.toast(e.message, true); } finally { btn.disabled = false; }
+}
+
+function buildEncryptedBackupRow(app) {
+    const wrap = app.el("div", "row-gap");
+    const pwIn = document.createElement("input");
+    pwIn.type = "password";
+    pwIn.placeholder = "Passphrase backup (.mjbak, min 8)";
+    pwIn.setAttribute("aria-label", "Passphrase backup terenkripsi");
+    const expBtn = app.el("button", "btn soft sm", "Ekspor .mjbak");
+    expBtn.type = "button";
+    expBtn.addEventListener("click", () => downloadEncryptedBackup(app, pwIn.value, expBtn));
+    const fileIn = document.createElement("input");
+    fileIn.type = "file"; fileIn.accept = ".mjbak"; fileIn.hidden = true;
+    const impBtn = app.el("button", "btn soft sm", "Impor .mjbak");
+    impBtn.type = "button";
+    impBtn.addEventListener("click", () => {
+        if (pwIn.value.length < 8) { app.toast("Isi passphrase dulu sebelum impor .mjbak.", true); return; }
+        fileIn.click();
+    });
+    fileIn.addEventListener("change", () => {
+        const f = fileIn.files?.[0]; fileIn.value = "";
+        uploadEncryptedBackup(app, f, pwIn.value, impBtn);
+    });
+    wrap.append(pwIn, expBtn, impBtn, fileIn);
+    return wrap;
+}
+
 function buildDbHealthCard(app, dbh) {
     const card = app.el("div", "bento-cell org-section-card");
     const head = app.el("div", "row-between");
@@ -541,14 +632,10 @@ function buildDbHealthCard(app, dbh) {
             app.loadDevTools();
         } catch (e) { app.toast(e.message, true); } finally { mtBtn.disabled = false; mtBtn.textContent = "Rapikan & Optimasi"; }
     });
-    acts.append(bkBtn, mtBtn);
+    acts.append(bkBtn, mtBtn, buildUpdateCheckBtn(app));
     const bkList = app.el("div", "ledger-list");
-    for (const bk of (dbh.backups || []).slice(0, 5)) {
-        const row = app.el("div", "ledger-row");
-        row.append(app.el("span", "mono", bk.file), app.el("small", "muted mono", kb(bk.bytes)));
-        bkList.append(row);
-    }
-    card.append(head, meta, acts, ...(bkList.childElementCount ? [bkList] : [app.el("small", "muted", "Belum ada file backup online.")]));
+    for (const bk of (dbh.backups || []).slice(0, 5)) bkList.append(buildBackupRow(app, bk, kb));
+    card.append(head, meta, acts, buildEncryptedBackupRow(app), ...(bkList.childElementCount ? [bkList] : [app.el("small", "muted", "Belum ada file backup online.")]));
     return card;
 }
 

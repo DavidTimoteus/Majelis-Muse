@@ -109,10 +109,16 @@ class DiscussionScheduler:
     async def _loop(self) -> None:
         while True:
             try:
-                await asyncio.to_thread(self.tick_once)
+                self.tick_once()
             except Exception:
                 log.exception("scheduler tick failed")
             await asyncio.sleep(self.tick_seconds)
+
+    def _room_has_awake_member(self, conn, room_id: str) -> bool:
+        room = db.get_room(conn, room_id)
+        if not room:
+            return False
+        return any(m.get("enabled", 1) for m in (room.get("members") or []))
 
     def tick_once(self, *, now_utc: datetime | None = None) -> int:
         now = now_utc or datetime.now(timezone.utc)
@@ -131,6 +137,9 @@ class DiscussionScheduler:
                     continue
                 if (now - due) > timedelta(minutes=GRACE_MINUTES):
                     db.record_schedule_result(conn, item["id"], "skipped", "Lewat 15 menit")
+                    continue
+                if not self._room_has_awake_member(conn, item["room_id"]):
+                    db.record_schedule_result(conn, item["id"], "skipped", "Semua akun tidur")
                     continue
                 try:
                     self.hub.submit_user_message(item["room_id"], item["prompt"])

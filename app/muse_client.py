@@ -512,10 +512,58 @@ class _SubscribeTracker:
         self.order: list[str] = []
         self.delta_mids: set[str] = set()
         self.refs: list[str] = []
+        self.activities: list[dict[str, str]] = []
         self.last_seq: int = 0
         self.done: bool = False
         self.started_turn: bool = False
         self._last_emitted: str = ""
+        self._last_activity_key: str = ""
+
+    def _record_activity(self, kind: str, label: str, detail: str = "", status: str = "running") -> dict[str, str] | None:
+        key = f"{kind}:{label}:{detail[:60]}:{status}"
+        if key == self._last_activity_key:
+            return None
+        self._last_activity_key = key
+        step = {"kind": kind, "label": label[:48], "detail": detail[:120], "status": status}
+        self.activities.append(step)
+        if len(self.activities) > 24:
+            self.activities = self.activities[-24:]
+        return step
+
+    def _task_activity_spec(self, pl: dict[str, Any]) -> tuple[str, str, str, str] | None:
+        st = str(pl.get("status") or "").lower()
+        if st not in ("running", "working", "completed", "failed"):
+            return None
+        lbl = {"completed": "Selesai", "failed": "Gagal"}.get(st, "Mengerjakan tugas")
+        return ("task", lbl, str(pl.get("title") or pl.get("step") or ""), st)
+
+    def _tool_activity_spec(self, name: str, pl: dict[str, Any]) -> tuple[str, str, str, str]:
+        tname = str(pl.get("tool") or pl.get("name") or name.split(".")[-1])
+        done = "done" in name or "result" in name or pl.get("status") == "completed"
+        detail = str(pl.get("summary") or pl.get("query") or "")
+        return ("tool", f"Alat: {tname}", detail, "done" if done else "running")
+
+    def _activity_for_event(self, name: str, pl: dict[str, Any]) -> tuple[str, str, str, str] | None:
+        if name == "delta.presentation":
+            return ("media", "Menghasilkan media", str(pl.get("title") or pl.get("kind") or "output"), "running")
+        if name.startswith("tool.") or "tool_call" in name:
+            return self._tool_activity_spec(name, pl)
+        if name.startswith("browser."):
+            return ("browser", "Browser VM", str(pl.get("url") or pl.get("title") or name), "running")
+        if "approval" in name or pl.get("status") == "awaiting_approval":
+            return ("approval", "Menunggu izin", str(pl.get("summary") or pl.get("host") or ""), "waiting")
+        if name == "task.status":
+            return self._task_activity_spec(pl)
+        return None
+
+    def extract_activity(self, raw: dict[str, Any]) -> dict[str, str] | None:
+        """Convert non-text VM lifecycle events into a compact AG-UI-style activity step."""
+        name = str(raw.get("event") or raw.get("event_name") or "").lower()
+        pl = raw.get("payload") if isinstance(raw.get("payload"), dict) else {}
+        if not name or not self._matches_session(pl):
+            return None
+        spec = self._activity_for_event(name, pl)
+        return self._record_activity(*spec) if spec else None
 
     def _matches_session(self, pl: dict[str, Any]) -> bool:
         if not self.target_sid:
@@ -950,7 +998,12 @@ class MuseGateway:
         return None
 
     def _drain_sub_chunk(
-        self, sf: Any, buf: bytearray, tracker: _SubscribeTracker, on_delta: Callable[[str], None] | None
+        self,
+        sf: Any,
+        buf: bytearray,
+        tracker: _SubscribeTracker,
+        on_delta: Callable[[str], None] | None,
+        on_activity: Callable[[dict[str, str]], None] | None = None,
     ) -> bool:
         """Consume one subscribe frame; return True when the stream should end."""
         kind = sf.WhichOneof("kind")
@@ -959,6 +1012,9 @@ class MuseGateway:
         if kind != "body_chunk":
             return False
         for ev in _drain_ndjson(buf, bytes(sf.body_chunk.data)):
+            step = tracker.extract_activity(ev)
+            if step and on_activity:
+                on_activity(step)
             delta = tracker.apply(ev)
             if delta and on_delta:
                 on_delta(delta)
@@ -982,6 +1038,7 @@ class MuseGateway:
         on_delta: Callable[[str], None] | None,
         is_cancelled: Callable[[], bool] | None,
         timeout: float,
+        on_activity: Callable[[dict[str, str]], None] | None = None,
     ) -> str:
         buf = bytearray()
         cs_error = ""
@@ -994,7 +1051,7 @@ class MuseGateway:
                 cs_error = self._cs_frame_error(sf) or cs_error
                 if cs_error:
                     return cs_error
-            elif sf.stream_id == sub_id and self._drain_sub_chunk(sf, buf, tracker, on_delta):
+            elif sf.stream_id == sub_id and self._drain_sub_chunk(sf, buf, tracker, on_delta, on_activity):
                 break
         return cs_error
 
@@ -1005,6 +1062,7 @@ class MuseGateway:
         *,
         after_seq: int = 0,
         on_delta: Callable[[str], None] | None = None,
+        on_activity: Callable[[dict[str, str]], None] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
         timeout: float = 210.0,
     ) -> tuple[str, list[str], int] | None:
@@ -1018,7 +1076,7 @@ class MuseGateway:
             self._send_req(cs_id, "POST", ROUTES["chat.stream"]["path"], json.dumps(body).encode("utf-8"), service=0)
             tracker = _SubscribeTracker(session_id, after_seq=after_seq)
             try:
-                cs_error = self._read_subscribe_loop(sub_id, cs_id, tracker, on_delta, is_cancelled, timeout)
+                cs_error = self._read_subscribe_loop(sub_id, cs_id, tracker, on_delta, is_cancelled, timeout, on_activity)
             finally:
                 self._cancel_stream_unlocked(sub_id)
             if cs_error and not tracker.current_text() and not tracker.refs:
@@ -1619,20 +1677,24 @@ class MuseAccountClient:
         on_delta: Callable[[str], None] | None,
         cancel_event: asyncio.Event | None,
         timeout: float,
+        on_activity: Callable[[dict[str, str]], None] | None = None,
     ) -> tuple[str, list[str], int]:
         if hasattr(gw, "stream_reply"):
             loop = asyncio.get_running_loop()
             delta_cb = (lambda t: loop.call_soon_threadsafe(on_delta, t)) if on_delta else None
+            act_cb = (lambda s: loop.call_soon_threadsafe(on_activity, s)) if on_activity else None
+            import inspect as _inspect
+
+            stream_kwargs: dict[str, Any] = {
+                "after_seq": baseline,
+                "on_delta": delta_cb,
+                "is_cancelled": (lambda: bool(cancel_event and cancel_event.is_set())),
+                "timeout": timeout,
+            }
+            if act_cb is not None and "on_activity" in _inspect.signature(gw.stream_reply).parameters:
+                stream_kwargs["on_activity"] = act_cb
             try:
-                streamed = await asyncio.to_thread(
-                    gw.stream_reply,
-                    sid,
-                    body,
-                    after_seq=baseline,
-                    on_delta=delta_cb,
-                    is_cancelled=(lambda: bool(cancel_event and cancel_event.is_set())),
-                    timeout=timeout,
-                )
+                streamed = await asyncio.to_thread(gw.stream_reply, sid, body, **stream_kwargs)
             except Exception as exc:
                 if _is_missing_session_error(exc):
                     raise
@@ -1663,6 +1725,7 @@ class MuseAccountClient:
         on_delta: Callable[[str], None] | None,
         cancel_event: asyncio.Event | None,
         timeout: float,
+        on_activity: Callable[[dict[str, str]], None] | None = None,
     ) -> ReplyResult:
         gw = await self._gw_live()
         sid = session_id or await asyncio.to_thread(_start_fresh_session, gw)
@@ -1672,7 +1735,7 @@ class MuseAccountClient:
         if sid:
             body["session_id"] = sid
         try:
-            text, refs, last_seq = await self._run_reply_transport(gw, sid, baseline, body, on_delta, cancel_event, timeout)
+            text, refs, last_seq = await self._run_reply_transport(gw, sid, baseline, body, on_delta, cancel_event, timeout, on_activity=on_activity)
         except Exception as exc:
             if not (sid and _is_missing_session_error(exc)):
                 raise
@@ -1680,7 +1743,7 @@ class MuseAccountClient:
             sid = await asyncio.to_thread(_start_fresh_session, gw)
             body["session_id"] = sid
             baseline = 0
-            text, refs, last_seq = await self._run_reply_transport(gw, sid, baseline, body, on_delta, cancel_event, timeout)
+            text, refs, last_seq = await self._run_reply_transport(gw, sid, baseline, body, on_delta, cancel_event, timeout, on_activity=on_activity)
         if text or refs:
             self._remember_session_progress(sid, baseline, last_seq, refs)
         return ReplyResult(
@@ -1700,6 +1763,7 @@ class MuseAccountClient:
         room_title: str = "Majelis Muse",
         attachments: list[dict[str, Any]] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_activity: Callable[[dict[str, str]], None] | None = None,
         cancel_event: asyncio.Event | None = None,
         timeout: float = 210.0,
     ) -> ReplyResult:
@@ -1711,6 +1775,7 @@ class MuseAccountClient:
                         session_id=session_id,
                         attachments=attachments,
                         on_delta=on_delta,
+                        on_activity=on_activity,
                         cancel_event=cancel_event,
                         timeout=timeout,
                     )

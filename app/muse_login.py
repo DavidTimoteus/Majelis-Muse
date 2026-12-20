@@ -244,14 +244,30 @@ async def _detect_step(page: Any, timeout_ms: int) -> str | None:
 
 
 class BrowserLoginManager:
-    def __init__(self, *, ttl_seconds: float = 360.0) -> None:
+    def __init__(self, *, ttl_seconds: float = 360.0, completed_ttl_seconds: float = 120.0) -> None:
         self.ttl_seconds = ttl_seconds
+        self.completed_ttl_seconds = completed_ttl_seconds
         self._sessions: dict[str, _LoginSession] = {}
+        self._completed_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._sweeper: asyncio.Task | None = None
 
     def start_sweeper(self) -> None:
         if self._sweeper is None or self._sweeper.done():
             self._sweeper = asyncio.create_task(self._sweep_loop())
+
+    def consume_completed(self, session_id: str) -> None:
+        """Drop cached post-OTP cookies once account persistence succeeds."""
+        self._completed_cache.pop(session_id, None)
+
+    def _get_cached_completed(self, session_id: str) -> dict[str, Any] | None:
+        hit = self._completed_cache.get(session_id)
+        if not hit:
+            return None
+        ts, payload = hit
+        if (time.monotonic() - ts) > self.completed_ttl_seconds:
+            self._completed_cache.pop(session_id, None)
+            return None
+        return dict(payload)
 
     async def _sweep_loop(self) -> None:
         while True:
@@ -259,6 +275,8 @@ class BrowserLoginManager:
             now = time.monotonic()
             for sid in [k for k, s in self._sessions.items() if (now - s.created_at) > self.ttl_seconds]:
                 await self.cancel(sid)
+            for sid in [k for k, (ts, _) in self._completed_cache.items() if (now - ts) > self.completed_ttl_seconds]:
+                self._completed_cache.pop(sid, None)
 
     async def _launch_browser(self, pw: Any, *, proxy: dict[str, str] | None = None) -> Any:
         args = [
@@ -374,8 +392,10 @@ class BrowserLoginManager:
             if "hatch_sess=" in raw:
                 used_proxy = sess.proxy_url
                 used_email = sess.email
+                done_payload = {"done": True, "cookies": raw, "proxy_url": used_proxy, "email": used_email}
+                self._completed_cache[session_id] = (time.monotonic(), dict(done_payload))
                 await self.cancel(session_id)
-                return {"done": True, "cookies": raw, "proxy_url": used_proxy, "email": used_email}
+                return done_payload
             elapsed = time.monotonic() - start_wait
             if elapsed >= 2.5:
                 hint = await _page_hint(sess.page)
@@ -394,7 +414,10 @@ class BrowserLoginManager:
         return None
 
     async def complete(self, session_id: str, code_or_password: str) -> dict[str, Any]:
-        """Submit OTP, password, or 2FA TOTP code."""
+        """Submit OTP, password, or 2FA TOTP code (reuses cached cookies on rename retry)."""
+        cached = self._get_cached_completed(session_id)
+        if cached is not None:
+            return cached
         sess = self._sessions.get(session_id)
         if not sess:
             raise BrowserLoginError("Sesi login kedaluwarsa. Klik Kirim Kode lagi.")

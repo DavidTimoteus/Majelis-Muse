@@ -563,6 +563,15 @@ def set_account_status(
         )
 
 
+def set_account_enabled(conn: sqlite3.Connection, account_id: str, enabled: bool) -> bool:
+    """Toggle awake (1) vs sleeping RAM-saver (0) without clearing cookies or roles."""
+    cur = conn.execute(
+        "UPDATE accounts SET enabled = ?, updated_at = ? WHERE id = ? AND kind = 'muse'",
+        (1 if enabled else 0, now_iso(), account_id),
+    )
+    return cur.rowcount > 0
+
+
 def delete_account(conn: sqlite3.Connection, account_id: str) -> bool:
     conn.execute("UPDATE proxy_pool SET assigned_account_id = '' WHERE assigned_account_id = ?", (account_id,))
     conn.execute("DELETE FROM employee_profiles WHERE account_id = ?", (account_id,))
@@ -1549,17 +1558,20 @@ def dashboard_summary(conn: sqlite3.Connection) -> dict:
 
 def pool_summary(conn):
     health = account_health(conn)
-    ready = [h for h in health if h["status"] != "error" and not h["cooldown"]
+    awake = [h for h in health if h.get("enabled", 1)]
+    ready = [h for h in awake if h["status"] != "error" and not h["cooldown"]
              and h["quota_alert"] != "habis"]
-    abnormal = [h for h in health if h["status"] == "error" or h["needs_login"]]
-    best = max(health, key=lambda h: -(h["weekly_used_pct"] or 0), default=None)
-    return {"total": len(health), "ready": len(ready), "abnormal": len(abnormal),
-            "cooldown": sum(1 for h in health if h["cooldown"]),
+    abnormal = [h for h in awake if h["status"] == "error" or h["needs_login"]]
+    best = max(awake, key=lambda h: -(h["weekly_used_pct"] or 0), default=None)
+    return {"total": len(health), "awake": len(awake),
+            "sleeping": len(health) - len(awake),
+            "ready": len(ready), "abnormal": len(abnormal),
+            "cooldown": sum(1 for h in awake if h["cooldown"]),
             "highest_quota": ({"name": best["name"], "weekly_used_pct": best["weekly_used_pct"]}
                               if best else None),
-            "avg_latency_ms": (round(sum(h["latency_ms"] for h in health if h["latency_ms"])
-                                     / max(1, sum(1 for h in health if h["latency_ms"])))
-                               if any(h["latency_ms"] for h in health) else 0)}
+            "avg_latency_ms": (round(sum(h["latency_ms"] for h in awake if h["latency_ms"])
+                                     / max(1, sum(1 for h in awake if h["latency_ms"])))
+                               if any(h["latency_ms"] for h in awake) else 0)}
 
 
 def set_latency(conn, account_id, latency_ms):
@@ -1737,6 +1749,7 @@ def account_health(conn):
         if shared_proxy:
             score -= 10
         out.append({**{k: a.get(k) for k in ("id", "name", "org_role", "desk_role", "status")},
+                    "enabled": int(a.get("enabled", 1)),
                     "health_score": max(0, score), "weekly_used_pct": weekly,
                     "quota_alert": ("habis" if weekly is not None and weekly >= 100
                                     else "peringatan" if weekly is not None and weekly >= 80 else ""),
@@ -1748,9 +1761,9 @@ def account_health(conn):
 
 
 def best_karyawan(conn, exclude_id=""):
-    """Smart Switch: karyawan sehat, tidak cooldown, sisa kuota terbesar."""
+    """Smart Switch: karyawan aktif (tidak tidur), sehat, tidak cooldown, sisa kuota terbesar."""
     candidates = [h for h in account_health(conn)
-                  if h["org_role"] != "mandor" and h["id"] != exclude_id
+                  if h.get("enabled", 1) and h["org_role"] != "mandor" and h["id"] != exclude_id
                   and not h["cooldown"] and h["quota_alert"] != "habis"]
     if not candidates:
         return None

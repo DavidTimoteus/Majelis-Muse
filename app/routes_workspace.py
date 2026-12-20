@@ -130,8 +130,9 @@ def auth_status(request: Request) -> dict:
 def auth_setup(payload: AuthPasswordIn, request: Request, response: Response) -> dict:
     pw = payload.password  # spaces are part of the password; never strip
     _login_failures.clear()
+    disabling = not pw
     with db.get_db() as conn:
-        if not pw:
+        if disabling:
             import os
             allow_env = os.environ.get("MAJELIS_ALLOW_NO_LOCK") == "1"
             unlocked_owner = is_lock_enabled() and verify_session_cookie(request.cookies.get(COOKIE_NAME))
@@ -142,16 +143,16 @@ def auth_setup(payload: AuthPasswordIn, request: Request, response: Response) ->
                 )
             db.kv_set(conn, AUTH_KV_KEY, "")
             db.kv_set(conn, LOCK_DISABLED_KV_KEY, "1")
-            invalidate_lock_cache()
-            rotate_signing_secret()
-            response.delete_cookie(COOKIE_NAME)
-            return {"ok": True, "enabled": False}
-        if len(pw) < 8:
-            raise HTTPException(status_code=422, detail="Password minimal 8 karakter.")
-        db.kv_set(conn, AUTH_KV_KEY, hash_password(pw))
-        db.kv_set(conn, LOCK_DISABLED_KV_KEY, "")
+        else:
+            if len(pw) < 8:
+                raise HTTPException(status_code=422, detail="Password minimal 8 karakter.")
+            db.kv_set(conn, AUTH_KV_KEY, hash_password(pw))
+            db.kv_set(conn, LOCK_DISABLED_KV_KEY, "")
     invalidate_lock_cache()
-    rotate_signing_secret()  # old sessions die when the password changes
+    rotate_signing_secret()  # old sessions die when password changes or disables
+    if disabling:
+        response.delete_cookie(COOKIE_NAME)
+        return {"ok": True, "enabled": False}
     ttl = 30 * 24 * 3600 if payload.remember_device else SESSION_TTL_SECONDS
     response.set_cookie(COOKIE_NAME, make_session_cookie(ttl), httponly=True, samesite="strict", max_age=ttl)
     return {"ok": True, "enabled": True, "remember_device": payload.remember_device}
@@ -993,6 +994,18 @@ async def proxy_test(account_id: str) -> dict:
                 "detail": f"[{classify_error(clean)}] {clean}"[:240]}
 
 
+def _read_sw_cache_name() -> str:
+    import re as _re
+    from pathlib import Path as _Path
+
+    sw_file = _Path(__file__).parent / "static" / "sw.js"
+    try:
+        m = _re.search(r'const\s+CACHE\s*=\s*"([^"]+)"', sw_file.read_text(encoding="utf-8"))
+        return m.group(1) if m else "unknown"
+    except OSError:
+        return "unknown"
+
+
 @router.get("/api/dev/info")
 def dev_info() -> dict:
     """Developer tools: version, gateway routes, table counts (no secrets)."""
@@ -1006,7 +1019,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "6.10.0", "gateway_routes": sorted(ROUTES),
+    return {"version": "9.3.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -1430,6 +1443,11 @@ async def proxies_test(proxy_id: str) -> dict:
             latency_ms=res.get("latency_ms") or 0,
             status="ok" if res.get("ok") else "error",
         )
+        from app import resilience
+        if res.get("ok"):
+            resilience.record_success(conn, "proxy", proxy_id)
+        else:
+            resilience.record_failure(conn, "proxy", proxy_id, str(res.get("error") or "proxy_test failed"), domain="proxy_net")
         collisions = _collect_ip_collisions(conn)
     res["collisions"] = collisions
     return res
@@ -1464,9 +1482,13 @@ async def proxies_check_all() -> dict:
     by_id = {x["id"]: x for x in items}
     ok_count = 0
     with db.get_db() as conn:
+        from app import resilience
         for r in results:
             if r["ok"]:
                 ok_count += 1
+                resilience.record_success(conn, "proxy", r["id"])
+            else:
+                resilience.record_failure(conn, "proxy", r["id"], str(r.get("error") or "tls check failed"), domain="proxy_net")
             old = by_id.get(r["id"], {})
             db.set_proxy_health(
                 conn,
@@ -1619,16 +1641,23 @@ def resilience_status() -> dict:
     from app import resilience
 
     hub = _hub_getter() if _hub_getter else None
+    cached_vms: dict[str, str] = {}
     with db.get_db() as conn:
         acct_b = resilience.list_breakers(conn, scope="account")
         proxy_b = resilience.list_breakers(conn, scope="proxy")
         standby = resilience.pick_best_standby_proxy(conn)
+        if hub:
+            for a in db.list_accounts(conn):
+                info = hub.get_cached_session_info(a["id"])
+                if info and info.get("vm_id"):
+                    cached_vms[a["id"]] = str(info["vm_id"])
     return {
         "account_breakers": acct_b,
         "proxy_breakers": proxy_b,
         "warm_tunnels": len(hub._clients) if hub else 0,
         "max_open_tunnels": getattr(hub, "max_open_tunnels", 10) if hub else 10,
         "session_cache_count": len(getattr(hub, "_session_cache", {})) if hub else 0,
+        "cached_vms": cached_vms,
         "standby_proxy": standby,
     }
 
@@ -1759,3 +1788,248 @@ def update_check() -> dict:
         return {"latest": d.get("tag_name", ""), "url": d.get("html_url", ""), "rollback": "git checkout v6.10.0"}
     except Exception as e:
         return {"latest": "", "error": type(e).__name__, "rollback": "git checkout v6.10.0"}
+
+# --- v9.2 Muse-Deck Inspired: Fail-Closed Leak Test, VLESS/VMess, Sleep On/Off, Restore & Updates ---
+
+
+class AccountEnabledIn(BaseModel):
+    enabled: bool = True
+
+
+class LeakTestIn(BaseModel):
+    account_id: str = Field(default="", max_length=64)
+    proxy_url: str = Field(default="", max_length=400)
+
+
+class XrayUriIn(BaseModel):
+    label: str = Field(default="", max_length=80)
+    region: str = Field(default="US", max_length=16)
+    uri: str = Field(min_length=12, max_length=8000)
+
+
+class DbRestoreIn(BaseModel):
+    file: str = Field(min_length=8, max_length=120)
+
+
+@router.post("/api/accounts/{account_id}/enabled")
+async def set_account_enabled_route(account_id: str, payload: AccountEnabledIn) -> dict:
+    """Toggle awake (On) vs sleeping RAM-saver (Off) while preserving cookies & roles."""
+    with db.get_db() as conn:
+        ok = db.set_account_enabled(conn, account_id, payload.enabled)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan.")
+    if not payload.enabled and _hub_getter is not None:
+        hub = _hub_getter()
+        await hub.drop_client(account_id)
+        hub.invalidate_session_cache(account_id)
+    log_event("account.sleep_toggle", account_id=account_id, status="awake" if payload.enabled else "sleep")
+    bus.publish("accounts.changed", {"account_id": account_id})
+    return {"ok": True, "account_id": account_id, "enabled": payload.enabled}
+
+
+@router.post("/api/network/leak-test")
+async def network_leak_test(payload: LeakTestIn) -> dict:
+    """Fail-closed leak test comparing host direct IP vs account/custom proxy IP + Muse TLS."""
+    import asyncio as _asyncio
+    from app.proxy_utils import run_leak_test
+
+    proxy_url = payload.proxy_url.strip()
+    if not proxy_url and payload.account_id and _hub_getter is not None:
+        with db.get_db() as conn:
+            acct = db.get_account(conn, payload.account_id)
+        if not acct:
+            raise HTTPException(status_code=404, detail="Akun tidak ditemukan.")
+        proxy_url = _hub_getter().resolve_proxy(acct)
+    return await _asyncio.wait_for(_asyncio.to_thread(run_leak_test, proxy_url, timeout=10.0), timeout=28.0)
+
+
+@router.post("/api/network/xray-import")
+def xray_uri_import(payload: XrayUriIn) -> dict:
+    """Import a vless:// or vmess:// link into sing-box bridge + encrypted proxy_pool."""
+    import json as _json
+    import uuid as _uuid
+
+    from app.wireguard_bridge import parse_proxy_uri
+
+    assert _hub_getter is not None
+    try:
+        parsed = parse_proxy_uri(payload.uri)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    hub = _hub_getter()
+    kind = parsed["kind"].upper()
+    label = (payload.label.strip() or parsed.get("label") or f"{kind}-{parsed['server']}")[:80]
+    tid = f"{parsed['kind']}-" + _uuid.uuid4().hex[:8]
+    pid = "proxy-" + _uuid.uuid4().hex[:10]
+    endpoint = f"{parsed['server']}:{parsed['server_port']}"
+    enc_conf = hub.secrets.encrypt(_json.dumps(parsed), f"wg:{tid}".encode("utf-8"))
+    with db.get_db() as conn:
+        port = db.next_free_wg_port(conn)
+        socks_url = f"socks5h://127.0.0.1:{port}"
+        enc_proxy = hub.secrets.encrypt(socks_url, f"proxy:{pid}".encode("utf-8"))
+        db.add_proxy(conn, pid, f"{kind}: {label}", payload.region.strip() or "US", enc_proxy)
+        db.add_wg_tunnel(conn, tid, label, payload.region.strip() or "US", port, pid, endpoint, enc_conf)
+    bridge_res = reload_wg_from_db()
+    return {
+        "ok": True,
+        "id": tid,
+        "kind": parsed["kind"],
+        "proxy_id": pid,
+        "local_port": port,
+        "socks_url": f"socks5h://127.0.0.1:{port}",
+        "bridge": bridge_res,
+    }
+
+
+import threading as _threading
+from fastapi import File as _File, Form as _Form, UploadFile as _UploadFile
+
+_MAINT_LOCK = _threading.Lock()
+
+
+class EncryptedExportIn(BaseModel):
+    passphrase: str = Field(min_length=8, max_length=256)
+
+
+async def _reset_hub_after_restore() -> None:
+    if _hub_getter is None:
+        return
+    hub = _hub_getter()
+    for aid in list(hub._clients.keys()):
+        await hub.drop_client(aid)
+    hub._session_cache.clear()
+    hub.secrets._key = None
+
+
+@router.post("/api/admin/db/restore")
+async def admin_db_restore(payload: DbRestoreIn) -> dict:
+    from app import db_maintenance
+
+    with _MAINT_LOCK:
+        try:
+            res = db_maintenance.restore_online_backup(db.DB_FILE, payload.file)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Restore gagal: {exc}") from exc
+    await _reset_hub_after_restore()
+    log_event("db.restore", status="ok")
+    bus.publish("accounts.changed", {})
+    bus.publish("rooms.changed", {})
+    return res
+
+
+@router.post("/api/admin/db/export-encrypted")
+def admin_db_export_encrypted(payload: EncryptedExportIn) -> Response:
+    from app import db_maintenance
+
+    key_path = db.DB_FILE.parent / "secret.key"
+    try:
+        blob = db_maintenance.export_encrypted_bundle(db.DB_FILE, key_path, payload.passphrase)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Ekspor terenkripsi gagal: {exc}") from exc
+    log_event("db.export_encrypted", status="ok")
+    return Response(
+        content=blob,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": 'attachment; filename="majelis-backup.mjbak"', "Cache-Control": "no-store"},
+    )
+
+
+@router.post("/api/admin/db/import-encrypted")
+async def admin_db_import_encrypted(
+    file: _UploadFile = _File(...),
+    passphrase: str = _Form(...),
+) -> dict:
+    from app import db_maintenance
+
+    raw = await file.read(50 * 1024 * 1024 + 1)
+    if not raw or len(raw) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=422, detail="File backup harus 1 byte – 50 MB.")
+    key_path = db.DB_FILE.parent / "secret.key"
+    with _MAINT_LOCK:
+        try:
+            res = db_maintenance.import_encrypted_bundle(raw, passphrase, db.DB_FILE, key_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Impor backup gagal: {exc}") from exc
+    invalidate_lock_cache()
+    await _reset_hub_after_restore()
+    log_event("db.import_encrypted", status="ok")
+    bus.publish("accounts.changed", {})
+    bus.publish("rooms.changed", {})
+    return res
+
+
+@router.post("/api/wireguard/install-engine")
+async def wireguard_install_engine() -> dict:
+    import asyncio as _asyncio
+    from pathlib import Path as _Path
+    from app.wireguard_bridge import install_singbox_binary
+
+    root = _Path(__file__).resolve().parent.parent
+    try:
+        res = await _asyncio.wait_for(_asyncio.to_thread(install_singbox_binary, root), timeout=120.0)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal memasang sing-box: {str(exc)[:220]}") from exc
+    if res.get("ok"):
+        reload_wg_from_db()
+    return res
+
+
+def _version_tuple(raw: str) -> tuple[int, ...]:
+    import re as _re
+    nums = [int(x) for x in _re.findall(r"\d+", raw or "")]
+    return tuple(nums[:3]) if nums else (0,)
+
+
+def _gh_get_json(url: str) -> dict:
+    import json as _json
+    import urllib.request
+
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Majelis-Muse-Studio", "Accept": "application/vnd.github+json"}
+    )
+    with urllib.request.urlopen(req, timeout=8.0) as resp:
+        return _json.loads(resp.read().decode("utf-8"))
+
+
+def _fetch_github_latest(current: str) -> dict:
+    try:
+        rel = _gh_get_json("https://api.github.com/repos/DavidTimoteus/Majelis-Muse/releases/latest")
+        tag = str(rel.get("tag_name") or "").lstrip("v")
+        return {
+            "ok": True, "source": "release", "current_version": current,
+            "latest_version": tag or current,
+            "update_available": _version_tuple(tag) > _version_tuple(current),
+            "url": str(rel.get("html_url") or "https://github.com/DavidTimoteus/Majelis-Muse/releases"),
+            "published_at": str(rel.get("published_at") or ""),
+        }
+    except Exception:
+        cm = _gh_get_json("https://api.github.com/repos/DavidTimoteus/Majelis-Muse/commits/main")
+        msg = str((cm.get("commit") or {}).get("message") or "").splitlines()[0][:120]
+        return {
+            "ok": True, "source": "commit", "current_version": current,
+            "latest_version": str(cm.get("sha") or "")[:7], "latest_message": msg,
+            "update_available": False,
+            "url": str(cm.get("html_url") or "https://github.com/DavidTimoteus/Majelis-Muse"),
+            "published_at": str(((cm.get("commit") or {}).get("committer") or {}).get("date") or ""),
+        }
+
+
+@router.get("/api/admin/updates/check")
+async def check_github_updates() -> dict:
+    """Check public GitHub Releases/commits for DavidTimoteus/Majelis-Muse (zero token required)."""
+    import asyncio as _asyncio
+
+    current = "9.3.0"
+    try:
+        return await _asyncio.wait_for(_asyncio.to_thread(_fetch_github_latest, current), timeout=12.0)
+    except Exception as exc:
+        return {"ok": False, "current_version": current, "update_available": False, "detail": f"Tidak bisa mengecek GitHub: {str(exc)[:140]}"}

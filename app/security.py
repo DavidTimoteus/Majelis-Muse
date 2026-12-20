@@ -48,14 +48,56 @@ def setup_required() -> bool:
         return False
     return not is_lock_explicitly_disabled()
 _SIGNING_SECRET: bytes = secrets.token_bytes(32)
+_EPOCH_KV_KEY: Final[str] = "auth.session_epoch"
+_signing_cache: tuple[str, str, bytes] | None = None
 SCRYPT_N: Final[int] = 2**17
 _lock_cache: tuple[str, bool] | None = None
 
 
+def _derive_session_key() -> bytes:
+    """Derive a persistent HMAC signing key from secret.key/env + DB session epoch."""
+    global _signing_cache
+    env_key = os.environ.get("MAJELIS_SECRET_KEY", "").strip()
+    key_path = db.DB_FILE.parent / "secret.key"
+    master = b""
+    key_tag = ""
+    if env_key:
+        try:
+            raw = base64.b64decode(env_key, validate=True)
+            if len(raw) == 32:
+                master, key_tag = raw, "env"
+        except Exception:
+            pass
+    elif key_path.is_file():
+        try:
+            raw = key_path.read_bytes()
+            if len(raw) == 32:
+                master, key_tag = raw, str(key_path)
+        except OSError:
+            pass
+    if not master:
+        master, key_tag = _SIGNING_SECRET, "mem"
+    with db.get_db() as conn:
+        epoch = db.kv_get(conn, _EPOCH_KV_KEY, "1")
+    if _signing_cache and _signing_cache[0] == f"{db.DB_FILE}:{key_tag}" and _signing_cache[1] == epoch:
+        return _signing_cache[2]
+    derived = hmac.new(master, f"majelis-session-cookie:{epoch}".encode("utf-8"), hashlib.sha256).digest()
+    _signing_cache = (f"{db.DB_FILE}:{key_tag}", epoch, derived)
+    return derived
+
+
 def rotate_signing_secret() -> None:
-    """Revoke every outstanding studio session (password change/disable)."""
-    global _SIGNING_SECRET
+    """Revoke every outstanding studio session (password change/disable), surviving restarts."""
+    global _SIGNING_SECRET, _signing_cache
     _SIGNING_SECRET = secrets.token_bytes(32)
+    _signing_cache = None
+    with db.get_db() as conn:
+        cur = db.kv_get(conn, _EPOCH_KV_KEY, "1")
+        try:
+            nxt = str(int(cur) + 1)
+        except ValueError:
+            nxt = secrets.token_hex(4)
+        db.kv_set(conn, _EPOCH_KV_KEY, nxt)
 
 
 def invalidate_lock_cache() -> None:
@@ -101,7 +143,7 @@ def verify_password(password: str, stored: str) -> bool:
 
 def make_session_cookie(ttl_seconds: int = SESSION_TTL_SECONDS) -> str:
     exp = str(int(time.time()) + ttl_seconds)
-    sig = hmac.new(_SIGNING_SECRET, exp.encode("ascii"), hashlib.sha256).hexdigest()
+    sig = hmac.new(_derive_session_key(), exp.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{exp}.{sig}"
 
 
@@ -114,7 +156,7 @@ def verify_session_cookie(raw: str | None) -> bool:
             return False
     except ValueError:
         return False
-    expected = hmac.new(_SIGNING_SECRET, exp_s.encode("ascii"), hashlib.sha256).hexdigest()
+    expected = hmac.new(_derive_session_key(), exp_s.encode("ascii"), hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig, expected)
 
 

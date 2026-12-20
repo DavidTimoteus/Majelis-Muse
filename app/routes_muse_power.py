@@ -169,6 +169,52 @@ async def import_memory_upload(
         raise HTTPException(status_code=502, detail=f"Gagal impor file memory: {exc}") from None
 
 
+def _normalize_pending_item(acct: dict, raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    aid = str(raw.get("approval_id") or raw.get("id") or "")
+    if not aid:
+        return None
+    return {
+        "account_id": acct["id"],
+        "account_name": acct["name"],
+        "approval_id": aid,
+        "host": str(raw.get("host") or ""),
+        "path": str(raw.get("path") or ""),
+        "summary": str(raw.get("summary") or raw.get("action") or raw.get("tool") or "Permintaan izin"),
+        "risk": str(raw.get("risk") or "normal"),
+    }
+
+
+async def _poll_account_pending(hub, acct: dict) -> list[dict]:
+    import asyncio as _asyncio
+
+    try:
+        panel = await _asyncio.wait_for(hub.get_permissions_panel(acct["id"]), timeout=6.0)
+    except Exception:
+        return []
+    pending = panel.get("pending") if isinstance(panel, dict) else []
+    if not isinstance(pending, list):
+        return []
+    items = [_normalize_pending_item(acct, p) for p in pending]
+    return [x for x in items if x is not None]
+
+
+@router.get("/api/approvals/pending")
+async def get_all_pending_approvals() -> dict:
+    """Poll pending Sentinel approvals across every awake account in parallel (Item A)."""
+    import asyncio as _asyncio
+
+    assert _hub_getter is not None
+    hub = _hub_getter()
+    with db.get_db() as conn:
+        kill_on = db.kv_get(conn, "auto_allow_kill", "0") == "1"
+        accounts = [a for a in db.list_accounts(conn) if a.get("enabled", 1)]
+    results = await _asyncio.gather(*(_poll_account_pending(hub, a) for a in accounts)) if accounts else []
+    items = [item for sub in results for item in sub]
+    return {"ok": True, "kill_switch": kill_on, "total": len(items), "items": items}
+
+
 @router.get("/api/accounts/{account_id}/permissions")
 async def get_permissions(account_id: str) -> dict:
     assert _hub_getter is not None
@@ -207,6 +253,9 @@ async def decide_one_approval(account_id: str, approval_id: str, payload: Approv
 @router.post("/api/accounts/{account_id}/approvals/auto-run")
 async def run_auto_approve_now(account_id: str) -> dict:
     assert _hub_getter is not None
+    with db.get_db() as conn:
+        if db.kv_get(conn, "auto_allow_kill", "0") == "1":
+            raise HTTPException(status_code=409, detail="Kill Switch Auto-Allow sedang aktif.")
     try:
         approved = await _hub_getter().auto_approve_now(account_id)
         return {"ok": True, "approved": approved, "count": len(approved)}

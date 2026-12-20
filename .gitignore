@@ -10,6 +10,9 @@ data/
 .env.*
 !.env.example
 
+# Local binaries (downloaded on demand, e.g., sing-box)
+bin/
+
 # Local dev/audit caches
 .sentrux/
 .cocoindex_code/

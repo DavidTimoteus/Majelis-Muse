@@ -337,6 +337,46 @@ def probe_muse_tls(proxy_url: str | None, *, timeout: float = 8.0) -> dict[str, 
         }
 
 
+def _leak_verdict(
+    direct_ip: str, proxy_ip: str, proxy_country: str, tls: dict[str, Any], dns_remote: bool
+) -> tuple[bool, bool, str]:
+    if not proxy_ip:
+        return True, False, "Proxy gagal dihubungi — fail-closed aktif (jangan lanjut memakai IP asli)."
+    if direct_ip and proxy_ip == direct_ip:
+        return True, False, "BOCOR: IP proxy sama dengan IP asli perangkat!"
+    if not tls.get("ok"):
+        return False, False, f"IP tersembunyi ({proxy_ip}), tetapi TLS muse.ai gagal ({tls.get('error') or 'ERR'})."
+    dns_note = "DNS remote aman" if dns_remote else "DNS lewat HTTP proxy"
+    return False, True, f"AMAN: {direct_ip or '?'} → {proxy_ip} ({proxy_country or '?'}) · {dns_note}."
+
+
+def run_leak_test(proxy_url: str | None, *, timeout: float = 10.0) -> dict[str, Any]:
+    """Compare host direct IP vs proxied Exit IP + Muse TLS + remote DNS mode (fail-closed audit)."""
+    raw = (proxy_url or "").strip()
+    direct = probe_proxy_exit_ip("", timeout=timeout)
+    direct_ip, direct_country = str(direct.get("exit_ip") or ""), str(direct.get("country") or "")
+    if not raw:
+        tls = probe_muse_tls("", timeout=timeout)
+        return {
+            "ok": bool(direct_ip and tls.get("ok")), "has_proxy": False, "fail_closed": False, "leaking": True,
+            "direct_ip": direct_ip, "direct_country": direct_country, "proxy_ip": "", "proxy_country": "",
+            "dns_mode": "DNS sistem lokal", "muse_tls_ok": bool(tls.get("ok")),
+            "latency_ms": int(tls.get("latency_ms") or direct.get("latency_ms") or 0),
+            "verdict": "Tidak ada proxy/VPN — koneksi keluar memakai IP asli perangkat.",
+        }
+    norm = normalize_proxy_url(raw)
+    proxied = probe_proxy_exit_ip(norm, timeout=timeout)
+    tls = probe_muse_tls(norm, timeout=timeout)
+    proxy_ip, proxy_country = str(proxied.get("exit_ip") or ""), str(proxied.get("country") or "")
+    leaking, ok, verdict = _leak_verdict(direct_ip, proxy_ip, proxy_country, tls, norm.lower().startswith("socks5h://"))
+    return {
+        "ok": ok, "has_proxy": True, "fail_closed": True, "leaking": leaking,
+        "direct_ip": direct_ip, "direct_country": direct_country, "proxy_ip": proxy_ip, "proxy_country": proxy_country,
+        "dns_mode": dns_mode_label(norm), "muse_tls_ok": bool(tls.get("ok")),
+        "latency_ms": int(tls.get("latency_ms") or proxied.get("latency_ms") or 0), "verdict": verdict,
+    }
+
+
 def find_ip_collisions(ip_by_owner: dict[str, str], *, cap: int = SAME_IP_WARN_CAP) -> dict[str, Any]:
     """Detect accounts/proxies sharing the same Exit IP (Same-IP Warm Cap)."""
     groups: dict[str, list[str]] = {}
