@@ -42,10 +42,10 @@ const AVATAR_VIDEO_PRIORITY = {
 };
 
 const MODE_LABELS = {
-    majelis: "Majelis 3 Fase",
-    discuss: "Diskusi 2x",
-    relay: "Estafet",
-    all: "Giliran 1x",
+    majelis: "Majelis 3 Fase (Bergantian)",
+    discuss: "Diskusi Bergantian 2×",
+    relay: "Estafet Relay",
+    all: "Giliran 1× Bergantian",
     none: "Manual @tag",
 };
 

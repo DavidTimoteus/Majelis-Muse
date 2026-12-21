@@ -856,39 +856,85 @@ def event_resources(ev: dict[str, Any]) -> list[str]:
     return unique
 
 
+def _media_kind_meta(mime: str) -> tuple[str, str, str]:
+    low = (mime or "").lower()
+    if low.startswith("image/"):
+        return "image", "GAMBAR", " — INI ADALAH GAMBAR/IMAGE, BUKAN VIDEO/MP4"
+    if low.startswith("video/"):
+        return "video", "VIDEO", ""
+    if low.startswith("audio/"):
+        return "audio", "AUDIO", ""
+    return "file", "FILE", ""
+
+
+def _fmt_size_bytes(size: int) -> str:
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    if size >= 1024:
+        return f"{max(1, round(size / 1024))} KB"
+    return f"{size} B"
+
+
+def _build_stream_attachment(
+    att: dict[str, Any],
+    upload_fn: Callable[[str, bytes], None] | None,
+) -> tuple[dict[str, Any] | None, str]:
+    local_path = att.get("local_path")
+    if not local_path:
+        return None, ""
+    p = Path(local_path)
+    if not p.is_file():
+        return None, ""
+    data = p.read_bytes()
+    mime = str(att.get("mime_type") or mimetypes.guess_type(p.name)[0] or "application/octet-stream")
+    filename = str(att.get("filename") or p.name)
+    tag, label, warn = _media_kind_meta(mime)
+    size_str = _fmt_size_bytes(len(data))
+
+    inline_item: dict[str, Any] | None = None
+    if mime.startswith("image/") and len(data) <= INLINE_IMAGE_MAX_BYTES:
+        inline_item = {
+            "type": "image",
+            "mime_type": mime,
+            "data_base64": base64.b64encode(data).decode("ascii"),
+            "filename": filename,
+        }
+
+    if upload_fn is not None:
+        safe_id = str(att.get("id") or uuid.uuid4().hex[:8])
+        vm_rel = f"workspace/uploads/{safe_id}-{filename}"
+        upload_fn(vm_rel, data)
+        note = f"[{tag}:{mime} {vm_rel}]\n[MEDIA AKTIF: {label} {filename} ({mime}, {size_str}){warn}]"
+        return inline_item, note
+
+    if mime.startswith("image/"):
+        return inline_item, f"[MEDIA AKTIF: {label} {filename} ({mime}, {size_str}){warn}]"
+    return inline_item, ""
+
+
 def prepare_stream_items(
     prompt: str,
     attachments: list[dict[str, Any]] | None,
     upload_fn: Callable[[str, bytes], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build chat.stream items: inline images <= 3.5 MB, upload larger/doc files via /fs/write."""
+    """Build chat.stream items with dual-channel media delivery for muse.ai.
+
+    Per muse.ai protocol, user-attached files (including images) are uploaded to
+    ``workspace/uploads/`` and referenced with ``[image:<mime> workspace/...]``
+    plus an unambiguous media-type header, while images <= 3.5 MB are also sent
+    inline so multimodal turn inspection never loses sight of them.
+    """
     items: list[dict[str, Any]] = []
-    uploaded_notes: list[str] = []
+    media_notes: list[str] = []
 
     for att in attachments or []:
-        local_path = att.get("local_path")
-        if not local_path:
-            continue
-        p = Path(local_path)
-        if not p.is_file():
-            continue
-        data = p.read_bytes()
-        mime = str(att.get("mime_type") or mimetypes.guess_type(p.name)[0] or "application/octet-stream")
-        filename = str(att.get("filename") or p.name)
-        if mime.startswith("image/") and len(data) <= INLINE_IMAGE_MAX_BYTES:
-            items.append({
-                "type": "image",
-                "mime_type": mime,
-                "data_base64": base64.b64encode(data).decode("ascii"),
-                "filename": filename,
-            })
-        elif upload_fn is not None:
-            safe_id = str(att.get("id") or uuid.uuid4().hex[:8])
-            vm_rel = f"workspace/uploads/{safe_id}-{filename}"
-            upload_fn(vm_rel, data)
-            uploaded_notes.append(f"[file:{mime} {vm_rel}]")
+        inline_item, note = _build_stream_attachment(att, upload_fn)
+        if inline_item is not None:
+            items.append(inline_item)
+        if note:
+            media_notes.append(note)
 
-    full_prompt = prompt if not uploaded_notes else f"{prompt}\n\n" + "\n".join(uploaded_notes)
+    full_prompt = prompt if not media_notes else f"{prompt}\n\n" + "\n".join(media_notes)
     items.insert(0, {"type": "text", "text": full_prompt})
     return items
 

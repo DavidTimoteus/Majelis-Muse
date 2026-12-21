@@ -21,11 +21,11 @@ from app.muse_client import extract_native_agent_name, update_identity_md_name
 from app.skill_import import parse_skill_upload, render_vm_skill_markdown, slugify_skill
 
 
-class _SlowParallelClient:
-    def __init__(self, name: str, barrier: asyncio.Event | None = None, seen: list[str] | None = None):
+class _SequentialCheckClient:
+    def __init__(self, name: str, log: list[str] | None = None, prompts: dict[str, str] | None = None):
         self.name = name
-        self._barrier = barrier
-        self._seen = seen if seen is not None else []
+        self._log = log if log is not None else []
+        self._prompts = prompts if prompts is not None else {}
         self.warmed = False
         self.written: dict[str, str] = {}
 
@@ -41,11 +41,10 @@ class _SlowParallelClient:
         return self.written.get(path, "")
 
     async def reply(self, prompt: str, **_kw):
-        self._seen.append(self.name)
-        if self._barrier is not None and len(self._seen) >= 2:
-            self._barrier.set()
-        if self._barrier is not None:
-            await asyncio.wait_for(self._barrier.wait(), timeout=2.0)
+        self._log.append(f"start:{self.name}")
+        self._prompts[self.name] = prompt
+        await asyncio.sleep(0.02)
+        self._log.append(f"end:{self.name}")
         return SimpleNamespace(ok=True, text=f"Halo dari {self.name} [REACT:🔥]", error="", session_id=f"s-{self.name}", baseline_seq=1, media_refs=())
 
 
@@ -111,7 +110,7 @@ class V94UpgradesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slugify_skill("QA Auditor!"), "qa-auditor")
         self.assertIn('name: "QA Auditor"', render_vm_skill_markdown(z_items[0]))
 
-        fake_hub = MuseHub(self.key_file, client_factory=lambda r, _s: _SlowParallelClient(r["name"]))
+        fake_hub = MuseHub(self.key_file, client_factory=lambda r, _s: _SequentialCheckClient(r["name"]))
         with db.get_db() as conn:
             db.upsert_account(conn, account_id="a1", name="Alpha", ciphertext=fake_hub.secrets.encrypt("hatch_sess=1", b"acct:a1"), enabled=1)
         with patch.object(routes_workspace, "_hub_getter", lambda: fake_hub), patch.object(main, "HUB", fake_hub):
@@ -170,19 +169,20 @@ class V94UpgradesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scheduled, [(rid, msg["id"], "🔥")])
 
     async def test_parallel_fanout_and_room_warm(self):
-        barrier = asyncio.Event()
-        seen: list[str] = []
-        fake_hub = MuseHub(self.key_file, client_factory=lambda r, _s: _SlowParallelClient(r["name"], barrier, seen))
+        order_log: list[str] = []
+        prompts: dict[str, str] = {}
+        fake_hub = MuseHub(self.key_file, client_factory=lambda r, _s: _SequentialCheckClient(r["name"], order_log, prompts))
         with db.get_db() as conn:
             for aid, name in (("p1", "Satu"), ("p2", "Dua")):
                 db.upsert_account(conn, account_id=aid, name=name, ciphertext=fake_hub.secrets.encrypt("hatch_sess=1", f"acct:{aid}".encode()), enabled=1)
-            rid = db.create_room(conn, "GrupParalel", "group", ["p1", "p2"], auto_mode="all")
+            rid = db.create_room(conn, "GrupBergantian", "group", ["p1", "p2"], auto_mode="all")
 
         warm_res = await fake_hub.warm_room(rid)
         self.assertTrue(warm_res["ok"])
         self.assertEqual(warm_res["warmed"], 2)
 
-        # If _run_turn_locked were sequential, barrier.wait() would time out after 2s!
+        # v9.8.0: group turns run strictly sequentially so Dua reads Satu's actual reply
         await fake_hub._run_turn_locked(rid, "Halo tim!", None, None)
-        self.assertEqual(set(seen), {"Satu", "Dua"})
+        self.assertEqual(order_log, ["start:Satu", "end:Satu", "start:Dua", "end:Dua"])
+        self.assertIn("Halo dari Satu", prompts["Dua"])
         await fake_hub.aclose()

@@ -898,6 +898,7 @@ def update_message(
     status: str | None = None,
     error_text: str | None = None,
     attachments: list[dict] | None = None,
+    reply_to_id: int | None = None,
 ) -> dict | None:
     row = get_message(conn, msg_id)
     if not row:
@@ -906,9 +907,17 @@ def update_message(
     new_status = row["status"] if status is None else status
     new_error = row["error_text"] if error_text is None else error_text[:400]
     new_att = row["attachments_json"] if attachments is None else json.dumps(attachments, ensure_ascii=False)
+    new_reply = row.get("reply_to_id")
+    if reply_to_id is not None and int(reply_to_id) < msg_id:
+        found = conn.execute(
+            "SELECT id FROM messages WHERE id = ? AND room_id = ?",
+            (int(reply_to_id), row["room_id"]),
+        ).fetchone()
+        if found:
+            new_reply = int(found["id"])
     conn.execute(
-        "UPDATE messages SET content = ?, status = ?, error_text = ?, attachments_json = ? WHERE id = ?",
-        (new_content, new_status, new_error, new_att, msg_id),
+        "UPDATE messages SET content = ?, status = ?, error_text = ?, attachments_json = ?, reply_to_id = ? WHERE id = ?",
+        (new_content, new_status, new_error, new_att, new_reply, msg_id),
     )
     return get_message(conn, msg_id)
 

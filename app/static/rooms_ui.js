@@ -5,9 +5,9 @@ import { createIcon } from "/static/icons.js";
 
 const MODE_LABELS = {
     majelis: "Majelis 3 Fase",
-    discuss: "Diskusi 2x",
+    discuss: "Diskusi 2×",
     relay: "Estafet",
-    all: "Giliran 1x",
+    all: "Giliran 1×",
     none: "Manual @tag",
 };
 

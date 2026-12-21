@@ -155,7 +155,7 @@
                         </button>
                         <div id="roomMoreMenu" class="popover-menu glass" role="menu" hidden>
                             <button id="roomSettingsBtn" class="popover-item" type="button" role="menuitem">Atur Ruang &amp; Urutan Estafet</button>
-                            <button id="resetSessionsBtn" class="popover-item" type="button" role="menuitem">Reset Sesi Memori VM</button>
+                            <button id="resetSessionsBtn" class="popover-item" type="button" role="menuitem">Topik Baru / Reset Sesi VM</button>
                             <button id="exportRoomBtn" class="popover-item" type="button" role="menuitem">Ekspor Riwayat (.md)</button>
                             <div class="popover-sep" role="separator"></div>
                             <button id="deleteRoomTopBtn" class="popover-item danger" type="button" role="menuitem">Hapus Ruang Ini</button>
@@ -214,10 +214,10 @@
                         <div id="modeBar" class="composer-meta-row" hidden>
                             <label class="sr-only" for="modeSelect">Alur kolaborasi</label>
                             <select id="modeSelect" class="mode-pill-select" aria-label="Alur kolaborasi ruang">
-                                <option value="majelis">Alur: Majelis 3 Fase</option>
-                                <option value="discuss">Alur: Rapat Diskusi 2x</option>
-                                <option value="relay">Alur: Estafet Relay</option>
-                                <option value="all">Alur: Giliran 1x</option>
+                                <option value="discuss">Alur: Diskusi Bergantian 2× (Auto Eksekutor + QC)</option>
+                                <option value="majelis">Alur: Majelis 3 Fase (Bergantian)</option>
+                                <option value="relay">Alur: Estafet Relay (1 → 2 → 3)</option>
+                                <option value="all">Alur: Giliran 1× Bergantian</option>
                                 <option value="none">Alur: Manual @tag</option>
                             </select>
                             <p id="composerEstimate" class="muted composer-est" hidden></p>
@@ -517,7 +517,7 @@
                                 <div class="ledger-row"><span class="muted">Cookie &amp; Kredensial</span><span class="org-pill mono ok">AES-256-GCM</span></div>
                                 <div class="ledger-row"><span class="muted">Anti DNS Leak</span><span class="org-pill mono ok">socks5h:// Auto</span></div>
                                 <div class="ledger-row"><span class="muted">Mode Workspace</span><span class="org-pill mono">Pure muse.ai</span></div>
-                                <div class="ledger-row"><span class="muted">Cache Offline PWA</span><span id="pwaCacheLabel" class="org-pill mono">majelis-shell-v47</span></div>
+                                <div class="ledger-row"><span class="muted">Cache Offline PWA</span><span id="pwaCacheLabel" class="org-pill mono">majelis-shell-v48</span></div>
                                 <div class="ledger-row"><span class="muted">Notifikasi Browser</span><button id="notifOptInBtn" class="btn soft sm" type="button" aria-pressed="false">Aktifkan Notifikasi Browser</button></div>
                             </div>
                         </div>

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("MAJELIS_ALLOW_NO_LOCK", "1")
+import asyncio
 import base64
 import tempfile
 import unittest
@@ -112,10 +113,12 @@ class ProtocolAndSecurityUnitTests(unittest.TestCase):
                 upload_fn=lambda rel, data: uploaded.append((rel, data)),
             )
             self.assertEqual(items[0]["type"], "text")
+            self.assertIn("[image:image/png workspace/uploads/a1-shot.png]", items[0]["text"])
+            self.assertIn("INI ADALAH GAMBAR/IMAGE, BUKAN VIDEO/MP4", items[0]["text"])
             self.assertIn("[file:text/plain workspace/uploads/a2-brief.txt]", items[0]["text"])
             self.assertEqual(items[1]["type"], "image")
             self.assertEqual(base64.b64decode(items[1]["data_base64"]), b"\x89PNG\r\n\x1a\nIMG")
-            self.assertEqual(len(uploaded), 1)
+            self.assertEqual(len(uploaded), 2)
 
     def test_detect_secondary_2fa_stage(self):
         res = detect_secondary_stage("Go to your authenticator app Enter the 6-digit code Confirmation code", "code")
@@ -219,6 +222,8 @@ class WorkspaceHubTests(unittest.IsolatedAsyncioTestCase):
 
         self.hub.submit_user_message(rid, "Mulai brainstorming", attachments=[att])
         await self.hub._tasks[rid]
+        if self.hub._bg_tasks:
+            await asyncio.gather(*list(self.hub._bg_tasks), return_exceptions=True)
         with db.get_db() as conn:
             msgs = [m for m in db.list_messages(conn, rid) if m["sender_kind"] != "user"]
             room_atts = db.list_room_attachments(conn, rid)
@@ -284,7 +289,7 @@ class ApiSecurityAndUiTests(unittest.TestCase):
     def test_full_v5_api_edit_tasks_artifacts_reset_export(self):
         with TestClient(main.app, base_url='http://127.0.0.1:8765') as client:
             h = client.get("/health")
-            self.assertEqual(h.json()["version"], "9.7.0")
+            self.assertEqual(h.json()["version"], "9.8.0")
             self.assertEqual(h.headers["x-content-type-options"], "nosniff")
             self.assertEqual(h.headers["x-frame-options"], "DENY")
 

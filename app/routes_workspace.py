@@ -198,6 +198,9 @@ def reset_sessions(room_id: str) -> dict:
         if not db.get_room(conn, room_id):
             raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
         cleared = db.reset_room_sessions(conn, room_id)
+    hub = _hub_getter()
+    if hub and hasattr(hub, "clear_room_delivery_cache"):
+        hub.clear_room_delivery_cache(room_id)
     bus.publish("rooms.changed", {"room_id": room_id})
     return {"ok": True, "cleared": cleared}
 
@@ -1142,7 +1145,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "9.7.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
+    return {"version": "9.8.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -2151,7 +2154,7 @@ async def check_github_updates() -> dict:
     """Check public GitHub Releases/commits for DavidTimoteus/Majelis-Muse (zero token required)."""
     import asyncio as _asyncio
 
-    current = "9.7.0"
+    current = "9.8.0"
     try:
         return await _asyncio.wait_for(_asyncio.to_thread(_fetch_github_latest, current), timeout=12.0)
     except Exception as exc:
