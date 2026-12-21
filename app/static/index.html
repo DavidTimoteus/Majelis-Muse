@@ -196,13 +196,18 @@
                 <section id="nativeMusePane" class="native-muse-pane glass" aria-label="Native muse.ai 1-on-1" hidden>
                     <div class="native-muse-bar">
                         <span id="nativeMuseStatus" class="mono muted">Live muse.ai</span>
-                        <div class="row-gap">
+                        <div class="row-gap native-bar-controls">
+                            <div class="split-toggle" role="group" aria-label="Mode Split-Deck">
+                                <button class="btn soft sm split-btn active" type="button" data-split="1" title="1 panel muse.ai">1</button>
+                                <button class="btn soft sm split-btn" type="button" data-split="2" title="2 panel berdampingan">2</button>
+                                <button class="btn soft sm split-btn" type="button" data-split="3" title="3 panel berdampingan">3</button>
+                            </div>
                             <button id="nativeReloadBtn" class="btn soft sm" type="button">Muat Ulang</button>
-                            <button id="nativeSyncBtn" class="btn soft sm" type="button">Sync Cookie &amp; Proxy</button>
+                            <button id="nativeSyncBtn" class="btn soft sm" type="button">Sync Cookie 2 Arah</button>
                             <button id="nativeBackToMajelisBtn" class="btn soft sm" type="button">Mode Majelis</button>
                         </div>
                     </div>
-                    <div id="nativeMuseHost" class="native-muse-host"></div>
+                    <div id="nativeMuseHost" class="native-muse-host split-1"></div>
                 </section>
                 <section class="collab-col glass">
                     <div id="messageList" class="messages" role="log" aria-live="polite"></div>

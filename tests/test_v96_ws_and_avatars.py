@@ -56,7 +56,7 @@ class TestV96WsAndAvatars(unittest.TestCase):
         self.assertTrue(_is_ws_transport_error(RuntimeError("Muse stream reset: broken pipe")))
         self.assertFalse(_is_ws_transport_error(MuseError("Muse VM HTTP 404: not found")))
         self.assertFalse(_is_ws_transport_error(MuseError("Muse VM HTTP 405: method not allowed")))
-        self.assertLessEqual(IDLE_CLOSE_SECONDS, 120.0)
+        self.assertLessEqual(IDLE_CLOSE_SECONDS, 600.0)
         self.assertEqual(ROUTES["avatar.videos"]["path"], "/avatar/videos")
         # TCP keepalive options must be populated even without a proxy
         opts_direct = build_ws_curl_options("")

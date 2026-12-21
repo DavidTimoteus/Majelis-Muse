@@ -96,6 +96,20 @@ function renderDiscussionProgress(app, data) {
     bar.hidden = false;
 }
 
+function _roomMessagesChanged(prevById, fresh, prevCount) {
+    if (fresh.length !== prevCount) return true;
+    for (const fm of fresh) {
+        const pm = prevById.get(fm.id);
+        if (!pm) return true;
+        const stillStreamingLocal = pm.status === "streaming" && fm.status === "streaming"
+            && (pm.content || "").length >= (fm.content || "").length;
+        if (stillStreamingLocal) continue;
+        const attDiff = (pm.attachments?.length || 0) !== (fm.attachments?.length || 0);
+        if (pm.status !== fm.status || pm.content !== fm.content || attDiff) return true;
+    }
+    return false;
+}
+
 const sseMethods = {
     scheduleRoomsRefresh() {
         if (this._roomsTimer) return;
@@ -121,7 +135,7 @@ const sseMethods = {
                 return;
             }
             this.reconcileActiveRoom();
-        }, 3000);
+        }, 8000);
     },
 
     async reconcileActiveRoom() {
@@ -132,17 +146,7 @@ const sseMethods = {
             const fresh = (await this.api(`/api/rooms/${encodeURIComponent(rid)}/messages`)).messages || [];
             if (rid !== this.currentRoomId) return;
             const prevById = new Map(this.messages.map((m) => [m.id, m]));
-            let changed = fresh.length !== this.messages.length;
-            if (!changed) {
-                for (const fm of fresh) {
-                    const pm = prevById.get(fm.id);
-                    if (!pm || pm.status !== fm.status || pm.content !== fm.content || (pm.attachments?.length || 0) !== (fm.attachments?.length || 0)) {
-                        changed = true;
-                        break;
-                    }
-                }
-            }
-            if (changed) {
+            if (_roomMessagesChanged(prevById, fresh, this.messages.length)) {
                 this.messages = fresh;
                 this.renderMessages(false);
                 this.renderStudioFloor();

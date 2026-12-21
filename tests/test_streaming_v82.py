@@ -16,7 +16,7 @@ from app.muse_client import (
 class StreamingProtocolTests(unittest.TestCase):
     def test_idle_close_keeps_tunnel_warm(self):
         self.assertGreaterEqual(IDLE_CLOSE_SECONDS, 60.0)
-        self.assertLessEqual(IDLE_CLOSE_SECONDS, 120.0)
+        self.assertLessEqual(IDLE_CLOSE_SECONDS, 600.0)
 
     def test_is_event_completed(self):
         self.assertTrue(is_event_completed({"payload": {"status": "completed"}}))

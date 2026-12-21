@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from app.crypto import SecretStore
-from app.muse_cookies import parse_cookies
-from app.proxy_utils import mask_proxy_url, normalize_proxy_url
+from app.muse_cookies import merge_cookie_updates, parse_cookies
+from app.proxy_utils import REGION_PROFILES, accept_language_for_region, mask_proxy_url, normalize_proxy_url
 
 HTTP_ONLY_COOKIES = frozenset({"hatch_sess", "hatch_gw", "hatch_vml", "datr", "sb", "xs"})
 
@@ -77,13 +77,39 @@ def normalize_electron_proxy(proxy_url: str) -> dict[str, Any]:
     }
 
 
-def export_account_session(account_id: str, *, data_dir: Path | None = None) -> dict[str, Any]:
-    """Load and decrypt one account's cookie jar and proxy settings from local SQLite."""
+def _resolve_db_paths(data_dir: Path | None) -> tuple[Path, Path]:
     base = data_dir or (Path(__file__).resolve().parent.parent / "data")
     db_path = base / "musehub.db"
     key_path = Path(os.environ.get("MAJELIS_KEY_PATH") or (base / "secret.key"))
     if not db_path.is_file():
         raise FileNotFoundError(f"Database tidak ditemukan: {db_path}")
+    return db_path, key_path
+
+
+def _lookup_region_profile(conn: sqlite3.Connection, account_id: str) -> dict[str, str]:
+    try:
+        row = conn.execute(
+            "SELECT region, last_country FROM proxy_pool WHERE assigned_account_id = ? LIMIT 1",
+            (account_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return {"region": "", "timezone": "", "accept_language": ""}
+    if not row:
+        return {"region": "", "timezone": "", "accept_language": ""}
+    region = str(row["last_country"] or row["region"] or "").strip().upper()
+    if not region:
+        return {"region": "", "timezone": "", "accept_language": ""}
+    tz, _loc = REGION_PROFILES.get(region, ("", ""))
+    return {
+        "region": region,
+        "timezone": tz,
+        "accept_language": accept_language_for_region(region) if tz else "",
+    }
+
+
+def export_account_session(account_id: str, *, data_dir: Path | None = None) -> dict[str, Any]:
+    """Load and decrypt one account's cookie jar, proxy settings, and region profile from SQLite."""
+    db_path, key_path = _resolve_db_paths(data_dir)
     secrets = SecretStore(key_path)
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
@@ -91,8 +117,9 @@ def export_account_session(account_id: str, *, data_dir: Path | None = None) -> 
             "SELECT id, name, encrypted_secret, encrypted_proxy, proxy_url FROM accounts WHERE id = ?",
             (account_id,),
         ).fetchone()
-    if not row:
-        raise KeyError(f"Akun tidak ditemukan: {account_id}")
+        if not row:
+            raise KeyError(f"Akun tidak ditemukan: {account_id}")
+        profile = _lookup_region_profile(conn, account_id)
     raw_secret = secrets.decrypt(bytes(row["encrypted_secret"]), f"acct:{account_id}".encode("utf-8"))
     raw_proxy = ""
     if row["encrypted_proxy"]:
@@ -106,15 +133,65 @@ def export_account_session(account_id: str, *, data_dir: Path | None = None) -> 
         "url": "https://muse.ai/",
         "cookies": parse_cookie_items(raw_secret),
         "proxy": normalize_electron_proxy(raw_proxy),
+        **profile,
     }
 
 
+def _extract_muse_cookie_headers(cookie_items: list[dict[str, Any]]) -> list[str]:
+    headers: list[str] = []
+    for item in cookie_items or ():
+        if not isinstance(item, dict):
+            continue
+        domain = str(item.get("domain") or ".muse.ai").lower()
+        if "muse.ai" not in domain:
+            continue
+        name = str(item.get("name") or "").strip()
+        value = str(item.get("value") or "").strip()
+        if name and value:
+            headers.append(f"{name}={value}")
+    return headers
+
+
+def import_account_cookies(
+    account_id: str,
+    cookie_items: list[dict[str, Any]],
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Merge rotated muse.ai cookies from Electron webview back into encrypted SQLite."""
+    db_path, key_path = _resolve_db_paths(data_dir)
+    updates = _extract_muse_cookie_headers(cookie_items)
+    if not updates:
+        return {"ok": True, "changed": False, "cookie_count": 0}
+    secrets = SecretStore(key_path)
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT encrypted_secret FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Akun tidak ditemukan: {account_id}")
+        existing = secrets.decrypt(bytes(row["encrypted_secret"]), f"acct:{account_id}".encode("utf-8"))
+        merged, changed = merge_cookie_updates(existing, updates)
+        if changed:
+            ct = secrets.encrypt(merged, f"acct:{account_id}".encode("utf-8"))
+            conn.execute(
+                "UPDATE accounts SET encrypted_secret = ?, updated_at = datetime('now') WHERE id = ?",
+                (ct, account_id),
+            )
+            conn.commit()
+    return {"ok": True, "changed": changed, "cookie_count": len(updates)}
+
+
 def _main(argv: list[str]) -> int:
-    if len(argv) < 2 or not argv[1].strip():
-        sys.stderr.write("Usage: python -m app.desktop_bridge <account_id>\n")
-        return 2
     try:
-        payload = export_account_session(argv[1].strip())
+        if len(argv) >= 3 and argv[1] == "--sync-cookies" and argv[2].strip():
+            raw = sys.stdin.read() or "[]"
+            items = json.loads(raw)
+            payload = import_account_cookies(argv[2].strip(), items if isinstance(items, list) else [])
+        elif len(argv) >= 2 and argv[1].strip():
+            payload = export_account_session(argv[1].strip())
+        else:
+            sys.stderr.write("Usage: python -m app.desktop_bridge [--sync-cookies] <account_id>\n")
+            return 2
     except Exception as exc:
         sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1

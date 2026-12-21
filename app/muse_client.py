@@ -52,7 +52,7 @@ UA = (
 )
 GATEWAY_HOST = "hatch.metaaivm.com"
 HATCH_APP_ID = "hatch-web"
-IDLE_CLOSE_SECONDS = 120.0
+IDLE_CLOSE_SECONDS = 600.0
 INLINE_IMAGE_MAX_BYTES = 3_500_000
 RETRYABLE_HTTP = (429, 502, 503, 504)
 _WS_TRANSPORT_HINTS = (
@@ -1319,6 +1319,32 @@ class MuseGateway:
             return f"Muse stream reset: {sf.reset.reason}"
         return ""
 
+    def keepalive_ping(self, timeout: float = 6.0) -> bool:
+        """Non-blocking lightweight GET /health ping to keep the Noise-XX WS tunnel warm."""
+        if not self._lock.acquire(blocking=False):
+            return True
+        try:
+            if self._dead:
+                return False
+            try:
+                status, _data = self._call_raw_unlocked("GET", "/health", b"", timeout, 0)
+                return status < 500
+            except Exception as exc:
+                if _is_ws_transport_error(exc):
+                    self._mark_dead_and_close()
+                return False
+        finally:
+            self._lock.release()
+
+    def _handle_sub_response(self, sf: Any) -> bool:
+        """Return False when /chat/subscribe rejects or closes prematurely."""
+        kind = sf.WhichOneof("kind")
+        if kind == "response":
+            return sf.response.status == 200 and not sf.response.end_body
+        if kind == "reset":
+            return False
+        return True
+
     def _read_subscribe_loop(
         self,
         sub_id: int,
@@ -1328,21 +1354,27 @@ class MuseGateway:
         is_cancelled: Callable[[], bool] | None,
         timeout: float,
         on_activity: Callable[[dict[str, str]], None] | None = None,
-    ) -> str:
+    ) -> tuple[str, bool]:
         buf = bytearray()
         cs_error = ""
+        sub_ok = True
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not tracker.done:
             if is_cancelled and is_cancelled():
-                return ""
+                return "", sub_ok
             sf = self._read_service_frame(max(1.0, deadline - time.monotonic()))
             if sf.stream_id == cs_id:
                 cs_error = self._cs_frame_error(sf) or cs_error
                 if cs_error:
-                    return cs_error
-            elif sf.stream_id == sub_id and self._drain_sub_chunk(sf, buf, tracker, on_delta, on_activity):
-                break
-        return cs_error
+                    return cs_error, sub_ok
+            elif sf.stream_id == sub_id:
+                kind = sf.WhichOneof("kind")
+                if kind == "response":
+                    if not self._handle_sub_response(sf):
+                        return "", False
+                elif self._drain_sub_chunk(sf, buf, tracker, on_delta, on_activity):
+                    break
+        return cs_error, sub_ok
 
     def _finalize_stream_reply(
         self, cs_error: str, tracker: _SubscribeTracker, is_cancelled: Callable[[], bool] | None
@@ -1363,17 +1395,23 @@ class MuseGateway:
         is_cancelled: Callable[[], bool] | None,
         timeout: float,
     ) -> tuple[str, list[str], int] | None:
-        sub_id = self._open_subscribe_unlocked(session_id, after_seq, min(8.0, timeout))
-        if sub_id is None:
-            return None
+        # Pipeline /chat/subscribe and /chat/stream back-to-back over Noise-XX multiplexing (saves 1 RTT).
+        sub_id = self._stream_id
+        self._stream_id += 2
         cs_id = self._stream_id
         self._stream_id += 2
+        sub_payload = {"after_seq": max(0, int(after_seq))}
+        if session_id:
+            sub_payload["session_id"] = session_id
+        self._send_req(sub_id, "POST", ROUTES["chat.subscribe"]["path"], json.dumps(sub_payload).encode("utf-8"), service=0)
         self._send_req(cs_id, "POST", ROUTES["chat.stream"]["path"], json.dumps(body).encode("utf-8"), service=0)
         tracker = _SubscribeTracker(session_id, after_seq=after_seq)
         try:
-            cs_error = self._read_subscribe_loop(sub_id, cs_id, tracker, on_delta, is_cancelled, timeout, on_activity)
+            cs_error, sub_ok = self._read_subscribe_loop(sub_id, cs_id, tracker, on_delta, is_cancelled, timeout, on_activity)
         finally:
             self._cancel_stream_unlocked(sub_id)
+        if not sub_ok and not tracker.current_text() and not tracker.refs:
+            return None
         return self._finalize_stream_reply(cs_error, tracker, is_cancelled)
 
     def stream_reply(
@@ -1636,6 +1674,7 @@ class MuseAccountClient:
         self._last_used = 0.0
         self._session_seq: dict[str, int] = {}
         self._seen_media_by_session: dict[str, set[str]] = {}
+        self._uploaded_paths: set[str] = set()
 
     def _handle_cookie_refresh(self, updated_cookies: str) -> None:
         self.cookies = updated_cookies
@@ -1689,6 +1728,76 @@ class MuseAccountClient:
         if self._gw is not None:
             self._gw.close()
             self._gw = None
+        self._uploaded_paths.clear()
+
+    def _upload_once(self, gw: Any, rel_path: str, data: bytes) -> None:
+        if rel_path in self._uploaded_paths:
+            return
+        gw.upload_file(rel_path, data)
+        self._uploaded_paths.add(rel_path)
+
+    async def preupload_attachments(self, attachments: list[dict[str, Any]] | None) -> int:
+        """Speculatively upload room attachments to this account's VM before its turn starts."""
+        if not attachments:
+            return 0
+        gw = await self._gw_live()
+        uploaded = 0
+
+        def _do_uploads() -> int:
+            count = 0
+            for att in attachments:
+                lp = att.get("local_path")
+                if not lp:
+                    continue
+                p = Path(lp)
+                if not p.is_file():
+                    continue
+                filename = str(att.get("filename") or p.name)
+                safe_id = str(att.get("id") or uuid.uuid4().hex[:8])
+                rel = f"workspace/uploads/{safe_id}-{filename}"
+                if rel in self._uploaded_paths:
+                    continue
+                self._upload_once(gw, rel, p.read_bytes())
+                count += 1
+            return count
+
+        uploaded = await asyncio.to_thread(_do_uploads)
+        return uploaded
+
+    async def keep_tunnel_warm(self, min_idle_seconds: float = 75.0) -> bool:
+        """Keep an already-open Noise-XX tunnel warm without blocking active chat turns."""
+        if not self.is_tunnel_open() or self._lock.locked() or self._gw_lock.locked():
+            return False
+        if (time.monotonic() - self._last_used) < min_idle_seconds:
+            return False
+        gw = self._gw
+        if gw is None or not hasattr(gw, "keepalive_ping"):
+            return False
+        ok = await asyncio.to_thread(gw.keepalive_ping)
+        if ok:
+            self._last_used = time.monotonic()
+            return True
+        async with self._gw_lock:
+            if self._gw is gw and getattr(gw, "_dead", False):
+                self._drop_gw()
+        return False
+
+    async def check_trailing_widgets(
+        self,
+        session_id: str,
+        text: str,
+        refs: list[str],
+        last_seq: int,
+    ) -> tuple[str, list[str], int]:
+        """Run trailing widget/attachment check asynchronously after reply finalization."""
+        if not session_id or "[PILIHAN-MUSE]" in (text or ""):
+            return text, list(refs), last_seq
+        gw = await self._gw_live()
+        if not isinstance(gw, MuseGateway):
+            return text, list(refs), last_seq
+        merged_text, merged_refs, new_seq = await self._merge_trailing_widgets(gw, session_id, text, refs, last_seq)
+        self._remember_session_progress(session_id, last_seq, new_seq, merged_refs)
+        return merged_text, merged_refs, new_seq
 
     async def test(self) -> tuple[bool, str, str]:
         try:
@@ -2317,7 +2426,9 @@ class MuseAccountClient:
         gw = await self._gw_live()
         sid = session_id or await asyncio.to_thread(_start_fresh_session, gw)
         sid, baseline = await self._baseline_for(gw, sid)
-        items = await asyncio.to_thread(prepare_stream_items, prompt, attachments, gw.upload_file)
+        items = await asyncio.to_thread(
+            prepare_stream_items, prompt, attachments, lambda rel, data: self._upload_once(gw, rel, data)
+        )
         body: dict[str, Any] = {"items": items, "node_id": "", "capabilities": {}}
         if sid:
             body["session_id"] = sid
@@ -2331,8 +2442,6 @@ class MuseAccountClient:
             body["session_id"] = sid
             baseline = 0
             text, refs, last_seq = await self._run_reply_transport(gw, sid, baseline, body, on_delta, cancel_event, timeout, on_activity=on_activity)
-        if isinstance(gw, MuseGateway) and not (cancel_event and cancel_event.is_set()):
-            text, refs, last_seq = await self._merge_trailing_widgets(gw, sid, text, refs, last_seq, on_delta)
         if text or refs:
             self._remember_session_progress(sid, baseline, last_seq, refs)
         return ReplyResult(
@@ -2340,7 +2449,7 @@ class MuseAccountClient:
             text=text or ("(Media dikirim oleh Muse)" if refs else ""),
             error="" if (text or refs) else "Muse tidak membalas.",
             session_id=sid,
-            baseline_seq=baseline,
+            baseline_seq=max(baseline, last_seq),
             media_refs=tuple(refs),
         )
 

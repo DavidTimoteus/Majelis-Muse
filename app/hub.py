@@ -2011,6 +2011,32 @@ class MuseHub:
         )
         return self.submit_user_message(room_id, prompt)
 
+    async def keep_open_tunnels_warm(self) -> int:
+        """Send lightweight keepalive pings to open Noise-XX tunnels so chat stays near-0ms."""
+        clients = [c for c in list(self._clients.values()) if hasattr(c, "keep_tunnel_warm")]
+        if not clients:
+            return 0
+        results = await asyncio.gather(*(c.keep_tunnel_warm() for c in clients), return_exceptions=True)
+        return sum(1 for r in results if r is True)
+
+    def _spawn_next_speaker_prep(self, room: dict, next_member: dict, active_atts: list[dict]) -> None:
+        self.prewarm_account(next_member["id"], next_member.get("muse_session_id") or "")
+        send_atts = self._attachments_for_member(room["id"], next_member["id"], active_atts)
+        if not send_atts:
+            return
+
+        async def _upload() -> None:
+            try:
+                client = self._client_for(next_member["id"])
+                if hasattr(client, "preupload_attachments"):
+                    await asyncio.wait_for(client.preupload_attachments(send_atts), timeout=25.0)
+            except Exception:
+                log.debug("speculative preupload skipped for %s", next_member["id"], exc_info=True)
+
+        task = asyncio.create_task(_upload())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
     def _prepare_queue_step(
         self,
         room: dict,
@@ -2020,10 +2046,10 @@ class MuseHub:
         remaining: list[tuple[dict, int]],
         nominations: list[tuple[dict, dict]],
         prev_account_id: str,
+        active_atts: list[dict] | None = None,
     ) -> None:
         if remaining:
-            nxt = remaining[0][0]
-            self.prewarm_account(nxt["id"], nxt.get("muse_session_id") or "")
+            self._spawn_next_speaker_prep(room, remaining[0][0], active_atts or [])
         if room.get("kind") == "group":
             self._emit_discussion_progress(
                 room["id"], "discuss",
@@ -2059,7 +2085,7 @@ class MuseHub:
 
         while remaining and not cancel_ev.is_set():
             member, round_idx = remaining.pop(0)
-            self._prepare_queue_step(room, member, round_idx, total_rounds, remaining, nominations, prev_account_id)
+            self._prepare_queue_step(room, member, round_idx, total_rounds, remaining, nominations, prev_account_id, active_atts)
             send_atts = self._attachments_for_member(room["id"], member["id"], active_atts)
             turn_meta: dict[str, Any] = {}
             out = await self._run_single_reply(
@@ -2482,9 +2508,42 @@ class MuseHub:
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
+    def _spawn_trailing_widget_watch(self, room_id: str, msg_id: int, client: Any, res: ReplyResult) -> None:
+        async def _watch() -> None:
+            try:
+                merged_text, merged_refs, _seq = await client.check_trailing_widgets(
+                    res.session_id, res.text, list(res.media_refs), res.baseline_seq
+                )
+                extra_refs = [r for r in merged_refs if r not in res.media_refs]
+                text_changed = bool(merged_text and merged_text != res.text)
+                if not text_changed and not extra_refs:
+                    return
+                updated = None
+                if text_changed:
+                    with db.get_db() as conn:
+                        updated = db.update_message(conn, msg_id, content=merged_text, status="done")
+                if extra_refs:
+                    patch_res = ReplyResult(
+                        ok=True, text=merged_text, session_id=res.session_id,
+                        baseline_seq=res.baseline_seq, media_refs=tuple(extra_refs),
+                    )
+                    await self._download_reply_media(room_id, msg_id, client, patch_res)
+                    with db.get_db() as conn:
+                        updated = db.get_message(conn, msg_id)
+                if updated:
+                    bus.publish("message.updated", {"room_id": room_id, "message": updated})
+            except Exception:
+                log.debug("trailing widget watch failed", exc_info=True)
+
+        task = asyncio.create_task(_watch())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
     def _schedule_post_reply_tasks(self, room_id: str, msg_id: int, member_id: str, user_text: str, client: Any, res: ReplyResult) -> None:
         if not res.ok:
             return
+        if res.session_id and "[PILIHAN-MUSE]" not in (res.text or "") and hasattr(client, "check_trailing_widgets"):
+            self._spawn_trailing_widget_watch(room_id, msg_id, client, res)
         if res.media_refs:
             self._spawn_nonblocking_media_fetch(room_id, msg_id, client, res)
         elif QUOTA_MARKER in user_text and not db.is_valid_quota_report(db.parse_quota_report(res.text), res.text):

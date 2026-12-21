@@ -1,6 +1,6 @@
 {
   "name": "majelis-muse-desktop",
-  "version": "9.9.0",
+  "version": "10.0.0",
   "private": true,
   "description": "Majelis Muse Studio hybrid desktop shell (zero-delay embedded muse.ai 1-on-1 webviews)",
   "main": "main.js",

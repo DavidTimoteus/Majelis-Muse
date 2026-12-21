@@ -13,6 +13,10 @@ let mainWindow = null;
 let serverProc = null;
 const proxyAuthByPartition = new Map();
 const preparedPartitions = new Set();
+const cookieWatchersBound = new Set();
+const headerHooksBound = new Set();
+const cookieSyncTimers = new Map();
+const partitionMeta = new Map();
 
 function safePartitionName(accountId) {
     const clean = String(accountId || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
@@ -69,59 +73,148 @@ function runDesktopBridge(accountId) {
     });
 }
 
-async function applyAccountPartition(accountId, forceReload = false) {
+function runCookieImport(accountId, cookies) {
+    return new Promise((resolve) => {
+        const proc = spawn(
+            PYTHON_BIN,
+            ["-m", "app.desktop_bridge", "--sync-cookies", String(accountId)],
+            { cwd: REPO_ROOT, windowsHide: true },
+        );
+        let out = "";
+        proc.stdout.on("data", (chunk) => { out += String(chunk); });
+        proc.on("error", () => resolve({ ok: false, changed: false }));
+        proc.on("close", () => {
+            try {
+                resolve(JSON.parse(out || '{"ok":false,"changed":false}'));
+            } catch (_) {
+                resolve({ ok: false, changed: false });
+            }
+        });
+        proc.stdin.write(JSON.stringify(cookies || []));
+        proc.stdin.end();
+    });
+}
+
+function notifyBackendCookieSynced(accountId) {
+    const body = JSON.stringify({ account_id: String(accountId) });
+    const req = http.request(
+        `${STUDIO_URL}/api/desktop/cookie-synced`,
+        {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+            timeout: 2000,
+        },
+        (res) => { res.resume(); },
+    );
+    req.on("error", () => {});
+    req.on("timeout", () => req.destroy());
+    req.write(body);
+    req.end();
+}
+
+async function syncCookiesFromPartition(accountId) {
     const partition = safePartitionName(accountId);
-    if (!forceReload && preparedPartitions.has(partition)) {
-        const auth = proxyAuthByPartition.get(partition);
-        return {
-            ok: true,
-            partition,
-            url: "https://muse.ai/",
-            proxy_active: Boolean(auth && auth.hasProxy),
-            proxy_label: auth ? auth.masked : "Langsung",
-            cookie_count: auth ? auth.cookieCount : 0,
-            cached: true,
-        };
-    }
-    const payload = await runDesktopBridge(accountId);
     const ses = session.fromPartition(partition);
-    const px = payload.proxy || {};
-    if (px.has_proxy && px.proxy_rules) {
+    const cookies = await ses.cookies.get({ domain: "muse.ai" });
+    if (!cookies || !cookies.length) return { ok: true, changed: false, cookie_count: 0 };
+    const result = await runCookieImport(accountId, cookies);
+    if (result && result.changed) notifyBackendCookieSynced(accountId);
+    return result || { ok: false, changed: false };
+}
+
+function bindPartitionLocaleHeader(ses, partition, acceptLanguage) {
+    if (!acceptLanguage || headerHooksBound.has(partition)) return;
+    headerHooksBound.add(partition);
+    ses.webRequest.onBeforeSendHeaders({ urls: ["https://*.muse.ai/*"] }, (details, callback) => {
+        details.requestHeaders["Accept-Language"] = acceptLanguage;
+        callback({ requestHeaders: details.requestHeaders });
+    });
+}
+
+function bindCookieAutoSync(ses, partition, accountId) {
+    if (cookieWatchersBound.has(partition)) return;
+    cookieWatchersBound.add(partition);
+    ses.cookies.on("changed", (_ev, cookie) => {
+        if (!cookie || !String(cookie.domain || "").toLowerCase().includes("muse.ai")) return;
+        const prev = cookieSyncTimers.get(partition);
+        if (prev) clearTimeout(prev);
+        const timer = setTimeout(() => {
+            cookieSyncTimers.delete(partition);
+            syncCookiesFromPartition(accountId).catch(() => {});
+        }, 3500);
+        cookieSyncTimers.set(partition, timer);
+    });
+}
+
+function _buildPartitionReply(partition, url, cached) {
+    const auth = proxyAuthByPartition.get(partition) || {};
+    const meta = partitionMeta.get(partition) || {};
+    return {
+        ok: true,
+        partition,
+        url: url || "https://muse.ai/",
+        proxy_active: Boolean(auth.hasProxy),
+        proxy_label: auth.masked || "Langsung",
+        cookie_count: auth.cookieCount || 0,
+        region: meta.region || "",
+        timezone: meta.timezone || "",
+        accept_language: meta.accept_language || "",
+        cached,
+    };
+}
+
+async function applyPartitionProxy(ses, partition, px, cookieCount) {
+    const hasProxy = Boolean(px && px.has_proxy && px.proxy_rules);
+    if (hasProxy) {
         await ses.setProxy({ proxyRules: px.proxy_rules, proxyBypassRules: "<-loopback>" });
         proxyAuthByPartition.set(partition, {
             hasProxy: true,
             username: px.username || "",
             password: px.password || "",
             masked: px.masked || px.proxy_rules,
-            cookieCount: (payload.cookies || []).length,
+            cookieCount,
         });
-    } else {
-        await ses.setProxy({ mode: "direct" });
-        proxyAuthByPartition.set(partition, {
-            hasProxy: false,
-            username: "",
-            password: "",
-            masked: "Langsung",
-            cookieCount: (payload.cookies || []).length,
-        });
+        return;
     }
-    for (const c of (payload.cookies || [])) {
+    await ses.setProxy({ mode: "direct" });
+    proxyAuthByPartition.set(partition, {
+        hasProxy: false,
+        username: "",
+        password: "",
+        masked: "Langsung",
+        cookieCount,
+    });
+}
+
+async function seedPartitionCookies(ses, cookies) {
+    for (const c of (cookies || [])) {
         try {
             await ses.cookies.set(c);
         } catch (_) {
             // Skip malformed cookie names rejected by Chromium
         }
     }
+}
+
+async function applyAccountPartition(accountId, forceReload = false) {
+    const partition = safePartitionName(accountId);
+    if (!forceReload && preparedPartitions.has(partition)) {
+        return _buildPartitionReply(partition, "https://muse.ai/", true);
+    }
+    const payload = await runDesktopBridge(accountId);
+    const ses = session.fromPartition(partition);
+    const cookies = payload.cookies || [];
+    await applyPartitionProxy(ses, partition, payload.proxy, cookies.length);
+    partitionMeta.set(partition, {
+        region: payload.region || "",
+        timezone: payload.timezone || "",
+        accept_language: payload.accept_language || "",
+    });
+    await seedPartitionCookies(ses, cookies);
+    bindPartitionLocaleHeader(ses, partition, payload.accept_language || "");
+    bindCookieAutoSync(ses, partition, accountId);
     preparedPartitions.add(partition);
-    return {
-        ok: true,
-        partition,
-        url: payload.url || "https://muse.ai/",
-        proxy_active: Boolean(px.has_proxy),
-        proxy_label: px.has_proxy ? (px.masked || px.proxy_rules) : "Langsung",
-        cookie_count: (payload.cookies || []).length,
-        cached: false,
-    };
+    return _buildPartitionReply(partition, payload.url, false);
 }
 
 function createWindow() {
@@ -175,6 +268,10 @@ ipcMain.handle("majelis:prepare-account-partition", async (_event, accountId) =>
 
 ipcMain.handle("majelis:reload-partition", async (_event, accountId) => {
     return applyAccountPartition(accountId, true);
+});
+
+ipcMain.handle("majelis:sync-partition-cookies", async (_event, accountId) => {
+    return syncCookiesFromPartition(accountId);
 });
 
 app.whenReady().then(async () => {

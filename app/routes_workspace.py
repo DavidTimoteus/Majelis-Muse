@@ -805,6 +805,22 @@ def launch_desktop_shell() -> dict:
     return {"ok": True, "pid": proc.pid}
 
 
+class DesktopCookieSyncedIn(BaseModel):
+    account_id: str = Field(min_length=1, max_length=64)
+
+
+@router.post("/api/desktop/cookie-synced")
+async def notify_desktop_cookie_synced(payload: DesktopCookieSyncedIn) -> dict:
+    """Refresh in-memory client after Electron syncs rotated muse.ai cookies back to SQLite."""
+    assert _hub_getter is not None
+    hub = _hub_getter()
+    aid = payload.account_id.strip()
+    await hub.drop_client(aid)
+    hub.invalidate_session_cache(aid)
+    bus.publish("accounts.changed", {"account_id": aid})
+    return {"ok": True, "account_id": aid}
+
+
 @router.get("/api/rooms/presets")
 def room_presets() -> dict:
     return {"presets": TEAM_PRESETS}
@@ -1252,7 +1268,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "9.9.1", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
+    return {"version": "10.0.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -2261,7 +2277,7 @@ async def check_github_updates() -> dict:
     """Check public GitHub Releases/commits for DavidTimoteus/Majelis-Muse (zero token required)."""
     import asyncio as _asyncio
 
-    current = "9.9.1"
+    current = "10.0.0"
     try:
         return await _asyncio.wait_for(_asyncio.to_thread(_fetch_github_latest, current), timeout=12.0)
     except Exception as exc:

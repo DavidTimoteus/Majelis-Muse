@@ -1,4 +1,4 @@
-"""Majelis Muse Studio v9.9.1 — Pure muse.ai Agent Workspace (FastAPI application)."""
+"""Majelis Muse Studio v10.0.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
 
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-APP_VERSION = "9.9.1"
+APP_VERSION = "10.0.0"
 app = FastAPI(title="Majelis Muse Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

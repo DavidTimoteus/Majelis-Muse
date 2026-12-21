@@ -25,12 +25,15 @@ class SessionKeepalive:
         interval_seconds: float = 10_800.0,
         startup_delay: float = 4.0,
         jitter_max_seconds: float = 2.0,
+        tunnel_interval_seconds: float = 90.0,
     ) -> None:
         self.hub = hub
         self.interval_seconds = interval_seconds
         self.startup_delay = startup_delay
         self.jitter_max_seconds = jitter_max_seconds
+        self.tunnel_interval_seconds = tunnel_interval_seconds
         self._task: asyncio.Task | None = None
+        self._tunnel_task: asyncio.Task | None = None
         self._last_ping: dict[str, dict] = {}
         self._avatar_tried: dict[str, float] = {}
 
@@ -61,14 +64,27 @@ class SessionKeepalive:
     def start(self) -> None:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop())
+        if self._tunnel_task is None or self._tunnel_task.done():
+            self._tunnel_task = asyncio.create_task(self._tunnel_loop())
 
     async def aclose(self) -> None:
-        if self._task and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._task, self._tunnel_task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+    async def _tunnel_loop(self) -> None:
+        try:
+            await asyncio.sleep(self.tunnel_interval_seconds)
+            while True:
+                if hasattr(self.hub, "keep_open_tunnels_warm"):
+                    await self.hub.keep_open_tunnels_warm()
+                await asyncio.sleep(self.tunnel_interval_seconds)
+        except asyncio.CancelledError:
+            return
 
     async def _loop(self) -> None:
         try:
