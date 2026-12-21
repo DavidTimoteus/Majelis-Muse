@@ -58,7 +58,7 @@ class TestV97ChatDrop(unittest.TestCase):
         js = (static / "chat_drop.js").read_text(encoding="utf-8")
         sw = (static / "sw.js").read_text(encoding="utf-8")
         self.assertIn("/static/chat_drop.js", sw)
-        self.assertIn("majelis-shell-v51", sw)
+        self.assertIn("majelis-shell-v52", sw)
         self.assertNotIn("inner" + "HTML", js)
 
 

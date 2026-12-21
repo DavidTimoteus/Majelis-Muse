@@ -777,6 +777,34 @@ def dashboard() -> dict:
         return db.dashboard_summary(conn)
 
 
+@router.post("/api/desktop/launch")
+def launch_desktop_shell() -> dict:
+    """Launch the local Electron hybrid desktop shell silently (zero screen disturbance)."""
+    import os as _os
+    import subprocess as _subprocess
+    from pathlib import Path as _Path
+
+    root = _Path(__file__).resolve().parent.parent
+    desktop = root / "desktop"
+    bin_name = "electron.cmd" if _os.name == "nt" else "electron"
+    electron_bin = desktop / "node_modules" / ".bin" / bin_name
+    if not electron_bin.is_file():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Binary Electron belum terpasang di {electron_bin}. Jalankan npm install di folder desktop/.",
+        )
+    flags = 0x08000000 if _os.name == "nt" else 0
+    proc = _subprocess.Popen(
+        [str(electron_bin), str(desktop)],
+        cwd=str(root),
+        stdout=_subprocess.DEVNULL,
+        stderr=_subprocess.DEVNULL,
+        stdin=_subprocess.DEVNULL,
+        creationflags=flags,
+    )
+    return {"ok": True, "pid": proc.pid}
+
+
 @router.get("/api/rooms/presets")
 def room_presets() -> dict:
     return {"presets": TEAM_PRESETS}
@@ -1224,7 +1252,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "9.9.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
+    return {"version": "9.9.1", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -2233,7 +2261,7 @@ async def check_github_updates() -> dict:
     """Check public GitHub Releases/commits for DavidTimoteus/Majelis-Muse (zero token required)."""
     import asyncio as _asyncio
 
-    current = "9.9.0"
+    current = "9.9.1"
     try:
         return await _asyncio.wait_for(_asyncio.to_thread(_fetch_github_latest, current), timeout=12.0)
     except Exception as exc:

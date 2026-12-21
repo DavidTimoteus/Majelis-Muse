@@ -88,6 +88,14 @@ class MuseStudioApp {
         return val || "var(--accent)";
     }
 
+    _formatApiError(detail, status) {
+        if (typeof detail === "string" && detail.trim()) return detail;
+        if (Array.isArray(detail) && detail.length) {
+            return detail.map((d) => (d && typeof d === "object" ? (d.msg || JSON.stringify(d)) : String(d))).join("; ");
+        }
+        return `HTTP ${status}`;
+    }
+
     async api(path, opts = {}) {
         const headers = { "X-Requested-With": "MajelisStudio", ...(opts.headers || {}) };
         if (opts.body && !(opts.body instanceof FormData)) headers["Content-Type"] = "application/json";
@@ -95,13 +103,13 @@ class MuseStudioApp {
         const data = await res.json().catch(() => ({}));
         if (res.status === 428 && path !== "/api/auth/setup") {
             this.openModal("setupModal");
-            throw new Error(data.detail || "Buat password studio dulu.");
+            throw new Error(this._formatApiError(data.detail, res.status) || "Buat password studio dulu.");
         }
         if (res.status === 401 && path !== "/api/auth/login") {
             this.openModal("unlockModal");
-            throw new Error(data.detail || "Studio terkunci.");
+            throw new Error(this._formatApiError(data.detail, res.status) || "Studio terkunci.");
         }
-        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        if (!res.ok) throw new Error(this._formatApiError(data.detail, res.status));
         return data;
     }
 
@@ -1929,6 +1937,12 @@ class MuseStudioApp {
         return wrap;
     }
 
+    _numericReplyId(rawId) {
+        if (typeof rawId === "number" && Number.isInteger(rawId) && rawId > 0) return rawId;
+        if (typeof rawId === "string" && /^\d+$/.test(rawId)) return Number(rawId);
+        return null;
+    }
+
     async sendQuickOption(m, optText, wrap, btn) {
         if (!this.currentRoomId || btn.disabled) return;
         wrap.querySelectorAll(".muse-option-btn").forEach((b) => {
@@ -1939,10 +1953,12 @@ class MuseStudioApp {
         const room = this.currentRoom();
         const needsTag = room && room.kind === "group" && room.auto_mode === "none" && m.sender_name;
         const text = needsTag ? `@${m.sender_name} ${optText}` : optText;
+        const replyId = this._numericReplyId(m.id);
+        const payload = replyId ? { text, reply_to_id: replyId } : { text };
         try {
             const res = await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/messages`, {
                 method: "POST",
-                body: JSON.stringify({ text, reply_to_id: m.id }),
+                body: JSON.stringify(payload),
             });
             if (res.message) this.upsertMessage(res.message, true);
         } catch (e) {

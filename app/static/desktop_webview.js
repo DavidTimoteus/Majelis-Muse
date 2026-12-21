@@ -81,7 +81,16 @@ async function activateAccountWebview(app, acct, forceReload = false) {
 function bindNativeToolbar(app) {
     if (app._nativeBound) return;
     app._nativeBound = true;
-    document.getElementById("nativeModeToggleBtn")?.addEventListener("click", () => {
+    document.getElementById("nativeModeToggleBtn")?.addEventListener("click", async () => {
+        if (!isDesktopMode()) {
+            try {
+                await app.api("/api/desktop/launch", { method: "POST" });
+                app.toast?.("Membuka Majelis Muse Desktop (1-on-1 live muse.ai 0ms)…");
+            } catch (e) {
+                app.toast?.(`Gagal membuka Mode Desktop: ${e.message}`, true);
+            }
+            return;
+        }
         const next = !getNativePref();
         localStorage.setItem(PREF_KEY, next ? "1" : "0");
         app.syncNativeMusePane?.(app.currentRoom?.());
@@ -101,6 +110,20 @@ function bindNativeToolbar(app) {
     });
 }
 
+function _syncToggleButton(toggleBtn, isDirect, useNative) {
+    if (!toggleBtn) return;
+    toggleBtn.hidden = !isDirect;
+    if (isDesktopMode()) {
+        setToggleLabel(toggleBtn, useNative);
+        return;
+    }
+    if (isDirect) {
+        toggleBtn.textContent = "Buka Mode Desktop (0ms)";
+        toggleBtn.title = "Buka jendela Desktop Electron dengan live muse.ai tertanam 0ms";
+        toggleBtn.setAttribute("aria-pressed", "false");
+    }
+}
+
 const desktopWebviewMethods = {
     syncNativeMusePane(room) {
         bindNativeToolbar(this);
@@ -111,19 +134,15 @@ const desktopWebviewMethods = {
         if (!pane || !collab) return;
 
         const isDirect = Boolean(room && room.kind === "direct" && room.members?.length);
-        const canNative = isDesktopMode() && isDirect;
-        if (toggleBtn) toggleBtn.hidden = !canNative;
-        const useNative = canNative && getNativePref();
-        setToggleLabel(toggleBtn, useNative);
+        const useNative = isDesktopMode() && isDirect && getNativePref();
+        _syncToggleButton(toggleBtn, isDirect, useNative);
 
         pane.hidden = !useNative;
         collab.hidden = useNative;
         if (useNative && side) side.hidden = true;
         else if (isDirect && side) this.syncDirectSessionsVisibility?.(room);
 
-        if (useNative) {
-            activateAccountWebview(this, room.members[0], false);
-        }
+        if (useNative) activateAccountWebview(this, room.members[0], false);
     },
 };
 

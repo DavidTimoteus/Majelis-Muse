@@ -88,10 +88,23 @@ class TestDesktopBridgeAndShell(unittest.TestCase):
         self.assertTrue((root / "launch_desktop.py").is_file())
         static = root / "app" / "static"
         sw = (static / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("majelis-shell-v51", sw)
+        self.assertIn("majelis-shell-v52", sw)
         self.assertIn("/static/desktop_webview.js", sw)
+        app_js = (static / "app.js").read_text(encoding="utf-8")
+        self.assertIn("_formatApiError", app_js)
+        self.assertIn("_numericReplyId", app_js)
         for fname in ("desktop_webview.js", "sse.js", "app.js", "rooms_ui.js"):
             self.assertNotIn("inner" + "HTML", (static / fname).read_text(encoding="utf-8"))
+
+    def test_desktop_launch_endpoint_spawns_silently(self) -> None:
+        fake_proc = SimpleNamespace(pid=4242)
+        with (
+            patch("subprocess.Popen", return_value=fake_proc) as popen_mock,
+            patch("pathlib.Path.is_file", return_value=True),
+        ):
+            r = routes_workspace.launch_desktop_shell()
+            self.assertEqual(r, {"ok": True, "pid": 4242})
+            popen_mock.assert_called_once()
 
 
 class TestDiscussionUpgradesV99(unittest.IsolatedAsyncioTestCase):

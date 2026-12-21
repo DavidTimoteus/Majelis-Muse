@@ -116,7 +116,7 @@ class TestV983MuseOptionWidgets(unittest.IsolatedAsyncioTestCase):
         static = Path(__file__).parent.parent / "app" / "static"
         app_js = (static / "app.js").read_text(encoding="utf-8")
         sw = (static / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("majelis-shell-v51", sw)
+        self.assertIn("majelis-shell-v52", sw)
         self.assertIn("_extractMuseOptions", app_js)
         self.assertIn("muse-option-btn", app_js)
         self.assertNotIn("inner" + "HTML", app_js)

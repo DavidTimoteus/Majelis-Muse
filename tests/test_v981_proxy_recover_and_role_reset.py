@@ -171,7 +171,7 @@ class TestV981ProxyRecoverAndRoleReset(unittest.IsolatedAsyncioTestCase):
     def test_frontend_zero_innerhtml_and_sw_v49(self) -> None:
         static = Path(__file__).parent.parent / "app" / "static"
         sw = (static / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("majelis-shell-v51", sw)
+        self.assertIn("majelis-shell-v52", sw)
         for fname in ("roles.js", "rooms_ui.js"):
             src = (static / fname).read_text(encoding="utf-8")
             self.assertNotIn("inner" + "HTML", src)
