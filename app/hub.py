@@ -30,7 +30,7 @@ from app.discussion import (
 from app.events import bus
 from app.muse_client import MuseAccountClient, ReplyResult
 from app.muse_cookies import mask_cookies
-from app.proxy_utils import detect_quota_or_video_limit, is_video_intent
+from app.proxy_utils import detect_quota_or_video_limit, is_proxy_connect_error, is_video_intent, probe_muse_tls
 
 log = logging.getLogger(__name__)
 
@@ -513,28 +513,86 @@ class MuseHub:
         acct_b = resilience.record_failure(conn, "account", account_id, error_text, domain=domain)
         return acct_b, proxy_b
 
-    async def auto_failover_proxy(self, account_id: str, *, preferred_region: str = "") -> dict:
-        """Promote the highest-scoring TLS-valid standby proxy from proxy_pool for an account."""
-        from app import resilience
+    def _mark_proxy_dead(self, proxy_row: dict, err_text: str) -> None:
+        with db.get_db() as conn:
+            db.set_proxy_health(
+                conn,
+                proxy_row["id"],
+                ip=str(proxy_row.get("last_ip") or ""),
+                country=str(proxy_row.get("last_country") or proxy_row.get("region") or ""),
+                latency_ms=int(proxy_row.get("last_latency_ms") or 0),
+                status="error",
+            )
+            resilience.record_failure(conn, "proxy", proxy_row["id"], err_text, domain="proxy_net")
 
+    def _decrypt_pool_proxy(self, proxy_id: str) -> str:
+        with db.get_db() as conn:
+            raw_proxy = db.get_proxy(conn, proxy_id)
+        if not raw_proxy or not raw_proxy.get("encrypted_url"):
+            return ""
+        return self.secrets.decrypt(bytes(raw_proxy["encrypted_url"]), f"proxy:{proxy_id}".encode("utf-8"))
+
+    def _record_proxy_ok(self, cand: dict, latency_ms: int) -> dict:
+        with db.get_db() as conn:
+            db.set_proxy_health(
+                conn,
+                cand["id"],
+                ip=str(cand.get("last_ip") or ""),
+                country=str(cand.get("last_country") or cand.get("region") or ""),
+                latency_ms=latency_ms,
+                status="ok",
+            )
+        return {**cand, "last_latency_ms": latency_ms}
+
+    async def _pick_live_standby_proxy(
+        self,
+        old_proxy: dict | None,
+        preferred_region: str,
+        *,
+        verify_live: bool,
+    ) -> tuple[dict, str] | None:
+        exclude_id = old_proxy["id"] if old_proxy else ""
+        with db.get_db() as conn:
+            candidates = (
+                resilience.rank_standby_proxies(conn, exclude_proxy_id=exclude_id, preferred_region=preferred_region)
+                if verify_live
+                else [c for c in [resilience.pick_best_standby_proxy(conn, exclude_proxy_id=exclude_id, preferred_region=preferred_region)] if c]
+            )
+        for cand in candidates:
+            real_url = self._decrypt_pool_proxy(cand["id"])
+            if not real_url:
+                continue
+            if not verify_live:
+                return cand, real_url
+            probe = await asyncio.to_thread(probe_muse_tls, real_url, timeout=6.0)
+            if probe.get("ok"):
+                return self._record_proxy_ok(cand, int(probe.get("latency_ms") or 0)), real_url
+            self._mark_proxy_dead(cand, str(probe.get("error") or "TLS probe gagal"))
+        return None
+
+    async def auto_failover_proxy(
+        self,
+        account_id: str,
+        *,
+        preferred_region: str = "",
+        verify_live: bool = False,
+        mark_old_dead: bool = False,
+    ) -> dict:
+        """Promote the highest-scoring TLS-valid standby proxy from proxy_pool for an account."""
         with db.get_db() as conn:
             acct = db.get_account(conn, account_id)
             if not acct:
                 raise KeyError(account_id)
             old_proxy = resilience.find_account_pool_proxy(conn, account_id)
-            region = preferred_region or (old_proxy.get("region") if old_proxy else "") or ""
-            standby = resilience.pick_best_standby_proxy(
-                conn,
-                exclude_proxy_id=old_proxy["id"] if old_proxy else "",
-                preferred_region=region,
-            )
-            if not standby:
-                return {"ok": False, "detail": "Tidak ada proxy standby TLS-valid (maks. 2 akun/IP) tersedia di pool."}
-            raw_proxy = db.get_proxy(conn, standby["id"])
-            if not raw_proxy or not raw_proxy.get("encrypted_url"):
-                return {"ok": False, "detail": "Data proxy standby tidak valid."}
-            real_url = self.secrets.decrypt(bytes(raw_proxy["encrypted_url"]), f"proxy:{standby['id']}".encode("utf-8"))
-            enc_acct = self.secrets.encrypt(real_url, f"acct-proxy:{account_id}".encode("utf-8"))
+        if mark_old_dead and old_proxy:
+            self._mark_proxy_dead(old_proxy, "Auto-failover: koneksi proxy gagal")
+        region = preferred_region or (old_proxy.get("region") if old_proxy else "") or ""
+        picked = await self._pick_live_standby_proxy(old_proxy, region, verify_live=verify_live)
+        if not picked:
+            return {"ok": False, "detail": "Tidak ada proxy standby hidup (TLS-valid) tersedia di pool."}
+        standby, real_url = picked
+        enc_acct = self.secrets.encrypt(real_url, f"acct-proxy:{account_id}".encode("utf-8"))
+        with db.get_db() as conn:
             db.assign_proxy(conn, standby["id"], account_id, real_url, encrypted_proxy=enc_acct)
             resilience.record_success(conn, "account", account_id)
             resilience.record_success(conn, "proxy", standby["id"])
@@ -549,6 +607,7 @@ class MuseHub:
             "new_proxy_label": standby["label"],
             "region": standby["region"],
             "score": standby["score"],
+            "latency_ms": int(standby.get("last_latency_ms") or 0),
         }
 
     def _get_client(self, account_row: dict) -> Any:
@@ -2415,6 +2474,64 @@ class MuseHub:
         if turn_meta is not None:
             turn_meta.update({"ok": bool(res.ok), "msg_id": msg_id, "saved_media": saved_media})
 
+    async def _try_proxy_failover(
+        self,
+        room: dict,
+        acct: dict,
+        member: dict,
+        prompt: str,
+        attachments: list[dict] | None,
+        on_delta: Callable[[str], None],
+        on_activity: Callable[[dict], None],
+        cancel_ev: asyncio.Event,
+        res: ReplyResult,
+    ) -> tuple[Any, ReplyResult] | None:
+        if res.ok or cancel_ev.is_set() or not self.resolve_proxy(acct) or not is_proxy_connect_error(res.error):
+            return None
+        bus.publish("agent.state", {
+            "room_id": room["id"], "account_id": member["id"], "name": member["name"],
+            "state": "thinking", "snippet": "Proxy gagal — pindah otomatis ke proxy standby…",
+        })
+        fo = await self.auto_failover_proxy(member["id"], verify_live=True, mark_old_dead=True)
+        if not fo.get("ok"):
+            detail = fo.get("detail", "tidak ada standby hidup")
+            return None, ReplyResult(ok=False, error=f"{res.error} | Auto-recover proxy: {detail}")
+        with db.get_db() as conn:
+            fresh_acct = db.get_account(conn, member["id"])
+        if not fresh_acct:
+            return None, res
+        fresh_client = self._get_client(fresh_acct)
+        retry_res = await self._invoke_client_reply(fresh_client, room, member, prompt, attachments, on_delta, on_activity, cancel_ev)
+        return fresh_client, retry_res
+
+    async def _run_reply_with_failovers(
+        self,
+        client: Any,
+        room: dict,
+        acct: dict,
+        member: dict,
+        prompt: str,
+        attachments: list[dict] | None,
+        on_delta: Callable[[str], None],
+        on_activity: Callable[[dict], None],
+        cancel_ev: asyncio.Event,
+    ) -> tuple[Any, dict, ReplyResult]:
+        res = await self._invoke_client_reply(client, room, member, prompt, attachments, on_delta, on_activity, cancel_ev)
+        active_client, active_member = client, member
+        px_pack = await self._try_proxy_failover(room, acct, member, prompt, attachments, on_delta, on_activity, cancel_ev, res)
+        if px_pack is not None:
+            px_client, res = px_pack
+            if px_client is not None:
+                active_client = px_client
+        if detect_quota_or_video_limit(res.error if not res.ok else res.text) and not cancel_ev.is_set():
+            with db.get_db() as conn:
+                db.note_account_result(conn, member["id"], False, "busy")
+            alt_pack = await self._try_quota_failover(room, member, prompt, attachments, on_delta, cancel_ev)
+            if alt_pack is not None:
+                alt_acct, active_client, res = alt_pack
+                active_member = {**member, "id": alt_acct["id"], "name": alt_acct["name"]}
+        return active_client, active_member, res
+
     async def _run_single_reply(
         self,
         room: dict,
@@ -2466,15 +2583,9 @@ class MuseHub:
             updated = self._finalize_reply_message(room_id, member, placeholder["id"], ReplyResult(ok=False, error=f"Cookie akun tidak bisa dibuka: {str(exc)[:200]}"), [])
             bus.publish("message.updated", {"room_id": room_id, "message": updated})
             return prev_relay_output
-        res = await self._invoke_client_reply(client, room, member, prompt, attachments, on_delta, on_activity, cancel_ev)
-        active_client, active_member = client, member
-        if detect_quota_or_video_limit(res.error if not res.ok else res.text) and not cancel_ev.is_set():
-            with db.get_db() as conn:
-                db.note_account_result(conn, member["id"], False, "busy")
-            alt_pack = await self._try_quota_failover(room, member, prompt, attachments, on_delta, cancel_ev)
-            if alt_pack is not None:
-                alt_acct, active_client, res = alt_pack
-                active_member = {**member, "id": alt_acct["id"], "name": alt_acct["name"]}
+        active_client, active_member, res = await self._run_reply_with_failovers(
+            client, room, acct, member, prompt, attachments, on_delta, on_activity, cancel_ev,
+        )
         await self._finalize_and_emit_reply(
             room, active_member, active_client, placeholder["id"], user_text, prompt, res,
             mode=mode, round_idx=round_idx, reply_preview=reply_preview, turn_meta=turn_meta,

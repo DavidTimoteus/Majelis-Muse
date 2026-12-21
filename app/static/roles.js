@@ -101,6 +101,17 @@ function populatePresetChips(app, container, account, deskIn, promptIn) {
             return;
         }
         const curRole = (deskIn.value || "").trim().toLowerCase();
+        const isDef = (!curRole || curRole === "agen muse") && !(promptIn.value || "").trim();
+        const defChip = app.el("button", `role-chip${isDef ? " active" : ""}`, "Default (Agen Muse)");
+        defChip.type = "button";
+        defChip.title = "Kembalikan jabatan ke Agen Muse dan kosongkan instruksi peran";
+        defChip.addEventListener("click", () => {
+            deskIn.value = "Agen Muse";
+            promptIn.value = "";
+            container.querySelectorAll(".role-chip").forEach((c) => c.classList.remove("active"));
+            defChip.classList.add("active");
+        });
+        container.append(defChip);
         for (const tpl of templates) {
             const active = curRole && curRole === (tpl.desk_role || "").trim().toLowerCase();
             const chip = app.el("button", `role-chip${active ? " active" : ""}`, tpl.name);
@@ -115,6 +126,112 @@ function populatePresetChips(app, container, account, deskIn, promptIn) {
             container.append(chip);
         }
     });
+}
+
+function buildResetRoleButton(app, account, deskIn, promptIn) {
+    const resetBtn = app.el("button", "btn soft sm", "Reset ke Default");
+    resetBtn.type = "button";
+    resetBtn.title = "Kembalikan peran, level organisasi, override ruang, dan bersihkan blok AGENTS.md di VM";
+    resetBtn.addEventListener("click", async () => {
+        resetBtn.disabled = true;
+        resetBtn.textContent = "Mereset…";
+        try {
+            await app.api(`/api/accounts/${encodeURIComponent(account.id)}/role/reset`, {
+                method: "POST",
+                body: JSON.stringify({ clear_room_overrides: true, reset_org_role: true, sync_vm: true }),
+            });
+            deskIn.value = "Agen Muse";
+            promptIn.value = "";
+            app.toast(`Peran ${account.name} dikembalikan ke Default (Agen Muse).`);
+            await app.loadAccounts();
+            await app.loadRooms?.();
+        } catch (e) {
+            app.toast(e.message, true);
+        } finally {
+            resetBtn.disabled = false;
+            resetBtn.textContent = "Reset ke Default";
+        }
+    });
+    return resetBtn;
+}
+
+function buildQuickOrgSelect(app, h) {
+    const orgSel = document.createElement("select");
+    orgSel.className = "quick-role-sel";
+    orgSel.setAttribute("aria-label", `Level organisasi ${h.name}`);
+    for (const [val, lbl] of [["karyawan", "Karyawan"], ["mandor", "Mandor"]]) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = lbl;
+        if ((h.org_role || "karyawan") === val) opt.selected = true;
+        orgSel.append(opt);
+    }
+    orgSel.addEventListener("change", async () => {
+        orgSel.disabled = true;
+        try {
+            await app.api(`/api/accounts/${encodeURIComponent(h.id)}/org-role`, {
+                method: "POST",
+                body: JSON.stringify({ org_role: orgSel.value }),
+            });
+            app.toast(`${h.name} → ${orgSel.value === "mandor" ? "Mandor" : "Karyawan"}.`);
+            await app.loadAccounts();
+            if (app.activeView === "org") await app.loadEmployees();
+        } catch (e) {
+            app.toast(e.message, true);
+        } finally {
+            orgSel.disabled = false;
+        }
+    });
+    return orgSel;
+}
+
+function buildQuickSkillSelect(app, h, templates) {
+    const skillSel = document.createElement("select");
+    skillSel.className = "quick-role-sel";
+    skillSel.setAttribute("aria-label", `Preset peran ${h.name}`);
+    const defOpt = document.createElement("option");
+    defOpt.value = "__default__";
+    defOpt.textContent = "Default (Agen Muse)";
+    const isDefaultRole = ((h.desk_role || "Agen Muse").trim().toLowerCase() === "agen muse") && !(h.role_prompt || "").trim();
+    if (isDefaultRole) defOpt.selected = true;
+    skillSel.append(defOpt);
+    for (const t of (templates || app._roleSkillTemplates || [])) {
+        const opt = document.createElement("option");
+        opt.value = String(t.id);
+        opt.textContent = `${t.name} (${t.desk_role})`;
+        if (!isDefaultRole && (h.desk_role || "").toLowerCase() === (t.desk_role || "").toLowerCase()) opt.selected = true;
+        skillSel.append(opt);
+    }
+    skillSel.addEventListener("change", () => applyQuickSkillChange(app, h, skillSel));
+    return skillSel;
+}
+
+async function applyQuickSkillChange(app, h, skillSel) {
+    if (!skillSel.value) return;
+    skillSel.disabled = true;
+    try {
+        if (skillSel.value === "__default__") {
+            await app.api(`/api/accounts/${encodeURIComponent(h.id)}/role/reset`, {
+                method: "POST",
+                body: JSON.stringify({ clear_room_overrides: true, reset_org_role: false, sync_vm: false }),
+            });
+            app.toast(`Peran ${h.name} dikembalikan ke Default (Agen Muse).`);
+            await app.loadAccounts();
+            await app.loadRooms?.();
+        } else {
+            const r = await app.api(
+                `/api/accounts/${encodeURIComponent(h.id)}/apply-skill/${encodeURIComponent(skillSel.value)}`,
+                { method: "POST" },
+            );
+            app.toast(`Preset ${r.template} diterapkan ke ${h.name}.`);
+            await app.loadAccounts();
+        }
+        if (app.activeView === "org") await app.loadEmployees();
+    } catch (e) {
+        app.toast(e.message, true);
+    } finally {
+        skillSel.disabled = false;
+    }
 }
 
 function buildRoleActionRow(app, account, deskIn, promptIn) {
@@ -169,7 +286,7 @@ function buildRoleActionRow(app, account, deskIn, promptIn) {
         }
     });
 
-    acts.append(saveBtn, syncBtn);
+    acts.append(saveBtn, syncBtn, buildResetRoleButton(app, account, deskIn, promptIn));
     return acts;
 }
 
@@ -220,67 +337,7 @@ const roleMethods = {
 
     buildQuickRoleControls(h, templates = null) {
         const wrap = this.el("div", "quick-role-row");
-        const orgSel = document.createElement("select");
-        orgSel.className = "quick-role-sel";
-        orgSel.setAttribute("aria-label", `Level organisasi ${h.name}`);
-        for (const [val, lbl] of [["karyawan", "Karyawan"], ["mandor", "Mandor"]]) {
-            const opt = document.createElement("option");
-            opt.value = val;
-            opt.textContent = lbl;
-            if ((h.org_role || "karyawan") === val) opt.selected = true;
-            orgSel.append(opt);
-        }
-        orgSel.addEventListener("change", async () => {
-            orgSel.disabled = true;
-            try {
-                await this.api(`/api/accounts/${encodeURIComponent(h.id)}/org-role`, {
-                    method: "POST",
-                    body: JSON.stringify({ org_role: orgSel.value }),
-                });
-                this.toast(`${h.name} → ${orgSel.value === "mandor" ? "Mandor" : "Karyawan"}.`);
-                await this.loadAccounts();
-                if (this.activeView === "org") await this.loadEmployees();
-            } catch (e) {
-                this.toast(e.message, true);
-            } finally {
-                orgSel.disabled = false;
-            }
-        });
-
-        const skillSel = document.createElement("select");
-        skillSel.className = "quick-role-sel";
-        skillSel.setAttribute("aria-label", `Preset peran ${h.name}`);
-        const placeholder = document.createElement("option");
-        placeholder.value = "";
-        placeholder.textContent = "Ganti preset peran…";
-        skillSel.append(placeholder);
-        const list = templates || this._roleSkillTemplates || [];
-        for (const t of list) {
-            const opt = document.createElement("option");
-            opt.value = String(t.id);
-            opt.textContent = `${t.name} (${t.desk_role})`;
-            if ((h.desk_role || "").toLowerCase() === (t.desk_role || "").toLowerCase()) opt.selected = true;
-            skillSel.append(opt);
-        }
-        skillSel.addEventListener("change", async () => {
-            if (!skillSel.value) return;
-            skillSel.disabled = true;
-            try {
-                const r = await this.api(
-                    `/api/accounts/${encodeURIComponent(h.id)}/apply-skill/${encodeURIComponent(skillSel.value)}`,
-                    { method: "POST" },
-                );
-                this.toast(`Preset ${r.template} diterapkan ke ${h.name}.`);
-                await this.loadAccounts();
-                if (this.activeView === "org") await this.loadEmployees();
-            } catch (e) {
-                this.toast(e.message, true);
-            } finally {
-                skillSel.disabled = false;
-            }
-        });
-
-        wrap.append(orgSel, skillSel);
+        wrap.append(buildQuickOrgSelect(this, h), buildQuickSkillSelect(this, h, templates));
         return wrap;
     },
 

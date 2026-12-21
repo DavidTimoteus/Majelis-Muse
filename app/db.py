@@ -1762,6 +1762,34 @@ def update_account_role(
     ).rowcount > 0
 
 
+def reset_account_role(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    clear_room_overrides: bool = True,
+    reset_org_role: bool = False,
+) -> bool:
+    """Restore an account's role to Default ('Agen Muse') and optionally clear per-room overrides."""
+    if reset_org_role:
+        cur = conn.execute(
+            "UPDATE accounts SET desk_role = 'Agen Muse', role_prompt = '', org_role = 'karyawan', updated_at = ? WHERE id = ?",
+            (now_iso(), account_id),
+        )
+    else:
+        cur = conn.execute(
+            "UPDATE accounts SET desk_role = 'Agen Muse', role_prompt = '', updated_at = ? WHERE id = ?",
+            (now_iso(), account_id),
+        )
+    if cur.rowcount <= 0:
+        return False
+    if clear_room_overrides:
+        conn.execute(
+            "UPDATE room_members SET room_role = '', room_role_prompt = '' WHERE account_id = ?",
+            (account_id,),
+        )
+    return True
+
+
 def dashboard_summary(conn: sqlite3.Connection) -> dict:
     accounts = list_accounts(conn)
     tasks = [dict(r) for r in conn.execute(

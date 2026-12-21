@@ -149,21 +149,38 @@ def build_curl_proxies(proxy_url: str | None) -> dict[str, str] | None:
     return {"http": p, "https": p, "ws": p, "wss": p, "all": p}
 
 
-def _curl_opt_map(curl_opt_cls: Any, is_http_proxy: bool) -> dict[Any, Any]:
+_PROXY_CONNECT_ERROR_MARKERS = (
+    "curl: (28)", "curl: (7)", "curl: (35)", "curl: (56)", "curl: (97)",
+    "over proxy", "could not connect", "connection timed out",
+    "connection was reset", "cannot complete socks5", "proxy connect aborted",
+    "recv failure", "failed to connect",
+)
+
+
+def is_proxy_connect_error(text: str | None) -> bool:
+    """Return True when an error string indicates a proxy/network connect failure."""
+    low = (text or "").lower()
+    return bool(low) and any(m in low for m in _PROXY_CONNECT_ERROR_MARKERS)
+
+
+def _curl_opt_map(curl_opt_cls: Any, is_http_proxy: bool, has_proxy: bool = False) -> dict[Any, Any]:
     pairs = [("TCP_KEEPALIVE", 1), ("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 15)]
+    if has_proxy:
+        pairs.append(("CONNECTTIMEOUT", 8))
     if is_http_proxy:
         pairs.append(("HTTPPROXYTUNNEL", 1))
     return {getattr(curl_opt_cls, k): v for k, v in pairs if getattr(curl_opt_cls, k, None) is not None}
 
 
 def build_ws_curl_options(proxy_url: str | None) -> dict[Any, Any] | None:
-    """Enable TCP keepalive on every wss:// socket and HTTP CONNECT tunneling on HTTP/HTTPS proxies."""
+    """Enable TCP keepalive on every wss:// socket, 8s connect cap on proxies, and HTTP CONNECT tunneling."""
     raw = (proxy_url or "").strip()
-    is_http = bool(raw) and normalize_proxy_url(raw).startswith(("http://", "https://"))
+    has_proxy = bool(raw)
+    is_http = has_proxy and normalize_proxy_url(raw).startswith(("http://", "https://"))
     try:
         from curl_cffi import CurlOpt
 
-        return _curl_opt_map(CurlOpt, is_http) or None
+        return _curl_opt_map(CurlOpt, is_http, has_proxy=has_proxy) or None
     except Exception:
         return None
 

@@ -211,34 +211,42 @@ def score_proxy(
     return round(score, 2)
 
 
+def rank_standby_proxies(
+    conn: sqlite3.Connection,
+    *,
+    exclude_proxy_id: str = "",
+    preferred_region: str = "",
+) -> list[dict[str, Any]]:
+    """Return all eligible standby proxies (score >= 0) sorted best-first."""
+    ensure_schema(conn)
+    proxies = db.list_proxies(conn)
+    if not proxies:
+        return []
+    breakers = {b["target_id"]: b for b in list_breakers(conn, scope="proxy")}
+    ip_counts: dict[str, int] = {}
+    for p in proxies:
+        if p.get("assigned_account_id") and p.get("last_ip"):
+            ip_counts[p["last_ip"]] = ip_counts.get(p["last_ip"], 0) + 1
+    ranked: list[dict[str, Any]] = []
+    for p in proxies:
+        if p["id"] == exclude_proxy_id or p.get("assigned_account_id"):
+            continue
+        used_on_ip = ip_counts.get(p.get("last_ip") or "", 0)
+        sc = score_proxy(p, breakers.get(p["id"], {"state": "closed", "fail_streak": 0}), used_on_ip, preferred_region)
+        if sc >= 0:
+            ranked.append({**p, "score": sc})
+    ranked.sort(key=lambda item: item["score"], reverse=True)
+    return ranked
+
+
 def pick_best_standby_proxy(
     conn: sqlite3.Connection,
     *,
     exclude_proxy_id: str = "",
     preferred_region: str = "",
 ) -> dict[str, Any] | None:
-    ensure_schema(conn)
-    proxies = db.list_proxies(conn)
-    if not proxies:
-        return None
-    breakers = {b["target_id"]: b for b in list_breakers(conn, scope="proxy")}
-    ip_counts: dict[str, int] = {}
-    for p in proxies:
-        if p.get("assigned_account_id") and p.get("last_ip"):
-            ip_counts[p["last_ip"]] = ip_counts.get(p["last_ip"], 0) + 1
-    best: tuple[float, dict[str, Any]] | None = None
-    for p in proxies:
-        if p["id"] == exclude_proxy_id:
-            continue
-        if p.get("assigned_account_id"):
-            continue
-        used_on_ip = ip_counts.get(p.get("last_ip") or "", 0)
-        sc = score_proxy(p, breakers.get(p["id"], {"state": "closed", "fail_streak": 0}), used_on_ip, preferred_region)
-        if sc < 0:
-            continue
-        if best is None or sc > best[0]:
-            best = (sc, {**p, "score": sc})
-    return best[1] if best else None
+    ranked = rank_standby_proxies(conn, exclude_proxy_id=exclude_proxy_id, preferred_region=preferred_region)
+    return ranked[0] if ranked else None
 
 
 def _extra_token_bonus(add_left: str | None) -> tuple[float, str]:

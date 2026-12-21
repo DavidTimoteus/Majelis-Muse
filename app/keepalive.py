@@ -90,7 +90,7 @@ class SessionKeepalive:
         if proxy_breaker.get("last_domain") != "proxy_net":
             return
         try:
-            res = await self.hub.auto_failover_proxy(account_id)
+            res = await self.hub.auto_failover_proxy(account_id, verify_live=True, mark_old_dead=True)
             if res.get("ok"):
                 log.info("auto-failover proxy %s: %s -> %s", account_id, res["old_proxy"], res["new_proxy_label"])
         except Exception as exc:

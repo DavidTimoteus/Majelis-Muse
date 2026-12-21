@@ -40,6 +40,7 @@ from app.proxy_utils import (
     build_curl_proxies,
     build_ws_curl_options,
     detect_region_lock_text,
+    is_proxy_connect_error,
     sanitize_error_text,
 )
 
@@ -300,19 +301,29 @@ def _pick_request_callable(method: str, proxy_url: str):
         return rq.get if method == "GET" else rq.post
 
 
+def _cap_proxy_timeout(kwargs: dict[str, Any], proxy_url: str) -> None:
+    if not proxy_url:
+        return
+    t = kwargs.get("timeout")
+    if isinstance(t, (int, float)) and not isinstance(t, bool):
+        kwargs["timeout"] = (min(8.0, float(t)), float(t))
+
+
 def _request_with_retry(method: str, url: str, *, retries: int = 3, **kwargs: Any):
     px = kwargs.get("proxies")
     proxy_url = str(px.get("https") or px.get("http") or "") if isinstance(px, dict) else ""
+    _cap_proxy_timeout(kwargs, proxy_url)
     fn = _pick_request_callable(method, proxy_url)
     last_resp = None
     total = max(1, retries)
     for attempt in range(total):
         try:
             resp = fn(url, impersonate="chrome", **kwargs)
-        except Exception:
+        except Exception as exc:
             with _SESSION_POOL_LOCK:
                 _SESSION_POOL.pop(proxy_url or "__direct__", None)
-            if attempt + 1 >= total:
+            max_attempts = min(total, 2) if (proxy_url and is_proxy_connect_error(str(exc))) else total
+            if attempt + 1 >= max_attempts:
                 raise
             time.sleep(0.5 * (attempt + 1))
             rq = _rq()

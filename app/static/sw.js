@@ -1,6 +1,6 @@
 // Majelis Muse Studio service worker: cache the app shell only.
 // API/SSE/media always go to the network; never cache account data.
-const CACHE = "majelis-shell-v48";
+const CACHE = "majelis-shell-v49";
 const SHELL = ["/", "/static/fonts.css", "/static/styles.css", "/static/app.js", "/static/icons.js", "/static/sessions.js", "/static/preview.js", "/static/roles.js", "/static/handoff.js", "/static/markdown.js",
   "/static/mascots.js", "/static/usage.js", "/static/views.js", "/static/palette.js",
   "/static/org.js", "/static/motion.js", "/static/voice.js", "/static/muse_power.js",

@@ -656,6 +656,12 @@ class AccountRoleIn(BaseModel):
     org_role: str | None = Field(default=None, max_length=16)
 
 
+class AccountRoleResetIn(BaseModel):
+    clear_room_overrides: bool = True
+    reset_org_role: bool = False
+    sync_vm: bool = False
+
+
 TEAM_PRESETS: list[dict] = [
     {
         "id": "konten",
@@ -715,6 +721,17 @@ def _merge_role_into_agents_md(existing: str, account: dict) -> str:
         parts = [p for p in (head.strip(), block, tail.strip()) if p]
         return "\n\n".join(parts) + "\n"
     return (f"{src}\n\n{block}\n" if src else f"{block}\n")
+
+
+def _strip_role_from_agents_md(existing: str) -> str:
+    """Remove the managed Majelis role block from AGENTS.md while preserving owner text."""
+    src = (existing or "").strip()
+    if _ROLE_START not in src or _ROLE_END not in src:
+        return existing or ""
+    head, _, rest = src.partition(_ROLE_START)
+    _, _, tail = rest.partition(_ROLE_END)
+    parts = [p for p in (head.strip(), tail.strip()) if p]
+    return ("\n\n".join(parts) + "\n") if parts else ""
 
 
 class SkillTemplateIn(BaseModel):
@@ -796,6 +813,43 @@ async def sync_role_to_vm(account_id: str) -> dict:
         raise HTTPException(status_code=502, detail=f"Gagal menulis AGENTS.md ke VM: {sanitize_error_text(str(exc))[:200]}") from exc
     log_event("account.role_synced_vm", account_id=account_id, status="ok")
     return {"ok": True, "path": "AGENTS.md", "bytes": len(merged.encode("utf-8"))}
+
+
+@router.post("/api/accounts/{account_id}/role/reset")
+async def reset_account_role_route(account_id: str, payload: AccountRoleResetIn | None = None) -> dict:
+    opts = payload or AccountRoleResetIn()
+    with db.get_db() as conn:
+        ok = db.reset_account_role(
+            conn,
+            account_id,
+            clear_room_overrides=opts.clear_room_overrides,
+            reset_org_role=opts.reset_org_role,
+        )
+        acct = db.get_account(conn, account_id) if ok else None
+    if not ok or not acct:
+        raise HTTPException(status_code=404, detail="Akun tidak ditemukan")
+    vm_cleaned = False
+    if opts.sync_vm and _hub_getter is not None:
+        hub = _hub_getter()
+        try:
+            existing = await hub.read_vm_file(account_id, "AGENTS.md")
+            if _ROLE_START in (existing or ""):
+                cleaned = _strip_role_from_agents_md(existing)
+                await hub.write_vm_file(account_id, "AGENTS.md", cleaned, append=False)
+                vm_cleaned = True
+        except Exception:
+            vm_cleaned = False
+    log_event("account.role_reset", account_id=account_id, status="default")
+    bus.publish("accounts.changed", {"account_id": account_id})
+    bus.publish("rooms.changed", {})
+    return {
+        "ok": True,
+        "account_id": account_id,
+        "desk_role": acct.get("desk_role") or "Agen Muse",
+        "role_prompt": acct.get("role_prompt") or "",
+        "org_role": acct.get("org_role") or "karyawan",
+        "vm_cleaned": vm_cleaned,
+    }
 
 
 class AutoAllowIn(BaseModel):
@@ -1145,7 +1199,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "9.8.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
+    return {"version": "9.8.1", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -1803,10 +1857,10 @@ def reset_breaker_route(payload: BreakerResetIn) -> dict:
 
 
 @router.post("/api/accounts/{account_id}/proxy/auto-failover")
-async def account_proxy_auto_failover(account_id: str) -> dict:
+async def account_proxy_auto_failover(account_id: str, verify_live: bool = False) -> dict:
     assert _hub_getter is not None
     try:
-        res = await _hub_getter().auto_failover_proxy(account_id)
+        res = await _hub_getter().auto_failover_proxy(account_id, verify_live=verify_live, mark_old_dead=verify_live)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Akun tidak ditemukan") from exc
     if res.get("ok"):
@@ -2154,7 +2208,7 @@ async def check_github_updates() -> dict:
     """Check public GitHub Releases/commits for DavidTimoteus/Majelis-Muse (zero token required)."""
     import asyncio as _asyncio
 
-    current = "9.8.0"
+    current = "9.8.1"
     try:
         return await _asyncio.wait_for(_asyncio.to_thread(_fetch_github_latest, current), timeout=12.0)
     except Exception as exc:

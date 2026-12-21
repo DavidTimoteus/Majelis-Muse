@@ -291,8 +291,18 @@ const roomsMethods = {
             roleIn.value = item.room_role;
             promptIn.value = item.room_role_prompt;
         });
+        const resetBtn = this.el("button", "btn soft sm", "Reset Default");
+        resetBtn.type = "button";
+        resetBtn.title = "Kosongkan peran khusus ruang ini dan kembali ke profil default";
+        resetBtn.addEventListener("click", () => {
+            item.room_role = "";
+            item.room_role_prompt = "";
+            roleIn.value = "";
+            promptIn.value = "";
+            sel.value = "";
+        });
         const top = this.el("div", "member-role-top");
-        top.append(sel, roleIn);
+        top.append(sel, roleIn, resetBtn);
         roleRow.append(top, promptIn);
         return roleRow;
     },
