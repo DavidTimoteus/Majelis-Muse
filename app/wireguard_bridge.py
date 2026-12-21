@@ -14,6 +14,7 @@ import logging
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +98,16 @@ def parse_wireguard_conf(conf_text: str) -> dict[str, Any]:
     reserved = _parse_reserved(peer.get("Reserved", "") or iface.get("Reserved", ""))
     if reserved:
         out["reserved"] = reserved
+    allowed_raw = peer.get("AllowedIPs", "").strip()
+    if allowed_raw:
+        allowed_list = [a.strip() for a in allowed_raw.split(",") if a.strip()]
+        if allowed_list:
+            out["allowed_ips"] = allowed_list
+    ka_s = peer.get("PersistentKeepalive", "").strip()
+    if ka_s.isdigit():
+        ka = max(0, min(300, int(ka_s)))
+        if ka > 0:
+            out["persistent_keepalive_interval"] = ka
     return out
 
 
@@ -202,31 +213,52 @@ def parse_proxy_uri(uri: str) -> dict[str, Any]:
     raise ValueError("Format link tidak didukung (gunakan vless:// atau vmess://).")
 
 
+def _endpoint_from_wg_tunnel(t: dict[str, Any], out_tag: str) -> dict[str, Any]:
+    """Build official sing-box 1.11-1.14 WireGuard endpoint object."""
+    peer: dict[str, Any] = {
+        "address": t["server"],
+        "port": int(t["server_port"]),
+        "public_key": t["peer_public_key"],
+        "allowed_ips": list(t.get("allowed_ips") or ["0.0.0.0/0", "::/0"]),
+    }
+    if t.get("pre_shared_key"):
+        peer["pre_shared_key"] = t["pre_shared_key"]
+    if t.get("reserved"):
+        peer["reserved"] = list(t["reserved"])
+    keepalive = int(t.get("persistent_keepalive_interval") or 0)
+    if keepalive > 0:
+        peer["persistent_keepalive_interval"] = keepalive
+    return {
+        "type": "wireguard",
+        "tag": out_tag,
+        "system": False,
+        "address": list(t["local_address"]),
+        "private_key": t["private_key"],
+        "mtu": int(t.get("mtu") or 1280),
+        "peers": [peer],
+    }
+
+
 def _outbound_from_tunnel(t: dict[str, Any], out_tag: str) -> dict[str, Any]:
     kind = str(t.get("kind") or "wireguard").lower()
-    if kind in ("vless", "vmess"):
-        out: dict[str, Any] = {"type": kind, "tag": out_tag, "server": t["server"], "server_port": int(t["server_port"]), "uuid": t["uuid"]}
-        if kind == "vmess":
-            out.update({"alter_id": int(t.get("alter_id") or 0), "security": t.get("security") or "auto"})
-        elif t.get("flow"):
-            out["flow"] = t["flow"]
-        return _attach_opt_tls_transport(out, t.get("tls"), t.get("transport"))
-    wg_out: dict[str, Any] = {
-        "type": "wireguard", "tag": out_tag, "server": t["server"], "server_port": int(t["server_port"]),
-        "local_address": list(t["local_address"]), "private_key": t["private_key"],
-        "peer_public_key": t["peer_public_key"], "mtu": int(t.get("mtu") or 1280),
+    out: dict[str, Any] = {
+        "type": kind, "tag": out_tag, "server": t["server"],
+        "server_port": int(t["server_port"]), "uuid": t["uuid"],
     }
-    for key in ("pre_shared_key", "reserved"):
-        if t.get(key):
-            wg_out[key] = t[key]
-    return wg_out
+    if kind == "vmess":
+        out.update({"alter_id": int(t.get("alter_id") or 0), "security": t.get("security") or "auto"})
+    elif t.get("flow"):
+        out["flow"] = t["flow"]
+    return _attach_opt_tls_transport(out, t.get("tls"), t.get("transport"))
 
 
 def build_singbox_config(tunnels: list[dict[str, Any]]) -> dict[str, Any]:
-    """Generate a fail-closed sing-box JSON config mapping 1 loopback SOCKS5 port -> 1 WireGuard/VLESS/VMess peer."""
+    """Generate a fail-closed sing-box 1.14 config mapping 1 loopback SOCKS5 port -> 1 WireGuard/VLESS/VMess peer."""
     inbounds: list[dict[str, Any]] = []
+    endpoints: list[dict[str, Any]] = []
     outbounds: list[dict[str, Any]] = []
     rules: list[dict[str, Any]] = []
+    first_wg_tag = ""
 
     for t in tunnels:
         tid = str(t["id"])
@@ -238,15 +270,26 @@ def build_singbox_config(tunnels: list[dict[str, Any]]) -> dict[str, Any]:
             "listen": "127.0.0.1",
             "listen_port": int(t["local_port"]),
         })
-        outbounds.append(_outbound_from_tunnel(t, out_tag))
+        kind = str(t.get("kind") or "wireguard").lower()
+        if kind in ("vless", "vmess"):
+            outbounds.append(_outbound_from_tunnel(t, out_tag))
+        else:
+            endpoints.append(_endpoint_from_wg_tunnel(t, out_tag))
+            if not first_wg_tag:
+                first_wg_tag = out_tag
         rules.append({"inbound": [in_tag], "outbound": out_tag})
 
-    outbounds.append({"type": "block", "tag": "block"})
+    rules.append({"action": "reject"})
+    dns_server: dict[str, Any] = {"type": "udp", "tag": "wg-dns", "server": "1.1.1.1"}
+    if first_wg_tag and not outbounds:
+        dns_server["detour"] = first_wg_tag
     return {
         "log": {"level": "warn", "timestamp": True},
+        "dns": {"servers": [dns_server]},
         "inbounds": inbounds,
+        "endpoints": endpoints,
         "outbounds": outbounds,
-        "route": {"rules": rules, "final": "block"},
+        "route": {"rules": rules, "default_domain_resolver": "wg-dns"},
     }
 
 
@@ -441,6 +484,13 @@ class WireGuardBridgeManager:
             except Exception:
                 pass
 
+    def _tail_log_line(self) -> str:
+        try:
+            lines = [ln.strip() for ln in self.log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            return lines[-1][:240] if lines else ""
+        except OSError:
+            return ""
+
     def reload(self, tunnels: list[dict[str, Any]]) -> dict[str, Any]:
         """Regenerate singbox.json and restart the silent background bridge if binary & tunnels exist."""
         self.stop()
@@ -467,8 +517,16 @@ class WireGuardBridgeManager:
                 stdin=subprocess.DEVNULL,
                 creationflags=flags,
             )
+        time.sleep(0.25)
+        if not self.is_running():
+            last_err = self._tail_log_line()
+            return {
+                **self.status(len(tunnels)),
+                "ok": False,
+                "detail": f"sing-box berhenti saat startup: {last_err or 'cek data/singbox.log'}",
+            }
         return {
             **self.status(len(tunnels)),
-            "ok": self.is_running(),
+            "ok": True,
             "detail": f"sing-box aktif (PID {self._proc.pid}) untuk {len(tunnels)} tunnel WireGuard.",
         }

@@ -71,9 +71,10 @@ class MuseDeckParityTests(unittest.TestCase):
             {**vless, "id": "v1", "local_port": 10810},
             {**vmess, "id": "m1", "local_port": 10811},
         ])
-        self.assertEqual(cfg["route"]["final"], "block")
+        self.assertIn({"action": "reject"}, cfg["route"]["rules"])
+        self.assertEqual(cfg["endpoints"], [])
         types = {o["type"] for o in cfg["outbounds"]}
-        self.assertEqual(types, {"vless", "vmess", "block"})
+        self.assertEqual(types, {"vless", "vmess"})
 
     def test_leak_test_detects_safe_vs_leaking_vs_blocked(self):
         with (

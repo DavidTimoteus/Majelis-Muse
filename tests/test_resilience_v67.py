@@ -73,11 +73,38 @@ class ResilienceUnitTests(unittest.TestCase):
         cfg = build_singbox_config([{**parsed, "id": "wg-1", "local_port": 10810}])
         self.assertEqual(cfg["inbounds"][0]["listen"], "127.0.0.1")
         self.assertEqual(cfg["inbounds"][0]["listen_port"], 10810)
-        self.assertEqual(cfg["outbounds"][0]["type"], "wireguard")
-        self.assertEqual(cfg["route"]["final"], "block")  # fail-closed!
+        self.assertEqual(cfg["endpoints"][0]["type"], "wireguard")
+        self.assertEqual(cfg["endpoints"][0]["peers"][0]["reserved"], [12, 34, 56])
+        self.assertIn({"action": "reject"}, cfg["route"]["rules"])  # fail-closed!
+        self.assertEqual(cfg["outbounds"], [])
 
         with self.assertRaises(ValueError):
             parse_wireguard_conf("[Interface]\nAddress = 10.0.0.2/32")
+
+    def test_singbox_binary_validates_wireguard_and_mixed_config(self):
+        import subprocess
+        from app.wireguard_bridge import find_singbox_binary, parse_vless_uri
+
+        binary = find_singbox_binary(Path(__file__).parent.parent)
+        if not binary:
+            self.skipTest("sing-box binary not installed")
+        parsed = parse_wireguard_conf(SAMPLE_WG_CONF)
+        vless = parse_vless_uri(
+            "vless://11111111-2222-3333-4444-555555555555@sg.example.com:443"
+            "?encryption=none&security=tls&sni=sg.example.com&type=ws&path=%2Fws#SG"
+        )
+        for label, tunnels in (
+            ("wg", [{**parsed, "id": "wg-1", "local_port": 10810}]),
+            ("mixed", [{**parsed, "id": "wg-1", "local_port": 10810}, {**vless, "id": "v-1", "local_port": 10811}]),
+        ):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+                json.dump(build_singbox_config(tunnels), tf)
+                cfg_path = Path(tf.name)
+            try:
+                chk = subprocess.run([str(binary), "check", "-c", str(cfg_path)], capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, f"{label}: {chk.stdout} {chk.stderr}")
+            finally:
+                cfg_path.unlink(missing_ok=True)
 
     def test_cookie_merge_region_ip_risk_and_video_detectors(self):
         merged, changed = merge_cookie_updates(
@@ -134,7 +161,8 @@ class ResilienceApiAndFailoverTests(unittest.TestCase):
                     self.assertEqual(body["local_port"], 10810)
                     self.assertEqual(body["socks_url"], "socks5h://127.0.0.1:10810")
                     sb = json.loads((td_path / "data" / "singbox.json").read_text(encoding="utf-8"))
-                    self.assertEqual(sb["route"]["final"], "block")
+                    self.assertIn({"action": "reject"}, sb["route"]["rules"])
+                    self.assertEqual(sb["endpoints"][0]["type"], "wireguard")
 
                     listed = client.get("/api/wireguard").json()
                     self.assertEqual(len(listed["tunnels"]), 1)
