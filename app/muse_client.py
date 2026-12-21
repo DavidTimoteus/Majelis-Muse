@@ -739,11 +739,28 @@ class _SubscribeTracker:
         val = pl.get("message_seq") if isinstance(pl.get("message_seq"), int) else pl.get("chat_event_seq")
         return val if isinstance(val, int) else None
 
+    def _capture_followup_widget(self, raw: dict[str, Any], pl: dict[str, Any]) -> bool:
+        if not _event_has_option_widget(raw):
+            return False
+        mseq = self._assistant_seq(pl)
+        if mseq is None or (self.after_seq and mseq <= self.after_seq):
+            return False
+        mid = str(pl.get("message_id") or raw.get("message_id") or f"widget-{mseq}")
+        txt = event_text(raw)
+        if not txt:
+            return False
+        self._ensure_msg(mid, is_delta=True)
+        self.texts[mid] = txt
+        if mseq > self.last_seq:
+            self.last_seq = mseq
+        self._add_refs(raw)
+        return True
+
     def _apply_assistant_event(self, raw: dict[str, Any], pl: dict[str, Any]) -> bool:
         if self.delta_mids:
             self._add_refs(raw)
             self.done = self.done or is_event_completed(raw)
-            return False
+            return self._capture_followup_widget(raw, pl)
         mseq = self._assistant_seq(pl)
         stale = bool(self.after_seq and mseq is not None and mseq <= self.after_seq)
         if stale or (not self.started_turn and mseq is None):
@@ -788,8 +805,83 @@ class _SubscribeTracker:
         return None
 
 
+_HATCH_WIDGET_RE = re.compile(r"\[\[hatch_widget:([^\]]+)\]\]")
+_OPTION_WIDGET_KINDS = {"option", "options", "choice", "choices", "buttons", "quick_reply", ""}
+
+
+def _extract_event_widgets(ev: dict[str, Any]) -> list[dict[str, Any]]:
+    payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    raw_list = payload.get("widgets") if isinstance(payload.get("widgets"), list) else ev.get("widgets")
+    if not isinstance(raw_list, list):
+        return []
+    return [w for w in raw_list if isinstance(w, dict)]
+
+
+def _option_item_text(item: Any) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for k in ("label", "text", "title"):
+            val = item.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _widget_options(widget: dict[str, Any]) -> list[str]:
+    kind = str(widget.get("kind") or "").strip().lower()
+    data = widget.get("data") if isinstance(widget.get("data"), dict) else {}
+    raw_opts = data.get("options") if isinstance(data.get("options"), list) else []
+    opts = list(dict.fromkeys(t for item in raw_opts if (t := _option_item_text(item))))
+    if opts or kind not in _OPTION_WIDGET_KINDS:
+        return opts
+    fallback = str(widget.get("fallback_text") or "")
+    lines = [ln.strip()[1:].strip() for ln in fallback.splitlines() if ln.strip().startswith(("-", "•", "*"))]
+    return list(dict.fromkeys(ln for ln in lines if ln))
+
+
+def _event_has_option_widget(ev: dict[str, Any]) -> bool:
+    return any(_widget_options(w) for w in _extract_event_widgets(ev))
+
+
+def _format_widget_block(widget: dict[str, Any]) -> str:
+    opts = _widget_options(widget)
+    if opts:
+        body = "\n".join(f"- {o}" for o in opts)
+        return f"[PILIHAN-MUSE]\n{body}\n[/PILIHAN-MUSE]"
+    return str(widget.get("fallback_text") or widget.get("display_text") or "").strip()
+
+
+def _resolve_widgets_in_text(text: str, ev: dict[str, Any]) -> str:
+    widgets = _extract_event_widgets(ev)
+    if not widgets:
+        return _HATCH_WIDGET_RE.sub("", text).strip()
+    by_id = {str(w.get("widget_id") or ""): w for w in widgets if w.get("widget_id")}
+    used_ids: set[str] = set()
+
+    def _replace(match: re.Match[str]) -> str:
+        wid = match.group(1).strip()
+        w = by_id.get(wid)
+        if not w:
+            return ""
+        used_ids.add(wid)
+        return _format_widget_block(w)
+
+    resolved = _HATCH_WIDGET_RE.sub(_replace, text).strip()
+    extra_blocks = [
+        _format_widget_block(w)
+        for w in widgets
+        if str(w.get("widget_id") or "") not in used_ids and _widget_options(w)
+    ]
+    if extra_blocks:
+        extra = "\n\n".join(b for b in extra_blocks if b)
+        resolved = f"{resolved}\n\n{extra}".strip() if resolved else extra
+    return _HATCH_WIDGET_RE.sub("", resolved).strip()
+
+
 def event_text(ev: dict[str, Any]) -> str:
     payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    raw = ""
     for candidate in (
         payload.get("display_text"),
         payload.get("fallback_text"),
@@ -798,8 +890,9 @@ def event_text(ev: dict[str, Any]) -> str:
         ev.get("text"),
     ):
         if isinstance(candidate, str) and candidate.strip():
-            return candidate.strip()
-    return ""
+            raw = candidate.strip()
+            break
+    return _resolve_widgets_in_text(raw, ev)
 
 
 def normalize_media_rel(ref: str) -> str:
@@ -838,6 +931,10 @@ def _collect_event_raw_refs(ev: dict[str, Any], payload: dict[str, Any], data: d
             if isinstance(val, list):
                 for item in val:
                     _collect_ref_from_obj(item, found)
+        for key in ("file", "image", "video"):
+            val = container.get(key)
+            if isinstance(val, dict):
+                _collect_ref_from_obj(val, found)
     for text_field in (
         data.get("fallback_text"),
         payload.get("display_text"),
@@ -2167,6 +2264,45 @@ class MuseAccountClient:
         if refs:
             self._seen_media_by_session.setdefault(sid, set()).update(refs)
 
+    async def _merge_trailing_widgets(
+        self,
+        gw: Any,
+        sid: str,
+        text: str,
+        refs: list[str],
+        last_seq: int,
+        on_delta: Callable[[str], None] | None = None,
+    ) -> tuple[str, list[str], int]:
+        """Fetch one quick trailing history snapshot to capture follow-up widget option bubbles."""
+        if not sid or "[PILIHAN-MUSE]" in (text or ""):
+            return text, refs, last_seq
+        await asyncio.sleep(0.45)
+        try:
+            hist = await asyncio.to_thread(gw.call_json, "chat.history", query={"session_id": sid, "limit": 8})
+        except Exception:
+            return text, refs, last_seq
+        merged_refs = list(refs)
+        parts = [text.strip()] if text.strip() else []
+        max_seq = last_seq
+        for ev in extract_history_events(hist):
+            seq = event_seq(ev)
+            if seq <= last_seq:
+                continue
+            if seq > max_seq:
+                max_seq = seq
+            if is_assistant_media_event(ev):
+                for r in event_resources(ev):
+                    if r not in merged_refs:
+                        merged_refs.append(r)
+            if is_assistant_reply(ev) and _event_has_option_widget(ev):
+                wtxt = event_text(ev)
+                if wtxt and wtxt not in "\n\n".join(parts):
+                    parts.append(wtxt)
+        merged_text = "\n\n".join(p for p in parts if p).strip()
+        if merged_text != text and on_delta:
+            on_delta(merged_text)
+        return merged_text, merged_refs, max_seq
+
     async def _reply_once(
         self,
         prompt: str,
@@ -2195,6 +2331,8 @@ class MuseAccountClient:
             body["session_id"] = sid
             baseline = 0
             text, refs, last_seq = await self._run_reply_transport(gw, sid, baseline, body, on_delta, cancel_event, timeout, on_activity=on_activity)
+        if isinstance(gw, MuseGateway) and not (cancel_event and cancel_event.is_set()):
+            text, refs, last_seq = await self._merge_trailing_widgets(gw, sid, text, refs, last_seq, on_delta)
         if text or refs:
             self._remember_session_progress(sid, baseline, last_seq, refs)
         return ReplyResult(

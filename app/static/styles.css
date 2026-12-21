@@ -2967,3 +2967,28 @@ html[data-theme="daylight"] .mood-swatch.active { background: var(--accent-soft)
     display: flex; align-items: center; gap: 7px;
     font-size: 11.5px; color: var(--muted); padding: 2px 2px 0; cursor: pointer;
 }
+
+.muse-options-wrap {
+    display: flex; flex-direction: column; gap: 7px;
+    margin-top: 10px; padding-top: 4px;
+}
+.muse-options-label {
+    font-size: 11px; font-weight: 600; letter-spacing: 0.02em;
+    color: var(--muted);
+}
+.muse-option-btn {
+    width: 100%; text-align: left; padding: 9px 12px; border-radius: 10px;
+    border: 1.5px dashed var(--line-strong);
+    background: var(--surface-2); color: var(--text);
+    font-size: 13px; line-height: 1.4; cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, transform 120ms ease;
+}
+.muse-option-btn:hover:not(:disabled) {
+    border-color: var(--accent); background: var(--accent-soft);
+    transform: translateY(-1px);
+}
+.muse-option-btn.is-disabled { opacity: 0.58; cursor: default; }
+.muse-option-btn.is-selected {
+    opacity: 1; border-style: solid; border-color: var(--accent);
+    background: var(--accent-soft); font-weight: 600;
+}

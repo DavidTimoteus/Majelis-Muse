@@ -1844,6 +1844,79 @@ class MuseStudioApp {
         return det;
     }
 
+    _extractMuseOptions(content) {
+        const raw = String(content || "");
+        const options = [];
+        const clean = raw
+            .replace(/\[PILIHAN-MUSE\]([\s\S]*?)\[\/PILIHAN-MUSE\]/gi, (_m, inner) => {
+                for (const ln of String(inner || "").split(/\r?\n/)) {
+                    const item = ln.trim().replace(/^[-•*]\s*/, "").trim();
+                    if (item && !options.includes(item)) options.push(item);
+                }
+                return "";
+            })
+            .replace(/\[\[hatch_widget:[^\]]+\]\]/g, "")
+            .replace(/\n{3,}/g, "\n\n")
+            .trim();
+        return { cleanText: clean, options };
+    }
+
+    _buildMuseOptionsBox(m, options) {
+        const wrap = this.el("div", "muse-options-wrap");
+        wrap.append(this.el("div", "muse-options-label", "Pilihan cepat:"));
+        for (const optText of options) {
+            const btn = this.el("button", "muse-option-btn", optText);
+            btn.type = "button";
+            btn.addEventListener("click", () => this.sendQuickOption(m, optText, wrap, btn));
+            wrap.append(btn);
+        }
+        return wrap;
+    }
+
+    async sendQuickOption(m, optText, wrap, btn) {
+        if (!this.currentRoomId || btn.disabled) return;
+        wrap.querySelectorAll(".muse-option-btn").forEach((b) => {
+            b.disabled = true;
+            b.classList.add("is-disabled");
+        });
+        btn.classList.add("is-selected");
+        const room = this.currentRoom();
+        const needsTag = room && room.kind === "group" && room.auto_mode === "none" && m.sender_name;
+        const text = needsTag ? `@${m.sender_name} ${optText}` : optText;
+        try {
+            const res = await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/messages`, {
+                method: "POST",
+                body: JSON.stringify({ text, reply_to_id: m.id }),
+            });
+            if (res.message) this.upsertMessage(res.message, true);
+        } catch (e) {
+            wrap.querySelectorAll(".muse-option-btn").forEach((b) => {
+                b.disabled = false;
+                b.classList.remove("is-disabled");
+            });
+            btn.classList.remove("is-selected");
+            this.toast?.(`Gagal mengirim pilihan: ${e.message}`, true);
+        }
+    }
+
+    _buildMessageBody(m, isUser, isStreaming) {
+        const sysChip = isUser && m.content ? this._buildSysPromptNode(m.content) : null;
+        const parsed = (!isUser && m.content) ? this._extractMuseOptions(m.content) : { cleanText: m.content || "", options: [] };
+        const body = this.el("div", `msg-text${isStreaming && parsed.cleanText ? " is-streaming" : ""}`);
+        if (sysChip) body.append(sysChip);
+        else if (parsed.cleanText) body.append(renderMarkdownDOM(parsed.cleanText));
+        else if (isStreaming) {
+            const liveTip = this.liveStates[m.sender_id]?.snippet || "Sedang menyusun jawaban…";
+            const wRow = this.el("div", "msg-working-row");
+            const dots = this.el("span", "typing-dots");
+            dots.setAttribute("aria-hidden", "true");
+            dots.append(this.el("i"), this.el("i"), this.el("i"));
+            wRow.append(dots, this.el("span", "", liveTip));
+            body.append(wRow);
+        }
+        return { body, options: parsed.options };
+    }
+
     buildMessageNode(m, byId) {
         const isUser = m.sender_kind === "user";
         const row = this.el("div", `msg ${isUser ? "user" : "bot"}${m.status === "error" ? " error" : ""}`);
@@ -1877,26 +1950,13 @@ class MuseStudioApp {
         head.append(headLeft, this.buildMessageActions(m, isUser));
 
         const quote = this.buildReplyQuote(m);
-        const sysChip = isUser && m.content ? this._buildSysPromptNode(m.content) : null;
-        const body = this.el("div", `msg-text${isStreaming && m.content ? " is-streaming" : ""}`);
-        if (sysChip) body.append(sysChip);
-        else if (m.content) body.append(renderMarkdownDOM(m.content));
-        else if (isStreaming) {
-            const liveTip = this.liveStates[m.sender_id]?.snippet || "Sedang menyusun jawaban…";
-            const wRow = this.el("div", "msg-working-row");
-            const dots = this.el("span", "typing-dots");
-            dots.setAttribute("aria-hidden", "true");
-            dots.append(this.el("i"), this.el("i"), this.el("i"));
-            wRow.append(dots, this.el("span", "", liveTip));
-            body.append(wRow);
-        } else {
-            body.textContent = "";
-        }
+        const { body, options } = this._buildMessageBody(m, isUser, isStreaming);
         bubble.append(head);
         if (quote) bubble.append(quote);
         const timeline = this._buildActivityTimeline(m, isUser);
         if (timeline) bubble.append(timeline);
         bubble.append(body);
+        if (!isUser && options.length) bubble.append(this._buildMuseOptionsBox(m, options));
 
         if (m.attachments && m.attachments.length) bubble.append(this.buildMessageAttachments(m.attachments, m));
         const reactions = this.buildMessageReactions(m);
