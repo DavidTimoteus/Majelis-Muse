@@ -46,6 +46,56 @@ function appendActivityStep(app, msgId, step) {
     if (olEl) olEl.append(app.el("li", "", `${step.kind ? `[${step.kind}] ` : ""}${step.label}`));
 }
 
+function _dpPhaseLabel(data) {
+    if (data.phase === "discuss") return data.total_rounds > 1 ? `Diskusi ${data.round || 1}/${data.total_rounds}` : "Diskusi";
+    if (data.phase === "execute") return `Eksekutor: ${data.executor || data.speaker || "-"}`;
+    if (data.phase === "revise") return `Revisi 1×: ${data.executor || data.speaker || "-"}`;
+    if (data.phase === "review") return `QC: menilai ${data.executor || "eksekutor"}`;
+    return String(data.phase || "");
+}
+
+function _dpTurnText(data) {
+    if (!data.speaker) return "";
+    if (data.phase === "discuss") return data.next_speaker ? `${data.speaker} → berikutnya ${data.next_speaker}` : `Giliran ${data.speaker}`;
+    if (data.phase === "review") return data.next_speaker ? `Penilai ${data.speaker} → ${data.next_speaker}` : `Penilai ${data.speaker}`;
+    return "";
+}
+
+function _dpBuildChips(app, data) {
+    const out = [];
+    const voteEntries = Object.entries(data.votes || {});
+    if (voteEntries.length) {
+        const vWrap = app.el("span", "dp-chips");
+        for (const [name, cnt] of voteEntries) vWrap.append(app.el("span", "dp-chip", `Vote ${name}: ${cnt}`));
+        out.push(vWrap);
+    }
+    if (Array.isArray(data.verdicts) && data.verdicts.length) {
+        const qWrap = app.el("span", "dp-chips");
+        for (const v of data.verdicts) {
+            const lbl = v.verdict === "lolos" ? "LOLOS" : (v.verdict === "revisi" ? "REVISI" : "?");
+            qWrap.append(app.el("span", `dp-chip is-${v.verdict || "unknown"}`, `${v.name}: ${lbl}`));
+        }
+        out.push(qWrap);
+    }
+    return out;
+}
+
+function renderDiscussionProgress(app, data) {
+    const bar = document.getElementById("discussionProgressBar");
+    if (!bar) return;
+    if (!data || !data.phase || data.phase === "idle") {
+        bar.hidden = true;
+        bar.replaceChildren();
+        return;
+    }
+    const parts = [app.el("span", `dp-phase is-${data.phase}`, _dpPhaseLabel(data))];
+    const flow = _dpTurnText(data);
+    if (flow) parts.push(app.el("span", "dp-turn", flow));
+    parts.push(..._dpBuildChips(app, data));
+    bar.replaceChildren(...parts);
+    bar.hidden = false;
+}
+
 const sseMethods = {
     scheduleRoomsRefresh() {
         if (this._roomsTimer) return;
@@ -213,6 +263,10 @@ const sseMethods = {
             setTimeout(() => { banner.hidden = true; }, 4500);
         });
         es.addEventListener("typing", (ev) => handleTypingEvent.call(this, ev));
+        es.addEventListener("discussion.progress", (ev) => {
+            const data = JSON.parse(ev.data);
+            if (data.room_id === this.currentRoomId) renderDiscussionProgress(this, data);
+        });
         es.onerror = () => {
             es.close();
             setTimeout(() => this.connectSSE(), 3000);

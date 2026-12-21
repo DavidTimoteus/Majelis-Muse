@@ -88,7 +88,8 @@ def _ensure_columns(conn) -> None:
     wanted = {
         "rooms": {"synthesizer_id": "TEXT NOT NULL DEFAULT ''",
                   "majelis_budget": "INTEGER NOT NULL DEFAULT 0",
-                  "auto_allow": "INTEGER NOT NULL DEFAULT 0"},
+                  "auto_allow": "INTEGER NOT NULL DEFAULT 0",
+                  "auto_revise": "INTEGER NOT NULL DEFAULT 1"},
         "room_decisions": {"dissent": "TEXT NOT NULL DEFAULT ''"},
         "accounts": {"org_role": "TEXT NOT NULL DEFAULT 'karyawan'",
                      "fail_count": "INTEGER NOT NULL DEFAULT 0",
@@ -180,6 +181,7 @@ def init_db() -> None:
                 synthesizer_id TEXT NOT NULL DEFAULT '',
                 majelis_budget INTEGER NOT NULL DEFAULT 0,
                 auto_allow INTEGER NOT NULL DEFAULT 0,
+                auto_revise INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -720,6 +722,7 @@ def update_room(
     synthesizer_id: str | None = None,
     majelis_budget: int | None = None,
     auto_allow: bool | None = None,
+    auto_revise: bool | None = None,
     member_roles: dict[str, dict] | None = None,
 ) -> bool:
     room = get_room(conn, room_id)
@@ -731,9 +734,10 @@ def update_room(
     new_synth = room.get("synthesizer_id", "") if synthesizer_id is None else synthesizer_id.strip()[:64]
     new_budget = room.get("majelis_budget", 0) if majelis_budget is None else max(0, min(int(majelis_budget), 100))
     new_auto = room.get("auto_allow", 0) if auto_allow is None else (1 if auto_allow else 0)
+    new_revise = room.get("auto_revise", 1) if auto_revise is None else (1 if auto_revise else 0)
     conn.execute(
-        "UPDATE rooms SET name = ?, auto_mode = ?, brief = ?, synthesizer_id = ?, majelis_budget = ?, auto_allow = ?, updated_at = ? WHERE id = ?",
-        (new_name, new_mode, new_brief, new_synth, new_budget, new_auto, now_iso(), room_id),
+        "UPDATE rooms SET name = ?, auto_mode = ?, brief = ?, synthesizer_id = ?, majelis_budget = ?, auto_allow = ?, auto_revise = ?, updated_at = ? WHERE id = ?",
+        (new_name, new_mode, new_brief, new_synth, new_budget, new_auto, new_revise, now_iso(), room_id),
     )
     if member_ids is not None:
         old_meta = {

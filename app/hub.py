@@ -24,6 +24,8 @@ from app.discussion import (
     extract_reply_target_tag,
     find_followup_mentions,
     format_attachments_summary,
+    needs_auto_revision,
+    parse_review_verdict,
     reorder_queue_for_mentions,
     wants_execution_consensus,
 )
@@ -1918,6 +1920,121 @@ class MuseHub:
                 remaining.append((extra, round_idx))
         return remaining
 
+    def _emit_discussion_progress(
+        self,
+        room_id: str,
+        phase: str,
+        *,
+        speaker: str = "",
+        next_speaker: str = "",
+        round_idx: int = 0,
+        total_rounds: int = 0,
+        votes: dict[str, int] | None = None,
+        executor: str = "",
+        verdicts: list[dict[str, str]] | None = None,
+    ) -> None:
+        bus.publish("discussion.progress", {
+            "room_id": room_id,
+            "phase": phase,
+            "speaker": speaker,
+            "next_speaker": next_speaker,
+            "round": round_idx,
+            "total_rounds": total_rounds,
+            "votes": dict(votes or {}),
+            "executor": executor,
+            "verdicts": list(verdicts or []),
+        })
+
+    def _tally_vote_counts(self, nominations: list[tuple[dict, dict]]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for _voter, nominee in nominations:
+            name = str(nominee.get("name") or "")
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+        return counts
+
+    def force_execute_room(self, room_id: str, account_id: str, instruction: str = "") -> dict:
+        """Manually elect one executor in a group room and run execute -> QC review."""
+        with db.get_db() as conn:
+            room = db.get_room(conn, room_id)
+            if not room:
+                raise ValueError("Ruang tidak ditemukan.")
+            target = next((m for m in room.get("members", []) if m["id"] == account_id and m.get("enabled", 1)), None)
+            if not target:
+                raise ValueError("Agen eksekutor tidak ditemukan di ruang ini.")
+            text = (instruction or "").strip() or f"Pemilik menunjuk @{target['name']} sebagai eksekutor tunggal. Kerjakan hasil final sekarang."
+            msg = db.add_message(conn, room_id, "user", "Kamu", "user", text)
+        bus.publish("message.created", {"room_id": room_id, "message": msg})
+        gen = self._stop_gen.get(room_id, 0)
+        self._queue_depth[room_id] = self._queue_depth.get(room_id, 0) + 1
+        task = asyncio.create_task(self._run_force_execute(room_id, target, text, gen=gen))
+        self._tasks[room_id] = task
+        return msg
+
+    async def _run_force_execute(self, room_id: str, target: dict, text: str, *, gen: int = 0) -> None:
+        lock = self._room_locks.setdefault(room_id, asyncio.Lock())
+        cancel_ev = asyncio.Event()
+        try:
+            async with lock:
+                if gen != self._stop_gen.get(room_id, 0):
+                    return
+                self._cancel_events[room_id] = cancel_ev
+                with db.get_db() as conn:
+                    room = db.get_room(conn, room_id)
+                if not room:
+                    return
+                active_atts = self._resolve_active_room_attachments(room_id, None)
+                await self._maybe_run_single_executor_and_review(
+                    room, text, [(target, target)], active_atts, format_attachments_summary(active_atts), cancel_ev,
+                )
+        finally:
+            self._cancel_events.pop(room_id, None)
+            self._queue_depth[room_id] = max(0, self._queue_depth.get(room_id, 1) - 1)
+            self._emit_discussion_progress(room_id, "idle")
+            bus.publish("typing", {"room_id": room_id, "active": False})
+            bus.publish("agent.state", {"room_id": room_id, "account_id": "", "state": "idle", "snippet": ""})
+
+    def request_room_summary(self, room_id: str) -> dict:
+        """Ask the room synthesizer (or mandor / first enabled member) for a concise consensus summary."""
+        with db.get_db() as conn:
+            room = db.get_room(conn, room_id)
+            if not room:
+                raise ValueError("Ruang tidak ditemukan.")
+            enabled = [m for m in room.get("members", []) if m.get("enabled", 1)]
+            if not enabled:
+                raise ValueError("Belum ada agen aktif di ruang ini.")
+            synth = next((m for m in enabled if m["id"] == room.get("synthesizer_id")), _default_synthesizer(enabled))
+        prompt = (
+            f"@{synth['name']} Rangkum seluruh diskusi terakhir menjadi keputusan singkat: "
+            "1) Kesepakatan utama, 2) Blocker/keputusan yang menunggu pemilik, "
+            "3) Eksekutor tunggal & langkah berikutnya."
+        )
+        return self.submit_user_message(room_id, prompt)
+
+    def _prepare_queue_step(
+        self,
+        room: dict,
+        member: dict,
+        round_idx: int,
+        total_rounds: int,
+        remaining: list[tuple[dict, int]],
+        nominations: list[tuple[dict, dict]],
+        prev_account_id: str,
+    ) -> None:
+        if remaining:
+            nxt = remaining[0][0]
+            self.prewarm_account(nxt["id"], nxt.get("muse_session_id") or "")
+        if room.get("kind") == "group":
+            self._emit_discussion_progress(
+                room["id"], "discuss",
+                speaker=member["name"],
+                next_speaker=remaining[0][0]["name"] if remaining else "",
+                round_idx=round_idx, total_rounds=total_rounds,
+                votes=self._tally_vote_counts(nominations),
+            )
+        if prev_account_id and prev_account_id != member["id"]:
+            bus.publish("agent.relay", {"room_id": room["id"], "from_id": prev_account_id, "to_id": member["id"]})
+
     async def _run_discussion_queue(
         self,
         room: dict,
@@ -1942,11 +2059,7 @@ class MuseHub:
 
         while remaining and not cancel_ev.is_set():
             member, round_idx = remaining.pop(0)
-            if remaining:
-                nxt = remaining[0][0]
-                self.prewarm_account(nxt["id"], nxt.get("muse_session_id") or "")
-            if prev_account_id and prev_account_id != member["id"]:
-                bus.publish("agent.relay", {"room_id": room["id"], "from_id": prev_account_id, "to_id": member["id"]})
+            self._prepare_queue_step(room, member, round_idx, total_rounds, remaining, nominations, prev_account_id)
             send_atts = self._attachments_for_member(room["id"], member["id"], active_atts)
             turn_meta: dict[str, Any] = {}
             out = await self._run_single_reply(
@@ -1978,15 +2091,24 @@ class MuseHub:
         review_summary: str,
         exec_reply_preview: dict | None,
         cancel_ev: asyncio.Event,
-    ) -> str:
+        *,
+        max_reviewers: int = 3,
+    ) -> tuple[str, list[tuple[dict, str, str]]]:
         reviewers = sorted(
             (m for m in room_members if m["id"] != elected["id"]),
             key=lambda m: 0 if str(m.get("org_role") or "") == "mandor" else 1,
-        )
+        )[:max_reviewers]
         last_out = ""
-        for rev in reviewers[:3]:
+        verdicts: list[tuple[dict, str, str]] = []
+        for idx, rev in enumerate(reviewers):
             if cancel_ev.is_set():
                 break
+            nxt_name = reviewers[idx + 1]["name"] if idx + 1 < len(reviewers) else ""
+            self._emit_discussion_progress(
+                room["id"], "review", speaker=rev["name"], next_speaker=nxt_name,
+                executor=elected["name"],
+                verdicts=[{"name": m["name"], "verdict": v} for m, v, _r in verdicts],
+            )
             bus.publish("agent.relay", {"room_id": room["id"], "from_id": elected["id"], "to_id": rev["id"]})
             rev_out = await self._run_single_reply(
                 room, rev, user_text,
@@ -1996,8 +2118,76 @@ class MuseHub:
                 active_media_summary=review_summary, executor_name=elected["name"],
                 force_attach=True,
             )
+            v_kind, v_reason = parse_review_verdict(rev_out)
+            verdicts.append((rev, v_kind, v_reason))
             last_out = rev_out or last_out
-        return last_out
+        return last_out, verdicts
+
+    async def _maybe_run_auto_revision(
+        self,
+        room: dict,
+        elected: dict,
+        room_members: list[dict],
+        user_text: str,
+        active_atts: list[dict],
+        active_media_summary: str,
+        feedback: str,
+        cancel_ev: asyncio.Event,
+    ) -> str:
+        self._emit_discussion_progress(room["id"], "revise", speaker=elected["name"], executor=elected["name"])
+        rev_meta: dict[str, Any] = {}
+        rev_out = await self._run_single_reply(
+            room, elected, user_text,
+            mode="revise", round_idx=1, total_rounds=1,
+            prev_relay_output=feedback, attachments=active_atts or None,
+            cancel_ev=cancel_ev, active_media_summary=active_media_summary,
+            executor_name=elected["name"], force_attach=True, turn_meta=rev_meta,
+        )
+        if not rev_meta.get("ok") or cancel_ev.is_set():
+            return rev_out
+        deliverable = self._resolve_attachments(rev_meta.get("saved_media") or [], room["id"]) or active_atts
+        summary = format_attachments_summary(deliverable) or active_media_summary
+        mid = rev_meta.get("msg_id")
+        preview = {"id": mid, "sender_name": elected["name"], "content": rev_out[:240]} if mid else None
+        recheck_out, recheck_verdicts = await self._run_peer_reviews(
+            room, elected, room_members, user_text, deliverable, summary, preview, cancel_ev, max_reviewers=1,
+        )
+        self._emit_discussion_progress(
+            room["id"], "review", executor=elected["name"],
+            verdicts=[{"name": m["name"], "verdict": v} for m, v, _r in recheck_verdicts],
+        )
+        return recheck_out or rev_out
+
+    async def _finish_executor_with_review(
+        self,
+        room: dict,
+        elected: dict,
+        room_members: list[dict],
+        user_text: str,
+        exec_out: str,
+        exec_meta: dict[str, Any],
+        active_atts: list[dict],
+        active_media_summary: str,
+        cancel_ev: asyncio.Event,
+    ) -> str:
+        if active_atts:
+            self._mark_attachments_delivered(room["id"], elected["id"], active_atts)
+        deliverable_atts = self._resolve_attachments(exec_meta.get("saved_media") or [], room["id"])
+        review_atts = deliverable_atts or active_atts
+        review_summary = format_attachments_summary(review_atts) or active_media_summary
+        exec_msg_id = exec_meta.get("msg_id")
+        exec_preview = {"id": exec_msg_id, "sender_name": elected["name"], "content": exec_out[:240]} if exec_msg_id else None
+        rev_out, verdicts = await self._run_peer_reviews(
+            room, elected, room_members, user_text, review_atts, review_summary, exec_preview, cancel_ev,
+        )
+        if room.get("auto_revise", 1) and not cancel_ev.is_set():
+            do_rev, feedback = needs_auto_revision(verdicts)
+            if do_rev:
+                revised_out = await self._maybe_run_auto_revision(
+                    room, elected, room_members, user_text, active_atts, active_media_summary, feedback, cancel_ev,
+                )
+                return revised_out or rev_out or exec_out
+        return rev_out or exec_out
 
     async def _maybe_run_single_executor_and_review(
         self,
@@ -2008,11 +2198,15 @@ class MuseHub:
         active_media_summary: str,
         cancel_ev: asyncio.Event,
     ) -> str:
-        """Execute with ONE elected agent, then have peers score/review that deliverable."""
+        """Execute with ONE elected agent, have peers score it, and auto-revise once if needed."""
         room_members = [m for m in room.get("members", []) if m.get("enabled", 1)]
         elected = elect_single_executor(nominations, room_members)
         if not elected or cancel_ev.is_set():
             return ""
+        self._emit_discussion_progress(
+            room["id"], "execute", speaker=elected["name"],
+            votes=self._tally_vote_counts(nominations), executor=elected["name"],
+        )
         exec_meta: dict[str, Any] = {}
         exec_out = await self._run_single_reply(
             room, elected, user_text,
@@ -2023,17 +2217,9 @@ class MuseHub:
         )
         if not exec_meta.get("ok") or cancel_ev.is_set():
             return exec_out
-        if active_atts:
-            self._mark_attachments_delivered(room["id"], elected["id"], active_atts)
-        deliverable_atts = self._resolve_attachments(exec_meta.get("saved_media") or [], room["id"])
-        review_atts = deliverable_atts or active_atts
-        review_summary = format_attachments_summary(review_atts) or active_media_summary
-        exec_msg_id = exec_meta.get("msg_id")
-        exec_preview = {"id": exec_msg_id, "sender_name": elected["name"], "content": exec_out[:240]} if exec_msg_id else None
-        rev_out = await self._run_peer_reviews(
-            room, elected, room_members, user_text, review_atts, review_summary, exec_preview, cancel_ev,
+        return await self._finish_executor_with_review(
+            room, elected, room_members, user_text, exec_out, exec_meta, active_atts, active_media_summary, cancel_ev,
         )
-        return rev_out or exec_out
 
     async def _run_turn_locked(self, room_id, user_text, attachments, on_complete, *, reply_preview=None) -> None:
         last_output = ""
@@ -2066,6 +2252,7 @@ class MuseHub:
                     last_output = exec_last
         finally:
             self._cancel_events.pop(room_id, None)
+            self._emit_discussion_progress(room_id, "idle")
             bus.publish("typing", {"room_id": room_id, "active": False})
             bus.publish("agent.state", {"room_id": room_id, "account_id": "", "state": "idle", "snippet": ""})
             if on_complete is not None:
@@ -2355,6 +2542,8 @@ class MuseHub:
     def _phase_snippet(self, mode: str, round_idx: int, total_rounds: int, executor_name: str) -> str:
         if mode == "execute":
             return f"Eksekutor Terpilih · {executor_name or 'mengerjakan'}…"
+        if mode == "revise":
+            return f"Revisi Otomatis (1×) · {executor_name or 'eksekutor'}…"
         if mode == "review":
             return f"Penilai (QC) · menilai hasil {executor_name or 'eksekutor'}…"
         phase = MAJELIS_PHASES.get(round_idx) if mode == "majelis" else None
@@ -2457,7 +2646,7 @@ class MuseHub:
         room_id = room["id"]
         res = self._strip_and_apply_reactions(room_id, msg_id, active_member["name"], res)
         res, reply_to_id = self._strip_reply_tag_for_turn(res, mode, reply_preview)
-        sync_media = (mode == "execute" or AVATAR_MARKER in user_text) and res.ok and bool(res.media_refs)
+        sync_media = (mode in ("execute", "revise") or AVATAR_MARKER in user_text) and res.ok and bool(res.media_refs)
         saved_media = await self._download_reply_media(room_id, msg_id, active_client, res) if sync_media else []
         updated = self._finalize_reply_message(room_id, active_member, msg_id, res, saved_media, reply_to_id=reply_to_id)
         self._record_reply_telemetry(room, active_member, user_text, prompt, res, saved_media)

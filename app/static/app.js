@@ -22,6 +22,7 @@ import { attachAgentsMatrix } from "/static/matrix.js";
 import { attachSkillCenter } from "/static/skill_center.js";
 import { attachAgentOps } from "/static/agent_ops.js";
 import { attachChatDrop } from "/static/chat_drop.js";
+import { attachDesktopWebview } from "/static/desktop_webview.js";
 import { createIcon, setBtnIconLabel } from "/static/icons.js";
 
 const AVATAR_VIDEO_PRIORITY = {
@@ -455,10 +456,12 @@ class MuseStudioApp {
             if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); this.sendMessage(); }
             else if (e.key === "Escape" && this.replyTarget) { this.clearReplyTarget(); }
         });
+        input.addEventListener("focus", () => this.maybeWarmActiveGroupRoom());
         input.addEventListener("input", () => {
             input.style.height = "auto";
             input.style.height = Math.min(input.scrollHeight, 140) + "px";
             this.updateMentionMenu();
+            this.maybeWarmActiveGroupRoom();
         });
         input.addEventListener("paste", async (e) => {
             const files = [];
@@ -476,6 +479,12 @@ class MuseStudioApp {
         this.initChatDropUI?.();
         document.getElementById("stopBtn").addEventListener("click", () => this.stopRoom());
         document.getElementById("modeSelect")?.addEventListener("change", (e) => this.setQuickMode(e.target.value));
+        document.getElementById("quickExecSelect")?.addEventListener("change", (e) => {
+            const aid = e.target.value;
+            e.target.value = "";
+            if (aid) this.forceExecuteRoom(aid);
+        });
+        document.getElementById("quickSummaryBtn")?.addEventListener("click", () => this.requestRoomSummary());
     }
 
     closeAllPopovers() {
@@ -977,6 +986,20 @@ class MuseStudioApp {
         bar.hidden = room.kind !== "group";
         const modeSel = document.getElementById("modeSelect");
         if (modeSel) modeSel.value = room.auto_mode || "discuss";
+        const execSel = document.getElementById("quickExecSelect");
+        if (execSel) {
+            execSel.replaceChildren();
+            const ph = document.createElement("option");
+            ph.value = "";
+            ph.textContent = "Tunjuk Eksekutor…";
+            execSel.append(ph);
+            for (const m of (room.members || [])) {
+                const o = document.createElement("option");
+                o.value = m.id;
+                o.textContent = `Eksekutor: ${m.name}`;
+                execSel.append(o);
+            }
+        }
         const estEl = document.getElementById("composerEstimate");
         if (estEl) {
             const show = room.auto_mode === "majelis" && room.kind === "group";
@@ -1047,6 +1070,39 @@ class MuseStudioApp {
             });
             stage.append(chip);
         });
+    }
+
+    maybeWarmActiveGroupRoom() {
+        const room = this.currentRoom();
+        if (!room || room.kind !== "group") return;
+        this._lastWarmAtByRoom = this._lastWarmAtByRoom || {};
+        const now = Date.now();
+        if ((now - (this._lastWarmAtByRoom[room.id] || 0)) < 45_000) return;
+        this._lastWarmAtByRoom[room.id] = now;
+        this.api(`/api/rooms/${encodeURIComponent(room.id)}/warm`, { method: "POST" }).catch(() => {});
+    }
+
+    async forceExecuteRoom(accountId) {
+        if (!this.currentRoomId || !accountId) return;
+        try {
+            await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/force-execute`, {
+                method: "POST",
+                body: JSON.stringify({ account_id: accountId }),
+            });
+            this.toast?.("Eksekutor tunggal ditunjuk — mulai eksekusi & QC.");
+        } catch (e) {
+            this.toast?.(e.message, true);
+        }
+    }
+
+    async requestRoomSummary() {
+        if (!this.currentRoomId) return;
+        try {
+            await this.api(`/api/rooms/${encodeURIComponent(this.currentRoomId)}/summarize`, { method: "POST" });
+            this.toast?.("Meminta rangkuman keputusan diskusi…");
+        } catch (e) {
+            this.toast?.(e.message, true);
+        }
     }
 
     async setQuickMode(mode) {
@@ -2153,6 +2209,7 @@ attachAgentsMatrix(MuseStudioApp);
 attachSkillCenter(MuseStudioApp);
 attachAgentOps(MuseStudioApp);
 attachChatDrop(MuseStudioApp);
+attachDesktopWebview(MuseStudioApp);
 
 document.addEventListener("DOMContentLoaded", () => {
     const app = new MuseStudioApp();

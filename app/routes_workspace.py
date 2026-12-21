@@ -192,6 +192,31 @@ def auth_logout(response: Response) -> dict:
     return {"ok": True}
 
 
+class ForceExecuteIn(BaseModel):
+    account_id: str = Field(min_length=1, max_length=64)
+    instruction: str = Field(default="", max_length=4000)
+
+
+@router.post("/api/rooms/{room_id}/force-execute")
+async def force_execute_room_route(room_id: str, payload: ForceExecuteIn) -> dict:
+    assert _hub_getter is not None
+    try:
+        msg = _hub_getter().force_execute_room(room_id, payload.account_id, payload.instruction)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "message": msg}
+
+
+@router.post("/api/rooms/{room_id}/summarize")
+async def summarize_room_route(room_id: str) -> dict:
+    assert _hub_getter is not None
+    try:
+        msg = _hub_getter().request_room_summary(room_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "message": msg}
+
+
 @router.post("/api/rooms/{room_id}/reset-sessions")
 def reset_sessions(room_id: str) -> dict:
     with db.get_db() as conn:
@@ -1199,7 +1224,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "9.8.3", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
+    return {"version": "9.9.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -2208,7 +2233,7 @@ async def check_github_updates() -> dict:
     """Check public GitHub Releases/commits for DavidTimoteus/Majelis-Muse (zero token required)."""
     import asyncio as _asyncio
 
-    current = "9.8.3"
+    current = "9.9.0"
     try:
         return await _asyncio.wait_for(_asyncio.to_thread(_fetch_github_latest, current), timeout=12.0)
     except Exception as exc:

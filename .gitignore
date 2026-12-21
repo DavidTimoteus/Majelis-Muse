@@ -12,6 +12,9 @@ data/
 
 # Local binaries (downloaded on demand, e.g., sing-box)
 bin/
+desktop/node_modules/
+desktop/dist/
+desktop/user-data/
 
 # Local dev/audit caches
 .sentrux/

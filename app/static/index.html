@@ -146,6 +146,7 @@
                 <div class="room-topbar-right">
                     <span id="liveActivityPill" class="live-pill" hidden>Agen bekerja…</span>
                     <button id="toggleSessionsBtn" class="btn soft sm mobile-only" type="button" hidden title="Main chat & Side chats Muse">Chats</button>
+                    <button id="nativeModeToggleBtn" class="btn soft sm" type="button" hidden title="Beralih antara Native muse.ai (0ms) dan Mode Majelis">Mode Majelis</button>
                     <button id="roomHandoffBtn" class="btn soft sm" type="button" hidden title="Pindahkan konteks chat ke akun Muse terlonggar">Lanjut di Akun Lain</button>
                     <button id="roomTalkBtn" class="btn soft sm" type="button" title="Bicara langsung dengan suara Muse"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></svg><span>Talk</span></button>
                     <button id="toggleDeskBtn" class="btn soft sm" type="button" aria-pressed="false">Meja Kerja</button>
@@ -171,6 +172,7 @@
                     <span id="roundPill" class="round-pill mono" hidden></span>
                     <div id="relayBanner" class="relay-banner" hidden></div>
                 </div>
+                <div id="discussionProgressBar" class="discussion-progress-bar" hidden></div>
             </section>
 
             <!-- Lower Split: 1-on-1 Session Sidebar + Collaboration Stream + Collapsible Workspace Desk -->
@@ -191,6 +193,17 @@
                     </div>
                     <div id="sessionList" class="session-list" role="navigation" aria-label="Daftar side chats"></div>
                 </aside>
+                <section id="nativeMusePane" class="native-muse-pane glass" aria-label="Native muse.ai 1-on-1" hidden>
+                    <div class="native-muse-bar">
+                        <span id="nativeMuseStatus" class="mono muted">Live muse.ai</span>
+                        <div class="row-gap">
+                            <button id="nativeReloadBtn" class="btn soft sm" type="button">Muat Ulang</button>
+                            <button id="nativeSyncBtn" class="btn soft sm" type="button">Sync Cookie &amp; Proxy</button>
+                            <button id="nativeBackToMajelisBtn" class="btn soft sm" type="button">Mode Majelis</button>
+                        </div>
+                    </div>
+                    <div id="nativeMuseHost" class="native-muse-host"></div>
+                </section>
                 <section class="collab-col glass">
                     <div id="messageList" class="messages" role="log" aria-live="polite"></div>
 
@@ -220,6 +233,10 @@
                                 <option value="all">Alur: Giliran 1× Bergantian</option>
                                 <option value="none">Alur: Manual @tag</option>
                             </select>
+                            <select id="quickExecSelect" class="mode-pill-select" aria-label="Tunjuk eksekutor tunggal secara manual">
+                                <option value="">Tunjuk Eksekutor…</option>
+                            </select>
+                            <button id="quickSummaryBtn" class="btn soft sm" type="button" title="Minta penyintesis merangkum keputusan diskusi">Minta Kesimpulan</button>
                             <p id="composerEstimate" class="muted composer-est" hidden></p>
                         </div>
                         <p id="composerError" class="error-line" role="alert"></p>
@@ -517,7 +534,7 @@
                                 <div class="ledger-row"><span class="muted">Cookie &amp; Kredensial</span><span class="org-pill mono ok">AES-256-GCM</span></div>
                                 <div class="ledger-row"><span class="muted">Anti DNS Leak</span><span class="org-pill mono ok">socks5h:// Auto</span></div>
                                 <div class="ledger-row"><span class="muted">Mode Workspace</span><span class="org-pill mono">Pure muse.ai</span></div>
-                                <div class="ledger-row"><span class="muted">Cache Offline PWA</span><span id="pwaCacheLabel" class="org-pill mono">majelis-shell-v50</span></div>
+                                <div class="ledger-row"><span class="muted">Cache Offline PWA</span><span id="pwaCacheLabel" class="org-pill mono">majelis-shell-v51</span></div>
                                 <div class="ledger-row"><span class="muted">Notifikasi Browser</span><button id="notifOptInBtn" class="btn soft sm" type="button" aria-pressed="false">Aktifkan Notifikasi Browser</button></div>
                             </div>
                         </div>
@@ -825,6 +842,7 @@
             <input id="editMajelisBudget" type="number" min="0" max="100" step="1" value="0">
             <p id="majelisEstimate" class="muted"></p>
             <label><input id="editAutoAllow" type="checkbox"> Auto-Allow: tindakan rutin agent disetujui di muka + keputusan Majelis otomatis disetujui jadi tugas (pembayaran/pengiriman/penghapusan tetap minta izin)</label>
+            <label><input id="editAutoRevise" type="checkbox" checked> Auto-Revisi (maks 1×): bila penilai QC memberi <code>VERDICT: PERLU REVISI</code>, eksekutor tunggal otomatis merevisi 1 putaran lalu dinilai ulang</label>
             <label>Urutan &amp; Anggota Agen muse.ai (dipakai untuk Estafet Relay)</label>
             <div id="editMemberOrder" class="member-order-list"></div>
             <p id="editRoomErr" class="error-line" role="alert"></p>

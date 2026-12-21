@@ -1,4 +1,4 @@
-"""Majelis Muse Studio v9.8.3 — Pure muse.ai Agent Workspace (FastAPI application)."""
+"""Majelis Muse Studio v9.9.0 — Pure muse.ai Agent Workspace (FastAPI application)."""
 
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-APP_VERSION = "9.8.3"
+APP_VERSION = "9.9.0"
 app = FastAPI(title="Majelis Muse Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -113,6 +113,7 @@ class RoomUpdateIn(BaseModel):
     synthesizer_id: str | None = Field(default=None, max_length=64)
     majelis_budget: int | None = Field(default=None, ge=0, le=100)
     auto_allow: bool | None = None
+    auto_revise: bool | None = None
     member_roles: dict[str, dict[str, str]] | None = None
 
 
@@ -526,6 +527,7 @@ def edit_room(room_id: str, payload: RoomUpdateIn) -> dict:
             conn, room_id, name=payload.name, auto_mode=payload.auto_mode, brief=payload.brief,
             member_ids=payload.member_ids, synthesizer_id=payload.synthesizer_id,
             majelis_budget=payload.majelis_budget, auto_allow=payload.auto_allow,
+            auto_revise=payload.auto_revise,
             member_roles=payload.member_roles,
         ):
             raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")

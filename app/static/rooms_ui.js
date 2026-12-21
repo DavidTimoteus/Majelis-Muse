@@ -137,6 +137,7 @@ const roomsMethods = {
         const room = this.currentRoom();
         document.getElementById("briefInput").value = room?.brief || "";
         this.syncDirectSessionsVisibility?.(room);
+        this.syncNativeMusePane?.(room);
         this.messages = (await this.api(`/api/rooms/${encodeURIComponent(roomId)}/messages`)).messages || [];
         this.renderMessages(true);
         this.renderStudioFloor();
@@ -226,6 +227,8 @@ const roomsMethods = {
         synthSel.value = room.synthesizer_id || "";
         document.getElementById("editMajelisBudget").value = room.majelis_budget || 0;
         document.getElementById("editAutoAllow").checked = Boolean(room.auto_allow);
+        const revEl = document.getElementById("editAutoRevise");
+        if (revEl) revEl.checked = room.auto_revise !== 0 && room.auto_revise !== false;
         const est = this.majelisEstimate(room);
         document.getElementById("majelisEstimate").textContent =
             `Estimasi Majelis: ${est.replies} balasan (${est.phases.join(" → ")})`;
@@ -366,6 +369,7 @@ const roomsMethods = {
                 synthesizer_id: document.getElementById("editSynthesizer").value,
                 majelis_budget: Number(document.getElementById("editMajelisBudget").value || 0),
                 auto_allow: document.getElementById("editAutoAllow").checked,
+                auto_revise: Boolean(document.getElementById("editAutoRevise")?.checked ?? true),
             }),
         });
         this.closeModal("roomSettingsModal");

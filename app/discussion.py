@@ -215,6 +215,36 @@ def _format_peer_list(room_members: list[dict[str, Any]], speaker_id: str) -> st
     return ", ".join(peers) if peers else "(tidak ada rekan lain)"
 
 
+_VERDICT_RE = re.compile(r"VERDICT\s*:\s*(LOLOS|PERLU\s+REVISI)\s*(?:[—\-:]\s*(.+))?", re.IGNORECASE)
+
+
+def parse_review_verdict(text: str) -> tuple[str, str]:
+    """Parse ``VERDICT: LOLOS`` or ``VERDICT: PERLU REVISI — <reason>`` from a QC reply."""
+    matches = list(_VERDICT_RE.finditer(text or ""))
+    if not matches:
+        return "unknown", ""
+    last = matches[-1]
+    raw_kind = last.group(1).strip().lower()
+    reason = (last.group(2) or "").strip()[:240]
+    return ("lolos" if raw_kind == "lolos" else "revisi"), reason
+
+
+def needs_auto_revision(verdicts: list[tuple[dict[str, Any], str, str]]) -> tuple[bool, str]:
+    """Return ``(should_revise, feedback_summary)`` for at most 1 automatic revision pass."""
+    revisi_items = [(m, r) for m, v, r in verdicts if v == "revisi"]
+    if not revisi_items:
+        return False, ""
+    lolos_count = sum(1 for _m, v, _r in verdicts if v == "lolos")
+    mandor_revisi = any(str(m.get("org_role") or "") == "mandor" for m, _r in revisi_items)
+    if not mandor_revisi and len(revisi_items) < lolos_count:
+        return False, ""
+    notes = "\n".join(
+        f"- {m.get('name', 'Penilai')}: {r or 'Perlu perbaikan sesuai tujuan pemilik.'}"
+        for m, r in revisi_items
+    )
+    return True, notes
+
+
 def build_group_protocol_instruction(
     mode: str,
     round_idx: int,
@@ -226,7 +256,7 @@ def build_group_protocol_instruction(
     want_exec: bool = False,
     executor_name: str = "",
 ) -> str:
-    """Build clear turn-by-turn protocol rules for group discussions, execution & review."""
+    """Build clear turn-by-turn protocol rules for group discussions, execution, revision & review."""
     media_block = ""
     if active_media_summary:
         media_block = (
@@ -245,6 +275,15 @@ def build_group_protocol_instruction(
             "- Jelaskan perubahan singkat yang kamu buat agar rekan lain bisa menilainya."
         )
         return "\n\n".join(x for x in (media_block, exec_inst) if x)
+
+    if mode == "revise":
+        revise_inst = (
+            f"[FASE REVISI OTOMATIS (1×) — EKSEKUTOR: {member['name']}]\n"
+            "Hasil sebelumnya mendapat `VERDICT: PERLU REVISI` dari penilai QC.\n"
+            "- Perbaiki poin kritik di bawah ini dalam 1 putaran final dan lampirkan hasil terbaru.\n"
+            "- Tetap hanya kamu yang mengeksekusi agar tidak ada versi duplikat."
+        )
+        return "\n\n".join(x for x in (media_block, revise_inst) if x)
 
     if mode == "review":
         rev_inst = (
