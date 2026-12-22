@@ -136,6 +136,36 @@ ROUTES: dict[str, dict[str, Any]] = {
     "voice.catalog": {"http": "GET", "path": "/api/voice/catalog"},
     "avatar.videos": {"http": "GET", "path": "/avatar/videos"},
     "avatar.assets": {"http": "GET", "path": "/avatar/assets"},
+    "peers.status": {"http": "GET", "path": "/peers/status"},
+    "peers.list": {"http": "GET", "path": "/peers"},
+    "peers.connections.list": {"http": "GET", "path": "/peers/connections"},
+    "peers.connections.connect": {"http": "POST", "path": "/peers/connections/{connection_id}/connect"},
+    "peers.connections.disconnect": {"http": "POST", "path": "/peers/connections/{connection_id}/disconnect"},
+    "peers.invites.list": {"http": "GET", "path": "/peers/invites"},
+    "peers.invites.create": {"http": "POST", "path": "/peers/invites"},
+    "peers.invites.link": {"http": "GET", "path": "/peers/invites/{invite_id}/link"},
+    "peers.invites.open": {"http": "POST", "path": "/peers/invites/open"},
+    "peers.invites.accept": {"http": "POST", "path": "/peers/invites/accept"},
+    "peers.invites.decline": {"http": "POST", "path": "/peers/invites/decline"},
+    "peers.invites.revoke": {"http": "DELETE", "path": "/peers/invites/{invite_id}"},
+    "peers.inbox.list": {"http": "GET", "path": "/peers/inbox"},
+    "peers.inbox.acceptById": {"http": "POST", "path": "/peers/inbox/{delivery_id}/accept"},
+    "peers.inbox.decline": {"http": "POST", "path": "/peers/inbox/decline"},
+    "peers.requests.list": {"http": "GET", "path": "/peers/requests"},
+    "peers.requests.sas": {"http": "GET", "path": "/peers/requests/{relationship_generation_id}/sas"},
+    "peers.requests.sas.confirm": {"http": "POST", "path": "/peers/requests/{relationship_generation_id}/sas/confirm"},
+    "peers.requests.confirm": {"http": "POST", "path": "/peers/requests/{relationship_generation_id}/confirm"},
+    "peers.update": {"http": "PATCH", "path": "/peers/{muse_id}"},
+    "peers.disconnect": {"http": "DELETE", "path": "/peers/{muse_id}"},
+    "peers.activity.list": {"http": "GET", "path": "/peers/activity"},
+    "peers.rules.list": {"http": "GET", "path": "/peers/{muse_id}/rules"},
+    "peerSpaces.share": {"http": "POST", "path": "/peer-spaces/share"},
+    "peerSpaces.unshare": {"http": "POST", "path": "/peer-spaces/unshare"},
+    "peerSpaces.shares.list": {"http": "GET", "path": "/peer-spaces/shares/{slug}"},
+    "peerSpaces.sharedWithMe.list": {"http": "GET", "path": "/peer-spaces/shared-with-me"},
+    "peerSpaces.collaborators.get": {"http": "GET", "path": "/peer-spaces/collaborators/{slug}"},
+    "peerSpaces.collaborators.set": {"http": "PUT", "path": "/peer-spaces/collaborators/{slug}"},
+    "spaces.list": {"http": "GET", "path": "/spaces/v2"},
 }
 
 DIRECT_FEATURES = {
@@ -2110,6 +2140,18 @@ class MuseAccountClient:
 
     def is_tunnel_open(self) -> bool:
         return self._gw is not None and not getattr(self._gw, "_dead", False)
+
+    async def call_peer_json(self, method: str, **kwargs: Any) -> Any:
+        """Call a Trusted Network (peers.*/peerSpaces.*) RPC with peer_status_starting retry."""
+        for attempt in range(3):
+            try:
+                return await self._gw_json(method, **kwargs)
+            except Exception as exc:
+                msg = str(exc).lower()
+                if attempt < 2 and "peer_status_starting" in msg:
+                    await asyncio.sleep(2.0)
+                    continue
+                raise
 
     async def list_vm_files(self, path: str = "") -> list[dict]:
         res = await self._gw_json("fs.list", body={"path": path}, timeout=12)

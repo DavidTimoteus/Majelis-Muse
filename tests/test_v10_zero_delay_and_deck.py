@@ -253,10 +253,10 @@ class TestV10DesktopBridgeAndSkin(unittest.TestCase):
     def test_v10_static_assets_and_zero_innerhtml(self) -> None:
         root = Path(__file__).parent.parent
         pkg = json.loads((root / "desktop" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(pkg["version"], "10.0.0")
+        self.assertEqual(pkg["version"], "10.1.0")
         static = root / "app" / "static"
         sw = (static / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("majelis-shell-v53", sw)
+        self.assertIn("majelis-shell-v54", sw)
         html = (static / "index.html").read_text(encoding="utf-8")
         self.assertIn("split-toggle", html)
         self.assertIn("data-split=\"3\"", html)

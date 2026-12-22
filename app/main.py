@@ -28,6 +28,7 @@ from app.muse_login import BrowserLoginError, BrowserLoginManager
 from app.proxy_utils import is_masked_proxy, mask_proxy_url, normalize_proxy_url
 from app.routes_agent_ops import bind_ops_hub
 from app.routes_muse_power import bind_power_hub
+from app.routes_muse_network import bind_muse_network_router
 from app.routes_v1 import bind_v1_hub
 from app.routes_workspace import bind_hub_getter, bind_wg_bridge, reload_wg_from_db
 from app.scheduler import DiscussionScheduler, ScheduleError, compute_next_run
@@ -63,7 +64,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-APP_VERSION = "10.0.0"
+APP_VERSION = "10.1.0"
 app = FastAPI(title="Majelis Muse Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -77,6 +78,7 @@ app.include_router(bind_hub_getter(lambda: HUB))
 app.include_router(bind_power_hub(lambda: HUB))
 app.include_router(bind_ops_hub(lambda: HUB, lambda: KEEPALIVE))
 app.include_router(bind_v1_hub(lambda: HUB))
+app.include_router(bind_muse_network_router(lambda: HUB))
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +105,7 @@ class RoomIn(BaseModel):
     member_ids: list[str] = Field(min_length=1, max_length=20)
     auto_mode: Literal["none", "all", "discuss", "relay", "majelis"] = "discuss"
     brief: str = Field(default="", max_length=4000)
+    auto_mesh: bool = True
 
 
 class RoomUpdateIn(BaseModel):
@@ -114,6 +117,7 @@ class RoomUpdateIn(BaseModel):
     majelis_budget: int | None = Field(default=None, ge=0, le=100)
     auto_allow: bool | None = None
     auto_revise: bool | None = None
+    auto_mesh: bool | None = None
     member_roles: dict[str, dict[str, str]] | None = None
 
 
@@ -510,9 +514,11 @@ def create_room(payload: RoomIn) -> dict:
             existing = db.find_direct_room(conn, payload.member_ids[0])
             if existing:
                 return {"ok": True, "room": existing}
-        rid = db.create_room(conn, payload.name, payload.kind, payload.member_ids, payload.auto_mode, payload.brief)
+        rid = db.create_room(conn, payload.name, payload.kind, payload.member_ids, payload.auto_mode, payload.brief, auto_mesh=payload.auto_mesh)
         room = db.get_room(conn, rid)
     bus.publish("rooms.changed", {"room_id": rid})
+    if room and room.get("kind") == "group" and room.get("auto_mesh", 1):
+        HUB.schedule_room_mesh(rid)
     return {"ok": True, "room": room}
 
 
@@ -527,12 +533,14 @@ def edit_room(room_id: str, payload: RoomUpdateIn) -> dict:
             conn, room_id, name=payload.name, auto_mode=payload.auto_mode, brief=payload.brief,
             member_ids=payload.member_ids, synthesizer_id=payload.synthesizer_id,
             majelis_budget=payload.majelis_budget, auto_allow=payload.auto_allow,
-            auto_revise=payload.auto_revise,
+            auto_revise=payload.auto_revise, auto_mesh=payload.auto_mesh,
             member_roles=payload.member_roles,
         ):
             raise HTTPException(status_code=404, detail="Ruang tidak ditemukan.")
         room = db.get_room(conn, room_id)
     bus.publish("rooms.changed", {"room_id": room_id})
+    if room and room.get("kind") == "group" and room.get("auto_mesh", 1) and payload.member_ids is not None:
+        HUB.schedule_room_mesh(room_id)
     return {"ok": True, "room": room}
 
 

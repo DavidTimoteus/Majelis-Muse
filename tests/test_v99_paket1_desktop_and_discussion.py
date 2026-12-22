@@ -82,13 +82,13 @@ class TestDesktopBridgeAndShell(unittest.TestCase):
     def test_desktop_files_and_sw_v51_zero_innerhtml(self) -> None:
         root = Path(__file__).parent.parent
         pkg = json.loads((root / "desktop" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(pkg["version"], "10.0.0")
+        self.assertEqual(pkg["version"], "10.1.0")
         self.assertTrue((root / "desktop" / "main.js").is_file())
         self.assertTrue((root / "desktop" / "preload.js").is_file())
         self.assertTrue((root / "launch_desktop.py").is_file())
         static = root / "app" / "static"
         sw = (static / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("majelis-shell-v53", sw)
+        self.assertIn("majelis-shell-v54", sw)
         self.assertIn("/static/desktop_webview.js", sw)
         app_js = (static / "app.js").read_text(encoding="utf-8")
         self.assertIn("_formatApiError", app_js)

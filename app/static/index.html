@@ -156,6 +156,7 @@
                         </button>
                         <div id="roomMoreMenu" class="popover-menu glass" role="menu" hidden>
                             <button id="roomSettingsBtn" class="popover-item" type="button" role="menuitem">Atur Ruang &amp; Urutan Estafet</button>
+                            <button id="roomAutoMeshBtn" class="popover-item" type="button" role="menuitem">Auto-Mesh Jaringan Muse</button>
                             <button id="resetSessionsBtn" class="popover-item" type="button" role="menuitem">Topik Baru / Reset Sesi VM</button>
                             <button id="exportRoomBtn" class="popover-item" type="button" role="menuitem">Ekspor Riwayat (.md)</button>
                             <div class="popover-sep" role="separator"></div>
@@ -378,6 +379,55 @@
                 </header>
                 <div id="quotaSummaryStrip" class="kpi-strip kpi-strip-5"></div>
                 <div id="quotaSyncStatus" class="sync-notice" hidden></div>
+                <section id="museNetworkCard" class="net-card muse-network-card" aria-label="Muse Network">
+                    <div class="desk-block-head">
+                        <div>
+                            <h3 class="sub-heading" style="margin:0;">Muse Network (Peer-to-Peer Antar-VM)</h3>
+                            <small id="museNetStatusLine" class="muted">Akun internal Majelis otomatis saling terima; pihak luar tetap manual.</small>
+                        </div>
+                        <button id="museNetRefreshBtn" class="btn soft sm" type="button">Muat Ulang</button>
+                    </div>
+                    <div id="museNetAccounts" class="muse-net-accounts"></div>
+                    <div class="muse-net-grid">
+                        <div class="muse-net-section">
+                            <strong>Internal Majelis (Auto-Accept)</strong>
+                            <div class="row-gap">
+                                <select id="museNetPairA" aria-label="Akun A"></select>
+                                <select id="museNetPairB" aria-label="Akun B"></select>
+                                <button id="museNetPairBtn" class="btn primary sm" type="button">Pair Otomatis</button>
+                            </div>
+                            <div class="row-gap">
+                                <select id="museNetRoomSel" aria-label="Ruang Diskusi"></select>
+                                <button id="museNetMeshBtn" class="btn soft sm" type="button">Auto-Mesh Ruang</button>
+                            </div>
+                        </div>
+                        <div class="muse-net-section">
+                            <strong>Pihak Luar / Eksternal (Manual)</strong>
+                            <div class="row-gap">
+                                <select id="museNetExtAcct" aria-label="Akun Undangan"></select>
+                                <button id="museNetCreateInviteBtn" class="btn soft sm" type="button">Buat Link Luar</button>
+                            </div>
+                            <input id="museNetInviteOut" type="text" readonly hidden placeholder="Link undangan luar…">
+                            <div class="row-gap">
+                                <input id="museNetExtLinkInput" type="text" placeholder="Tempel link/fragment pc1.… dari luar">
+                                <button id="museNetAcceptExtBtn" class="btn soft sm" type="button">Terima Manual</button>
+                            </div>
+                            <div id="museNetInboxBox" class="muse-net-inbox"></div>
+                        </div>
+                    </div>
+                    <div class="muse-net-section" style="margin-top:8px;">
+                        <div class="row-gap">
+                            <strong>Shared Peer Spaces</strong>
+                            <span id="museNetSpacesList"></span>
+                        </div>
+                        <div class="row-gap">
+                            <select id="museNetSpaceHost" aria-label="Akun Host Space"></select>
+                            <input id="museNetSpaceSlug" type="text" placeholder="slug-space (mis. draft-kof)">
+                            <select id="museNetSpaceRoom" aria-label="Ruang Tujuan"></select>
+                            <button id="museNetShareSpaceBtn" class="btn soft sm" type="button">Bagikan ke Ruang</button>
+                        </div>
+                    </div>
+                </section>
                 <div class="page-split-2">
                     <div>
                         <h3 class="sub-heading">Token &amp; Kuota per Akun</h3>
@@ -430,6 +480,55 @@
                         <small class="muted">Otomatis upgrade <code>socks5h://</code> anti-DNS leak dan tunnel <code>wss://</code> per akun.</small>
                     </div>
                 </header>
+                <section id="museNetworkCard" class="net-card muse-network-card" aria-label="Muse Network">
+                    <div class="desk-block-head">
+                        <div>
+                            <h3 class="sub-heading" style="margin:0;">Muse Network (Peer-to-Peer Antar-VM)</h3>
+                            <small id="museNetStatusLine" class="muted">Akun internal Majelis otomatis saling terima; pihak luar tetap manual.</small>
+                        </div>
+                        <button id="museNetRefreshBtn" class="btn soft sm" type="button">Muat Ulang</button>
+                    </div>
+                    <div id="museNetAccounts" class="muse-net-accounts"></div>
+                    <div class="muse-net-grid">
+                        <div class="muse-net-section">
+                            <strong>Internal Majelis (Auto-Accept)</strong>
+                            <div class="row-gap">
+                                <select id="museNetPairA" aria-label="Akun A"></select>
+                                <select id="museNetPairB" aria-label="Akun B"></select>
+                                <button id="museNetPairBtn" class="btn primary sm" type="button">Pair Otomatis</button>
+                            </div>
+                            <div class="row-gap">
+                                <select id="museNetRoomSel" aria-label="Ruang Diskusi"></select>
+                                <button id="museNetMeshBtn" class="btn soft sm" type="button">Auto-Mesh Ruang</button>
+                            </div>
+                        </div>
+                        <div class="muse-net-section">
+                            <strong>Pihak Luar / Eksternal (Manual)</strong>
+                            <div class="row-gap">
+                                <select id="museNetExtAcct" aria-label="Akun Undangan"></select>
+                                <button id="museNetCreateInviteBtn" class="btn soft sm" type="button">Buat Link Luar</button>
+                            </div>
+                            <input id="museNetInviteOut" type="text" readonly hidden placeholder="Link undangan luar…">
+                            <div class="row-gap">
+                                <input id="museNetExtLinkInput" type="text" placeholder="Tempel link/fragment pc1.… dari luar">
+                                <button id="museNetAcceptExtBtn" class="btn soft sm" type="button">Terima Manual</button>
+                            </div>
+                            <div id="museNetInboxBox" class="muse-net-inbox"></div>
+                        </div>
+                    </div>
+                    <div class="muse-net-section" style="margin-top:8px;">
+                        <div class="row-gap">
+                            <strong>Shared Peer Spaces</strong>
+                            <span id="museNetSpacesList"></span>
+                        </div>
+                        <div class="row-gap">
+                            <select id="museNetSpaceHost" aria-label="Akun Host Space"></select>
+                            <input id="museNetSpaceSlug" type="text" placeholder="slug-space (mis. draft-kof)">
+                            <select id="museNetSpaceRoom" aria-label="Ruang Tujuan"></select>
+                            <button id="museNetShareSpaceBtn" class="btn soft sm" type="button">Bagikan ke Ruang</button>
+                        </div>
+                    </div>
+                </section>
                 <div class="page-split-2">
                     <div class="net-card">
                         <h3 class="sub-heading">Pool Proxy HTTP / SOCKS5</h3>

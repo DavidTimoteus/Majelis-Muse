@@ -1268,7 +1268,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "10.0.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
+    return {"version": "10.1.0", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -2277,7 +2277,7 @@ async def check_github_updates() -> dict:
     """Check public GitHub Releases/commits for DavidTimoteus/Majelis-Muse (zero token required)."""
     import asyncio as _asyncio
 
-    current = "10.0.0"
+    current = "10.1.0"
     try:
         return await _asyncio.wait_for(_asyncio.to_thread(_fetch_github_latest, current), timeout=12.0)
     except Exception as exc:

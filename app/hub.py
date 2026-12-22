@@ -2011,6 +2011,23 @@ class MuseHub:
         )
         return self.submit_user_message(room_id, prompt)
 
+    def schedule_room_mesh(self, room_id: str) -> bool:
+        """Fire-and-forget Trusted Network auto-mesh for all internal members of a group room."""
+        async def _go() -> None:
+            try:
+                from app.muse_network import auto_mesh_room
+                await auto_mesh_room(self, room_id)
+            except Exception:
+                log.debug("auto-mesh skipped for %s", room_id, exc_info=True)
+
+        try:
+            task = asyncio.get_running_loop().create_task(_go())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+            return True
+        except RuntimeError:
+            return False
+
     async def keep_open_tunnels_warm(self) -> int:
         """Send lightweight keepalive pings to open Noise-XX tunnels so chat stays near-0ms."""
         clients = [c for c in list(self._clients.values()) if hasattr(c, "keep_tunnel_warm")]

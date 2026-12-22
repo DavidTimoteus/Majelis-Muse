@@ -89,7 +89,8 @@ def _ensure_columns(conn) -> None:
         "rooms": {"synthesizer_id": "TEXT NOT NULL DEFAULT ''",
                   "majelis_budget": "INTEGER NOT NULL DEFAULT 0",
                   "auto_allow": "INTEGER NOT NULL DEFAULT 0",
-                  "auto_revise": "INTEGER NOT NULL DEFAULT 1"},
+                  "auto_revise": "INTEGER NOT NULL DEFAULT 1",
+                  "auto_mesh": "INTEGER NOT NULL DEFAULT 1"},
         "room_decisions": {"dissent": "TEXT NOT NULL DEFAULT ''"},
         "accounts": {"org_role": "TEXT NOT NULL DEFAULT 'karyawan'",
                      "fail_count": "INTEGER NOT NULL DEFAULT 0",
@@ -182,6 +183,7 @@ def init_db() -> None:
                 majelis_budget INTEGER NOT NULL DEFAULT 0,
                 auto_allow INTEGER NOT NULL DEFAULT 0,
                 auto_revise INTEGER NOT NULL DEFAULT 1,
+                auto_mesh INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -670,14 +672,15 @@ def find_direct_room(conn: sqlite3.Connection, account_id: str) -> dict | None:
 
 
 def create_room(
-    conn: sqlite3.Connection, name: str, kind: str, member_ids: list[str], auto_mode: str = "discuss", brief: str = ""
+    conn: sqlite3.Connection, name: str, kind: str, member_ids: list[str], auto_mode: str = "discuss", brief: str = "",
+    auto_mesh: bool = True,
 ) -> str:
     rid = f"room-{uuid.uuid4().hex[:10]}"
     now = now_iso()
     mode = auto_mode if auto_mode in AUTO_MODES else "discuss"
     conn.execute(
-        "INSERT INTO rooms (id, name, kind, auto_mode, brief, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (rid, name.strip()[:64], kind, mode, brief.strip()[:4000], now, now),
+        "INSERT INTO rooms (id, name, kind, auto_mode, brief, auto_mesh, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (rid, name.strip()[:64], kind, mode, brief.strip()[:4000], 1 if auto_mesh else 0, now, now),
     )
     for idx, aid in enumerate(member_ids):
         conn.execute("INSERT OR IGNORE INTO room_members (room_id, account_id, sort_order) VALUES (?, ?, ?)", (rid, aid, idx))
@@ -723,6 +726,7 @@ def update_room(
     majelis_budget: int | None = None,
     auto_allow: bool | None = None,
     auto_revise: bool | None = None,
+    auto_mesh: bool | None = None,
     member_roles: dict[str, dict] | None = None,
 ) -> bool:
     room = get_room(conn, room_id)
@@ -735,9 +739,10 @@ def update_room(
     new_budget = room.get("majelis_budget", 0) if majelis_budget is None else max(0, min(int(majelis_budget), 100))
     new_auto = room.get("auto_allow", 0) if auto_allow is None else (1 if auto_allow else 0)
     new_revise = room.get("auto_revise", 1) if auto_revise is None else (1 if auto_revise else 0)
+    new_mesh = room.get("auto_mesh", 1) if auto_mesh is None else (1 if auto_mesh else 0)
     conn.execute(
-        "UPDATE rooms SET name = ?, auto_mode = ?, brief = ?, synthesizer_id = ?, majelis_budget = ?, auto_allow = ?, auto_revise = ?, updated_at = ? WHERE id = ?",
-        (new_name, new_mode, new_brief, new_synth, new_budget, new_auto, new_revise, now_iso(), room_id),
+        "UPDATE rooms SET name = ?, auto_mode = ?, brief = ?, synthesizer_id = ?, majelis_budget = ?, auto_allow = ?, auto_revise = ?, auto_mesh = ?, updated_at = ? WHERE id = ?",
+        (new_name, new_mode, new_brief, new_synth, new_budget, new_auto, new_revise, new_mesh, now_iso(), room_id),
     )
     if member_ids is not None:
         old_meta = {

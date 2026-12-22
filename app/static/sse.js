@@ -271,6 +271,13 @@ const sseMethods = {
             const data = JSON.parse(ev.data);
             if (data.room_id === this.currentRoomId) renderDiscussionProgress(this, data);
         });
+        es.addEventListener("network.mesh_updated", (ev) => {
+            const data = JSON.parse(ev.data);
+            if (data.paired > 0 || data.failed > 0) {
+                this.toast?.(`Muse Network: ${data.paired} koneksi baru, ${data.already_connected} sudah terhubung.`, data.failed > 0);
+            }
+            if (this.activeView === "network") this.loadMuseNetwork?.();
+        });
         es.onerror = () => {
             es.close();
             setTimeout(() => this.connectSSE(), 3000);

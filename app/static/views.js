@@ -69,7 +69,7 @@ function maybeAutoSyncReferrals(app) {
 function loadActiveViewData(app, valid) {
     if (valid === "agents") { app.renderAgentsView(); maybeAutoSyncReferrals(app); }
     else if (valid === "quota") { app.loadUsage(false); app.renderReferralOverview(); maybeAutoSyncReferrals(app); }
-    else if (valid === "network") { app.loadProxies(); app.loadWireGuard(); }
+    else if (valid === "network") { app.loadProxies(); app.loadWireGuard(); app.loadMuseNetwork?.(); }
     else if (valid === "org" && !document.getElementById("orgPanel")?.childElementCount) {
         app.loadDashboard().catch(() => {});
     }

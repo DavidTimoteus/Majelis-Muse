@@ -23,6 +23,7 @@ import { attachSkillCenter } from "/static/skill_center.js";
 import { attachAgentOps } from "/static/agent_ops.js";
 import { attachChatDrop } from "/static/chat_drop.js";
 import { attachDesktopWebview } from "/static/desktop_webview.js";
+import { attachMuseNetwork } from "/static/muse_network_ui.js";
 import { createIcon, setBtnIconLabel } from "/static/icons.js";
 
 const AVATAR_VIDEO_PRIORITY = {
@@ -453,6 +454,10 @@ class MuseStudioApp {
         document.getElementById("createRoomBtn").addEventListener("click", () => this.createRoom());
         document.getElementById("saveRoomBtn").addEventListener("click", () => this.saveRoomSettings());
         document.getElementById("deleteRoomBtn").addEventListener("click", () => this.deleteRoom());
+        document.getElementById("roomAutoMeshBtn")?.addEventListener("click", () => {
+            this.closeAllPopovers();
+            if (this.currentRoomId) this.autoMeshSelectedRoom?.(this.currentRoomId);
+        });
         document.getElementById("deleteRoomTopBtn").addEventListener("click", () => { this.closeAllPopovers(); this.deleteRoom(); });
         document.getElementById("saveBriefBtn").addEventListener("click", () => this.saveBrief());
         document.getElementById("addTaskBtn").addEventListener("click", () => this.addTask());
@@ -2226,6 +2231,7 @@ attachSkillCenter(MuseStudioApp);
 attachAgentOps(MuseStudioApp);
 attachChatDrop(MuseStudioApp);
 attachDesktopWebview(MuseStudioApp);
+attachMuseNetwork(MuseStudioApp);
 
 document.addEventListener("DOMContentLoaded", () => {
     const app = new MuseStudioApp();

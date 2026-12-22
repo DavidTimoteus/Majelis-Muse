@@ -3193,3 +3193,23 @@ html[data-theme="twilight"] .msg.user .msg-bubble {
     color: var(--muted);
 }
 .native-slot > .native-muse-webview { flex: 1; min-height: 0; height: auto; }
+
+/* v10.1.0 — Muse Trusted Network Panel */
+.muse-network-card { margin-bottom: 14px; display: flex; flex-direction: column; gap: 10px; }
+.muse-net-accounts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+.muse-net-acct-pill {
+    padding: 8px 10px; border-radius: 10px;
+    background: var(--surface-2); border: 1px solid var(--line);
+    display: flex; flex-direction: column; gap: 3px; min-width: 0;
+}
+.muse-net-acct-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.muse-net-acct-head strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.muse-net-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 900px) { .muse-net-grid { grid-template-columns: 1fr; } }
+.muse-net-section {
+    padding: 10px 12px; border-radius: 10px;
+    background: var(--surface-2); border: 1px solid var(--line);
+    display: flex; flex-direction: column; gap: 8px; font-size: 12px;
+}
+.muse-net-section select, .muse-net-section input[type="text"] { min-width: 0; flex: 1 1 120px; }
+.muse-net-inbox { display: flex; flex-direction: column; gap: 4px; }
