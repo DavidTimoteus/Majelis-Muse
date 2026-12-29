@@ -203,13 +203,126 @@ class TestV102GeminiConnectorAndUsage(unittest.IsolatedAsyncioTestCase):
     def test_v102_static_assets_and_zero_innerhtml(self) -> None:
         root = Path(__file__).parent.parent
         pkg = json.loads((root / "desktop" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(pkg["version"], "10.2.0")
+        self.assertEqual(pkg["version"], "10.2.1")
         static = root / "app" / "static"
         sw = (static / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("majelis-shell-v55", sw)
+        self.assertIn("majelis-shell-v56", sw)
         self.assertIn("/static/gemini_ui.js", sw)
         for js in static.glob("*.js"):
             self.assertNotIn("inner" + "HTML", js.read_text(encoding="utf-8"), f"Unsafe markup in {js.name}")
+
+    def test_gemini_advisor_reviewer_role_lock_and_join_room(self) -> None:
+        from app import discussion
+        from app.hub import plan_responders
+
+        fake_models = {"ok": True, "latency_ms": 95, "models": ["gemini-2.5-flash"], "error": None}
+        with (
+            patch.object(main, "HUB", self.hub),
+            patch.object(routes_gemini, "_hub_getter", lambda: self.hub),
+            patch.object(gemini_client, "list_gemini_models", return_value=fake_models),
+        ):
+            with db.get_db() as conn:
+                db.upsert_account(
+                    conn, account_id="muse-1", name="MuseOne", kind="muse",
+                    ciphertext=self.hub.secrets.encrypt("hatch_sess=ok", b"acct:muse-1"), enabled=1,
+                )
+                db.upsert_account(
+                    conn, account_id="muse-2", name="MuseTwo", kind="muse",
+                    ciphertext=self.hub.secrets.encrypt("hatch_sess=ok", b"acct:muse-2"), enabled=1,
+                )
+                gid = db.create_room(conn, "Tim Diskusi", "group", ["muse-1", "muse-2"], auto_mode="discuss")
+
+            client = TestClient(main.app, base_url="http://127.0.0.1:8765")
+            r_adv = client.post("/api/gemini/connectors", json={
+                "label": "GemAdvisor", "api_key": "AIzaSyFAKE_ADVISOR_KEY_1234567890", "agent_duty": "advisor",
+            })
+            r_rev = client.post("/api/gemini/connectors", json={
+                "label": "GemQC", "api_key": "AIzaSyFAKE_REVIEWER_KEY_1234567890", "agent_duty": "reviewer",
+            })
+            r_both = client.post("/api/gemini/connectors", json={
+                "label": "GemBoth", "api_key": "AIzaSyFAKE_BOTH_KEY_1234567890", "agent_duty": "advisor_reviewer",
+            })
+            self.assertEqual(r_adv.status_code, 200, r_adv.text)
+            self.assertEqual(r_rev.status_code, 200, r_rev.text)
+            self.assertEqual(r_both.status_code, 200, r_both.text)
+            adv_c = r_adv.json()["connector"]
+            rev_c = r_rev.json()["connector"]
+            both_c = r_both.json()["connector"]
+            self.assertEqual(adv_c["agent_duty"], "advisor")
+            self.assertEqual(rev_c["agent_duty"], "reviewer")
+            self.assertEqual(both_c["agent_duty"], "advisor_reviewer")
+
+            # Auto-created 1-on-1 consultation room exists for advisor
+            with db.get_db() as conn:
+                self.assertIsNotNone(db.find_direct_room(conn, adv_c["account_id"]))
+                # reset_account_role preserves Gemini advisor/reviewer defaults instead of 'Agen Muse'
+                self.assertTrue(db.reset_account_role(conn, rev_c["account_id"]))
+                rev_acct = db.get_account(conn, rev_c["account_id"])
+                self.assertEqual(rev_acct["desk_role"], "Penilai QC (Gemini)")
+                # best_karyawan MUST skip Gemini accounts
+                best = db.best_karyawan(conn, exclude_id="muse-1")
+                self.assertEqual(best["id"], "muse-2")
+
+            # Join all 3 Gemini connectors to group room via 1-click endpoint
+            for cid in (adv_c["id"], rev_c["id"], both_c["id"]):
+                jr = client.post(f"/api/gemini/connectors/{cid}/join-room", json={"room_id": gid})
+                self.assertEqual(jr.status_code, 200, jr.text)
+
+            with db.get_db() as conn:
+                room = db.get_room(conn, gid)
+            members = room["members"]
+
+            # Hard-lock anti-executor: nomination, election, force_execute_room, failover
+            self.assertIsNone(discussion.extract_executor_nomination("[EKSEKUTOR: @GemAdvisor]", members))
+            self.assertIsNone(discussion.extract_executor_nomination("[EKSEKUTOR: @GemQC]", members))
+            self.assertEqual(discussion.extract_executor_nomination("[EKSEKUTOR: @MuseOne]", members)["id"], "muse-1")
+            adv_m = next(m for m in members if m["id"] == adv_c["account_id"])
+            rev_m = next(m for m in members if m["id"] == rev_c["account_id"])
+            both_m = next(m for m in members if m["id"] == both_c["account_id"])
+            muse1 = next(m for m in members if m["id"] == "muse-1")
+            self.assertIsNone(discussion.elect_single_executor([(muse1, adv_m), (muse1, rev_m)], members))
+            self.assertEqual(discussion.elect_single_executor([(adv_m, muse1)], members)["id"], "muse-1")
+            with self.assertRaises(ValueError):
+                self.hub.force_execute_room(gid, adv_c["account_id"])
+            self.assertEqual(self.hub._pick_failover_account("muse-1")["id"], "muse-2")
+
+            # Duty-aware discussion scheduling: reviewer-only skipped in discuss, included when @mentioned
+            plan_disc, _ = plan_responders(room, members, "Bahas strategi desain")
+            disc_ids = {m["id"] for m, _r in plan_disc}
+            self.assertIn(adv_c["account_id"], disc_ids)
+            self.assertIn(both_c["account_id"], disc_ids)
+            self.assertNotIn(rev_c["account_id"], disc_ids)
+            plan_tag, mode_tag = plan_responders(room, members, "@GemQC cek hasil ini")
+            self.assertEqual(mode_tag, "mention")
+            self.assertEqual([m["id"] for m, _r in plan_tag], [rev_c["account_id"]])
+
+            # QC review rules: advisor-only cannot review QC; Gemini reviewer triggers auto-revision
+            self.assertFalse(discussion.can_review_qc(adv_m))
+            self.assertTrue(discussion.can_review_qc(rev_m))
+            self.assertTrue(discussion.can_review_qc(both_m))
+            self.assertEqual(self.hub._reviewer_sort_key(rev_m), 0)
+            self.assertEqual(self.hub._reviewer_sort_key(both_m), 1)
+            self.assertEqual(self.hub._reviewer_sort_key(muse1), 2)
+            should_rev, fb = discussion.needs_auto_revision([
+                (muse1, "lolos", ""),
+                (muse1, "lolos", ""),
+                (rev_m, "revisi", "Teks judul kurang kontras"),
+            ])
+            self.assertTrue(should_rev)
+            self.assertIn("Teks judul kurang kontras", fb)
+
+            # Protocol prompt locks Gemini without VM & lists only VM executor candidates
+            proto_gem = discussion.build_group_protocol_instruction(
+                "discuss", 1, 2, member=adv_m, room_members=members, want_exec=True,
+            )
+            self.assertIn("BATAS PERAN GEMINI", proto_gem)
+            self.assertIn("MuseOne, MuseTwo", proto_gem)
+            self.assertNotIn("GemAdvisor", proto_gem.split("Kandidat eksekutor VM yang sah:")[1])
+
+            # System instruction locks Gemini API client boundaries
+            sys_inst = gemini_client.gemini_duty_meta("reviewer")["system_instruction"]
+            self.assertIn("tanpa VM Linux sandbox", sys_inst)
+            self.assertIn("VERDICT: LOLOS", sys_inst)
 
 
 if __name__ == "__main__":

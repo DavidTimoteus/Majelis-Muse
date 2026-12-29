@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-APP_VERSION = "10.2.0"
+APP_VERSION = "10.2.1"
 app = FastAPI(title="Majelis Muse Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

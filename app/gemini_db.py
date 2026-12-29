@@ -17,6 +17,14 @@ DEFAULT_TIER_LIMITS: dict[str, tuple[int, int, int]] = {
     "tier1": (1_000, 1_000_000, 10_000),
     "tier2": (2_000, 4_000_000, 50_000),
 }
+VALID_AGENT_DUTIES = ("advisor_reviewer", "advisor", "reviewer", "off")
+
+
+def normalize_agent_duty(duty: str | None, as_agent: bool = True) -> tuple[str, bool]:
+    raw = str(duty or "").strip().lower()
+    if raw in VALID_AGENT_DUTIES:
+        return raw, raw != "off"
+    return ("advisor_reviewer" if as_agent else "off"), bool(as_agent)
 
 
 def _decode_models(raw: str) -> list[str]:
@@ -34,6 +42,7 @@ def _public_connector(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     d["available_models"] = _decode_models(d.pop("available_models_json", "[]"))
     d["proxy_url"] = mask_proxy_url(d.get("proxy_url"))
     d["as_agent"] = bool(d.get("as_agent"))
+    d["agent_duty"], _ = normalize_agent_duty(d.get("agent_duty"), d["as_agent"])
     d["enabled"] = bool(d.get("enabled"))
     return d
 
@@ -78,6 +87,7 @@ def upsert_connector(
     rpm_limit: int | None = None,
     tpm_limit: int | None = None,
     rpd_limit: int | None = None,
+    agent_duty: str | None = None,
     as_agent: bool = True,
     enabled: bool = True,
 ) -> str:
@@ -88,6 +98,7 @@ def upsert_connector(
     rpm = max(1, int(rpm_limit if rpm_limit is not None else def_rpm))
     tpm = max(1_000, int(tpm_limit if tpm_limit is not None else def_tpm))
     rpd = max(1, int(rpd_limit if rpd_limit is not None else def_rpd))
+    clean_duty, clean_as_agent = normalize_agent_duty(agent_duty, as_agent)
     models_json = json.dumps(list(available_models or []), ensure_ascii=False)
     stored_proxy = mask_proxy_url(proxy_url) if encrypted_proxy is not None else ""
     conn.execute(
@@ -95,8 +106,8 @@ def upsert_connector(
         INSERT INTO gemini_connectors
             (id, account_id, label, project_label, tier, default_model, available_models_json,
              encrypted_key, key_hint, proxy_url, encrypted_proxy, rpm_limit, tpm_limit, rpd_limit,
-             as_agent, enabled, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             as_agent, agent_duty, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             account_id = excluded.account_id,
             label = excluded.label,
@@ -112,6 +123,7 @@ def upsert_connector(
             tpm_limit = excluded.tpm_limit,
             rpd_limit = excluded.rpd_limit,
             as_agent = excluded.as_agent,
+            agent_duty = excluded.agent_duty,
             enabled = excluded.enabled,
             updated_at = excluded.updated_at
         """,
@@ -121,7 +133,7 @@ def upsert_connector(
             safe_tier, (default_model or "gemini-2.5-flash").strip()[:80],
             models_json, encrypted_key, key_hint[:32],
             stored_proxy[:300], encrypted_proxy, rpm, tpm, rpd,
-            int(bool(as_agent)), int(bool(enabled)), now, now,
+            int(clean_as_agent), clean_duty, int(bool(enabled)), now, now,
         ),
     )
     return cid

@@ -46,6 +46,61 @@ def mask_api_key(raw: str) -> str:
     return f"{s[:6]}…{s[-4:]}"
 
 
+_DUTY_METADATA: dict[str, dict[str, str]] = {
+    "advisor": {
+        "desk_role": "Pemberi Saran (Gemini)",
+        "role_prompt": (
+            "Agen khusus Pemberi Saran strategis & teknis (tanpa akses VM Linux). "
+            "Fokus memberi masukan tajam, analisis multimodal, kritik ide, dan merekomendasikan agen VM muse.ai sebagai eksekutor."
+        ),
+        "duty_label": "Pemberi Saran",
+    },
+    "reviewer": {
+        "desk_role": "Penilai QC (Gemini)",
+        "role_prompt": (
+            "Agen khusus Penilai Kualitas / QC Reviewer independen (tanpa akses VM Linux). "
+            "Fokus mengaudit hasil teks, kode, gambar, dan dokumen karya eksekutor muse.ai secara objektif."
+        ),
+        "duty_label": "Penilai Kualitas (QC)",
+    },
+    "advisor_reviewer": {
+        "desk_role": "Saran & Penilai (Gemini)",
+        "role_prompt": (
+            "Agen khusus Pemberi Saran & Penilai QC multimodal (tanpa akses VM Linux). "
+            "Memberi saran tajam saat diskusi dan mengaudit kualitas hasil eksekutor muse.ai."
+        ),
+        "duty_label": "Saran & Penilai Kualitas (QC)",
+    },
+    "off": {
+        "desk_role": "API Pool (Gemini)",
+        "role_prompt": "Konektor API khusus /v1 pool dan suntik Vault VM muse.ai (nonaktif di chat).",
+        "duty_label": "API Pool",
+    },
+}
+
+
+def gemini_duty_meta(duty: str) -> dict[str, str]:
+    key = str(duty or "advisor_reviewer").strip().lower()
+    base = _DUTY_METADATA.get(key, _DUTY_METADATA["advisor_reviewer"])
+    label = base["duty_label"]
+    sys_inst = (
+        f"Kamu adalah agen Google Gemini API dengan tugas khusus: {label}.\n"
+        "BATAS KERAS (WAJIB): Kamu berjalan lewat API tanpa VM Linux sandbox maupun workspace file. "
+        "JANGAN PERNAH mengklaim menjalankan perintah terminal, menyimpan file di VM, atau membuat/merender gambar/video sendiri. "
+        "Eksekusi file/skrip/media hanya boleh dikerjakan oleh agen VM muse.ai.\n"
+        "- Saat fase diskusi: berikan analisis, saran konkret, atau kritik tajam, lalu rekomendasikan SATU agen VM muse.ai "
+        "dengan format `[EKSEKUTOR: NamaAgenMuse]` bila diperlukan (jangan pernah menunjuk dirimu sendiri).\n"
+        "- Saat `[FASE PENILAIAN (QC)]`: nilai hasil karya/lampiran eksekutor muse.ai secara objektif terhadap tujuan pemilik, "
+        "lalu tutup dengan baris persis `VERDICT: LOLOS` atau `VERDICT: PERLU REVISI — <alasan konkret singkat>`."
+    )
+    return {
+        "desk_role": base["desk_role"],
+        "role_prompt": base["role_prompt"],
+        "duty_label": label,
+        "system_instruction": sys_inst,
+    }
+
+
 def _us_pt_offset_hours(utc_dt: datetime) -> int:
     """Fallback Pacific Time UTC offset (PDT -7: 2nd Sun Mar..1st Sun Nov, else PST -8)."""
     year = utc_dt.year
@@ -448,9 +503,12 @@ class GeminiAccountClient:
                 model = str(row.get("default_model") or self.model)
             else:
                 key, px, model = self.api_key, self.proxy_url, self.model
+            duty = str((row or {}).get("agent_duty") or "advisor_reviewer")
+            sys_inst = gemini_duty_meta(duty)["system_instruction"]
             res = await asyncio.to_thread(
                 stream_gemini_generate, key, model, parts,
-                proxy_url=px, on_delta=delta_cb, is_cancelled=is_cancel, timeout=timeout,
+                system_instruction=sys_inst, proxy_url=px, on_delta=delta_cb,
+                is_cancelled=is_cancel, timeout=timeout,
             )
             if row:
                 record_and_publish_gemini_result(row, model, res, source="chat")

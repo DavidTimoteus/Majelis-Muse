@@ -15,6 +15,20 @@ const TIER_LABELS = {
     tier2: "Tier 2+ Paid",
 };
 
+const DUTY_OPTIONS = [
+    ["advisor_reviewer", "Pemberi Saran & Penilai QC (Rekomendasi)"],
+    ["advisor", "Pemberi Saran Saja (Diskusi)"],
+    ["reviewer", "Penilai QC Saja (Audit Hasil)"],
+    ["off", "Nonaktif di Chat (Hanya /v1 & Vault)"],
+];
+
+const DUTY_BADGES = {
+    advisor_reviewer: "Saran & Penilai QC",
+    advisor: "Pemberi Saran",
+    reviewer: "Penilai QC",
+    off: "Hanya /v1 & Vault",
+};
+
 function fmtCountdown(seconds) {
     const s = Math.max(0, Number(seconds || 0));
     const h = Math.floor(s / 3600);
@@ -107,11 +121,15 @@ function buildConnectorForm(app, editing = null, onDone = null) {
         rpmIn.value = String(rpm); tpmIn.value = String(tpm); rpdIn.value = String(rpd);
     });
 
-    const asAgentChk = document.createElement("input");
-    asAgentChk.type = "checkbox"; asAgentChk.checked = editing ? Boolean(editing.as_agent) : true;
-    const chkWrap = document.createElement("label");
-    chkWrap.className = "gem-check-row";
-    chkWrap.append(asAgentChk, document.createTextNode("Aktifkan sebagai kursi agen di Chat & Ruang Diskusi"));
+    const dutySel = document.createElement("select");
+    const curDuty = editing?.agent_duty || (editing && !editing.as_agent ? "off" : "advisor_reviewer");
+    for (const [v, l] of DUTY_OPTIONS) {
+        const o = document.createElement("option");
+        o.value = v;
+        o.textContent = l;
+        o.selected = curDuty === v;
+        dutySel.append(o);
+    }
 
     const grid = app.el("div", "gem-form-grid");
     grid.append(
@@ -124,6 +142,7 @@ function buildConnectorForm(app, editing = null, onDone = null) {
         makeField("Batas RPM", rpmIn),
         makeField("Batas TPM", tpmIn),
         makeField("Batas RPD (PT)", rpdIn),
+        makeField("Tugas Agen di Studio (Tanpa Eksekusi VM)", dutySel),
     );
     const acts = app.el("div", "row-gap");
     const saveBtn = app.el("button", "btn primary sm", editing ? "Simpan Perubahan" : "Simpan & Uji Key");
@@ -146,7 +165,8 @@ function buildConnectorForm(app, editing = null, onDone = null) {
                     rpm_limit: Number(rpmIn.value || 15),
                     tpm_limit: Number(tpmIn.value || 250000),
                     rpd_limit: Number(rpdIn.value || 500),
-                    as_agent: asAgentChk.checked,
+                    agent_duty: dutySel.value,
+                    as_agent: dutySel.value !== "off",
                     enabled: true,
                     validate_now: true,
                 }),
@@ -155,7 +175,7 @@ function buildConnectorForm(app, editing = null, onDone = null) {
             app.toast?.(p?.ok ? `Key OK (${p.models.length} model · ${p.latency_ms}ms)` : (p?.error?.message || "Konektor tersimpan."), Boolean(p && !p.ok));
             app._gemFormOpen = false;
             app._gemEditing = null;
-            await Promise.all([app.loadAccounts?.(), app.loadGeminiConnectors()]);
+            await Promise.all([app.loadAccounts?.(), app.loadRooms?.(), app.loadGeminiConnectors()]);
             onDone?.();
         } catch (e) {
             app.toast?.(e.message, true);
@@ -172,8 +192,55 @@ function buildConnectorForm(app, editing = null, onDone = null) {
         app.renderGeminiConnectorsPanel();
     });
     acts.append(saveBtn, cancelBtn);
-    form.append(grid, chkWrap, acts);
+    form.append(grid, acts);
     return form;
+}
+
+function buildConnectorRoomRow(app, c) {
+    const row = app.el("div", "row-gap gem-vault-row");
+    const groups = (app.rooms || []).filter((rm) => rm.kind === "group");
+    const sel = document.createElement("select");
+    if (!groups.length) {
+        const o = document.createElement("option");
+        o.value = "";
+        o.textContent = "Belum ada ruang diskusi";
+        sel.append(o);
+        sel.disabled = true;
+    } else {
+        for (const rm of groups) {
+            const o = document.createElement("option");
+            o.value = rm.id;
+            o.textContent = rm.name;
+            sel.append(o);
+        }
+    }
+    const joinBtn = app.el("button", "btn soft sm", "Masukkan ke Diskusi");
+    joinBtn.type = "button";
+    joinBtn.disabled = !groups.length;
+    joinBtn.addEventListener("click", async () => {
+        if (!sel.value) return;
+        joinBtn.disabled = true;
+        try {
+            const r = await app.api(`/api/gemini/connectors/${encodeURIComponent(c.id)}/join-room`, {
+                method: "POST",
+                body: JSON.stringify({ room_id: sel.value }),
+            });
+            await Promise.all([app.loadRooms?.(), app.loadGeminiConnectors()]);
+            app.toast?.(`${c.label} ditambahkan ke ${r.room?.name || "ruang diskusi"}.`);
+        } catch (e) {
+            app.toast?.(e.message, true);
+        } finally {
+            joinBtn.disabled = !groups.length;
+        }
+    });
+    const chatBtn = app.el("button", "btn soft sm", "Chat Saran 1-on-1");
+    chatBtn.type = "button";
+    chatBtn.addEventListener("click", async () => {
+        await app.openDirectChat({ id: c.account_id, name: c.label });
+        app.switchView?.("chat");
+    });
+    row.append(sel, joinBtn, chatBtn);
+    return row;
 }
 
 function buildConnectorVaultRow(app, c) {
@@ -209,9 +276,11 @@ function buildGeminiCard(app, c) {
     const dot = app.el("span", `status-dot${c.status === "online" ? " online" : ""}`);
     const nameBlock = app.el("div", "");
     const titleRow = app.el("div", "quota-name-row");
+    const dutyKey = c.agent_duty || (c.as_agent ? "advisor_reviewer" : "off");
     titleRow.append(
         app.el("strong", "", c.label),
         app.el("span", "org-pill mono", TIER_LABELS[c.tier] || c.tier),
+        app.el("span", `org-pill mono${dutyKey === "off" ? "" : " ok"}`, DUTY_BADGES[dutyKey] || "Saran & Penilai QC"),
         app.el("span", "org-pill mono", `proj: ${c.project_label}`),
     );
     const metaParts = [c.key_hint, c.default_model];
@@ -308,6 +377,9 @@ function buildGeminiCard(app, c) {
         await Promise.all([app.loadAccounts?.(), app.loadGeminiConnectors()]);
     });
     acts.append(testBtn, baseBtn, editBtn, delBtn);
+    if (c.as_agent && c.account_id) {
+        card.append(buildConnectorRoomRow(app, c));
+    }
     card.append(buildConnectorVaultRow(app, c), acts);
     return card;
 }

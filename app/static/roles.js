@@ -56,7 +56,30 @@ async function fetchTeamPresetsCached(app) {
     return app._teamPresets;
 }
 
+const GEMINI_ROLE_PRESETS = [
+    {
+        name: "Saran & Penilai QC",
+        desk_role: "Saran & Penilai (Gemini)",
+        role_prompt: "Agen khusus Pemberi Saran & Penilai QC multimodal (tanpa akses VM Linux). Memberi saran tajam saat diskusi dan mengaudit kualitas hasil eksekutor muse.ai.",
+    },
+    {
+        name: "Pemberi Saran",
+        desk_role: "Pemberi Saran (Gemini)",
+        role_prompt: "Agen khusus Pemberi Saran strategis & teknis (tanpa akses VM Linux). Fokus memberi masukan tajam, kritik ide, dan merekomendasikan agen VM muse.ai sebagai eksekutor.",
+    },
+    {
+        name: "Penilai QC",
+        desk_role: "Penilai QC (Gemini)",
+        role_prompt: "Agen khusus Penilai Kualitas / QC Reviewer independen (tanpa akses VM Linux). Fokus mengaudit hasil teks, kode, gambar, dan dokumen karya eksekutor muse.ai secara objektif.",
+    },
+];
+
 function buildOrgRoleSegment(app, account, onChanged) {
+    if ((account.kind || "muse") === "gemini") {
+        const badge = app.el("span", "org-pill mono ok", "Khusus Saran & QC");
+        badge.title = "Agen Gemini API tidak menjalankan eksekusi VM muse.ai";
+        return badge;
+    }
     const seg = app.el("div", "role-seg");
     seg.setAttribute("role", "group");
     seg.setAttribute("aria-label", "Level organisasi agen");
@@ -92,8 +115,29 @@ function buildOrgRoleSegment(app, account, onChanged) {
     return seg;
 }
 
+function renderGeminiPresetChips(app, container, deskIn, promptIn) {
+    const curRole = (deskIn.value || "").trim().toLowerCase();
+    for (const tpl of GEMINI_ROLE_PRESETS) {
+        const active = curRole === tpl.desk_role.toLowerCase();
+        const chip = app.el("button", `role-chip${active ? " active" : ""}`, tpl.name);
+        chip.type = "button";
+        chip.title = `${tpl.desk_role}: ${tpl.role_prompt}`;
+        chip.addEventListener("click", () => {
+            deskIn.value = tpl.desk_role;
+            promptIn.value = tpl.role_prompt;
+            container.querySelectorAll(".role-chip").forEach((c) => c.classList.remove("active"));
+            chip.classList.add("active");
+        });
+        container.append(chip);
+    }
+}
+
 function populatePresetChips(app, container, account, deskIn, promptIn) {
     container.replaceChildren();
+    if ((account.kind || "muse") === "gemini") {
+        renderGeminiPresetChips(app, container, deskIn, promptIn);
+        return;
+    }
     fetchTemplatesCached(app).then((templates) => {
         container.replaceChildren();
         if (!templates.length) {
@@ -156,6 +200,11 @@ function buildResetRoleButton(app, account, deskIn, promptIn) {
 }
 
 function buildQuickOrgSelect(app, h) {
+    if ((h.kind || "muse") === "gemini") {
+        const badge = app.el("span", "org-pill mono ok", "Khusus Saran & QC");
+        badge.title = "Agen Gemini API dikunci khusus sebagai Pemberi Saran / Penilai QC";
+        return badge;
+    }
     const orgSel = document.createElement("select");
     orgSel.className = "quick-role-sel";
     orgSel.setAttribute("aria-label", `Level organisasi ${h.name}`);

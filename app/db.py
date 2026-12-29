@@ -423,6 +423,7 @@ def init_db() -> None:
                 rpd_baseline INTEGER NOT NULL DEFAULT 0,
                 rpd_baseline_date_pt TEXT NOT NULL DEFAULT '',
                 as_agent INTEGER NOT NULL DEFAULT 1,
+                agent_duty TEXT NOT NULL DEFAULT 'advisor_reviewer',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 status TEXT NOT NULL DEFAULT 'idle',
                 latency_ms INTEGER NOT NULL DEFAULT 0,
@@ -460,6 +461,8 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_gemini_usage_proj_ts ON gemini_usage_events(project_label, created_at_ts);
             """
         )
+        _ensure_column(conn, "gemini_connectors", "agent_duty", "TEXT NOT NULL DEFAULT 'advisor_reviewer'")
+        _ensure_column(conn, "accounts", "agent_duty", "TEXT NOT NULL DEFAULT ''")
         db_maintenance.ensure_perf_indexes(conn)
         db_maintenance.repair_orphans(conn)
         recovered = db_maintenance.recover_stale_streaming(conn)
@@ -522,7 +525,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
              "enabled, hint, status, org_role, auto_allow, avatar_image, "
              "referral_code, referral_uses_left, referral_reward, referral_updated_at, "
              "has_redeemed_invite, avatar_videos_json, linked_email, system_session_id, "
-             "latency_ms, last_error, last_checked_at, color, created_at, updated_at"
+             "agent_duty, latency_ms, last_error, last_checked_at, color, created_at, updated_at"
     )
     rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind IN ('muse', 'gemini') ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
     out = [dict(r) for r in rows]
@@ -557,6 +560,7 @@ def upsert_account(
     status: str = "idle",
     color: str | None = None,
     linked_email: str | None = None,
+    agent_duty: str = "",
 ) -> str:
     aid = (account_id or f"muse-{uuid.uuid4().hex[:8]}").strip()
     now = now_iso()
@@ -571,8 +575,8 @@ def upsert_account(
         """
         INSERT INTO accounts
             (id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, encrypted_proxy,
-             enabled, encrypted_secret, hint, status, color, linked_email, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             enabled, encrypted_secret, hint, status, color, linked_email, agent_duty, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             kind = excluded.kind,
@@ -587,13 +591,14 @@ def upsert_account(
             hint = excluded.hint,
             status = CASE WHEN excluded.status != 'idle' THEN excluded.status ELSE accounts.status END,
             linked_email = CASE WHEN ? THEN accounts.linked_email ELSE excluded.linked_email END,
+            agent_duty = CASE WHEN excluded.agent_duty != '' THEN excluded.agent_duty ELSE accounts.agent_duty END,
             updated_at = excluded.updated_at
         """,
         (
             aid, name.strip()[:48], safe_kind, (desk_role or "Agen Muse").strip()[:48],
             role_prompt.strip()[:3000], chosen_avatar, vm_id.strip()[:120],
             stored_proxy[:300], encrypted_proxy, int(bool(enabled)), ciphertext, hint[:120],
-            status[:40], chosen_color, clean_email, now, now, int(keep_email),
+            status[:40], chosen_color, clean_email, (agent_duty or "").strip()[:24], now, now, int(keep_email),
         ),
     )
     return aid
@@ -678,7 +683,7 @@ def list_rooms(conn: sqlite3.Connection) -> list[dict]:
         """
         SELECT rm.room_id, a.id, a.name, a.kind, a.desk_role, a.role_prompt, a.avatar_style,
                a.vm_id, a.proxy_url, a.enabled, a.status, a.org_role, a.auto_allow, a.avatar_image, a.color,
-               rm.sort_order, rm.muse_session_id, rm.room_role, rm.room_role_prompt
+               a.agent_duty, rm.sort_order, rm.muse_session_id, rm.room_role, rm.room_role_prompt
         FROM room_members rm JOIN accounts a ON a.id = rm.account_id
         WHERE a.kind IN ('muse', 'gemini') ORDER BY rm.sort_order ASC, a.name ASC
         """
@@ -714,7 +719,7 @@ def get_room_members(conn: sqlite3.Connection, room_id: str) -> list[dict]:
         """
         SELECT a.id, a.name, a.kind, a.desk_role, a.role_prompt, a.avatar_style,
                a.vm_id, a.proxy_url, a.enabled, a.status, a.org_role, a.auto_allow, a.avatar_image,
-               a.color, rm.sort_order, rm.muse_session_id, rm.room_role, rm.room_role_prompt
+               a.color, a.agent_duty, rm.sort_order, rm.muse_session_id, rm.room_role, rm.room_role_prompt
         FROM room_members rm JOIN accounts a ON a.id = rm.account_id
         WHERE rm.room_id = ? AND a.kind IN ('muse', 'gemini') ORDER BY rm.sort_order ASC, a.name ASC
         """,
@@ -1839,16 +1844,24 @@ def reset_account_role(
     clear_room_overrides: bool = True,
     reset_org_role: bool = False,
 ) -> bool:
-    """Restore an account's role to Default ('Agen Muse') and optionally clear per-room overrides."""
+    """Restore an account's role to Default (or Gemini advisor/reviewer default) and clear room overrides."""
+    row = conn.execute("SELECT kind, agent_duty FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    if not row:
+        return False
+    desk_default, prompt_default = "Agen Muse", ""
+    if (row["kind"] or "muse") == "gemini":
+        from app.gemini_client import gemini_duty_meta
+        meta = gemini_duty_meta(str(row["agent_duty"] or "advisor_reviewer"))
+        desk_default, prompt_default = meta["desk_role"], meta["role_prompt"]
     if reset_org_role:
         cur = conn.execute(
-            "UPDATE accounts SET desk_role = 'Agen Muse', role_prompt = '', org_role = 'karyawan', updated_at = ? WHERE id = ?",
-            (now_iso(), account_id),
+            "UPDATE accounts SET desk_role = ?, role_prompt = ?, org_role = 'karyawan', updated_at = ? WHERE id = ?",
+            (desk_default, prompt_default, now_iso(), account_id),
         )
     else:
         cur = conn.execute(
-            "UPDATE accounts SET desk_role = 'Agen Muse', role_prompt = '', updated_at = ? WHERE id = ?",
-            (now_iso(), account_id),
+            "UPDATE accounts SET desk_role = ?, role_prompt = ?, updated_at = ? WHERE id = ?",
+            (desk_default, prompt_default, now_iso(), account_id),
         )
     if cur.rowcount <= 0:
         return False
@@ -2075,6 +2088,7 @@ def account_health(conn):
         if shared_proxy:
             score -= 10
         out.append({**{k: a.get(k) for k in ("id", "name", "org_role", "desk_role", "status")},
+                    "kind": a.get("kind") or "muse",
                     "enabled": int(a.get("enabled", 1)),
                     "health_score": max(0, score), "weekly_used_pct": weekly,
                     "quota_alert": ("habis" if weekly is not None and weekly >= 100
@@ -2087,9 +2101,10 @@ def account_health(conn):
 
 
 def best_karyawan(conn, exclude_id=""):
-    """Smart Switch: karyawan aktif (tidak tidur), sehat, tidak cooldown, sisa kuota terbesar."""
+    """Smart Switch: karyawan VM muse.ai aktif (tidak tidur), sehat, tidak cooldown, sisa kuota terbesar."""
     candidates = [h for h in account_health(conn)
-                  if h.get("enabled", 1) and h["org_role"] != "mandor" and h["id"] != exclude_id
+                  if h.get("enabled", 1) and (h.get("kind") or "muse") == "muse"
+                  and h["org_role"] != "mandor" and h["id"] != exclude_id
                   and not h["cooldown"] and h["quota_alert"] != "habis"]
     if not candidates:
         return None

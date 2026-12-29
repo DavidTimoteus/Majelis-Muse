@@ -985,6 +985,14 @@ class MuseStudioApp {
 
     // ---------- Workspace Rooms & 2-Zone Living Studio Floor ----------
 
+    _geminiDutyShort(m) {
+        if ((m?.kind || "muse") !== "gemini") return "";
+        const d = m.agent_duty || "advisor_reviewer";
+        if (d === "advisor") return "Pemberi Saran";
+        if (d === "reviewer") return "Penilai QC";
+        return "Saran & QC";
+    }
+
     _syncRoomHeaderControls(room) {
         const isDirectMuse = room.kind === "direct" && (room.members?.[0]?.kind || "muse") === "muse";
         const strip = document.querySelector(".studio-floor.member-strip");
@@ -1001,8 +1009,10 @@ class MuseStudioApp {
         const room = this.currentRoom();
         if (!room) return;
         document.getElementById("roomTitle").textContent = room.name;
+        const firstMember = room.members?.[0];
+        const directDuty = this._geminiDutyShort(firstMember);
         document.getElementById("roomMeta").textContent = room.kind === "direct"
-            ? "1-on-1"
+            ? (directDuty ? `1-on-1 · ${directDuty}` : "1-on-1")
             : `${room.members.length} agen · ${MODE_LABELS[room.auto_mode] || room.auto_mode}`;
         this._syncRoomHeaderControls(room);
         const bar = document.getElementById("modeBar");
@@ -1016,7 +1026,7 @@ class MuseStudioApp {
             ph.value = "";
             ph.textContent = "Tunjuk Eksekutor…";
             execSel.append(ph);
-            for (const m of (room.members || [])) {
+            for (const m of (room.members || []).filter((x) => (x.kind || "muse") === "muse")) {
                 const o = document.createElement("option");
                 o.value = m.id;
                 o.textContent = `Eksekutor: ${m.name}`;
@@ -1079,10 +1089,11 @@ class MuseStudioApp {
             const errHint = isErr && acct.last_error ? ` · ${acct.last_error}` : "";
             const roleNote = m.room_role ? `${m.desk_role} · khusus ruang` : (m.desk_role || "Agen Muse");
             chip.title = `Klik untuk @${m.name} (${roleNote})${errHint}`;
+            const chipRole = m.room_role || this._geminiDutyShort(acct);
             chip.append(
                 this.avatarNode(acct, idx, 22, { state: mood, animated: Boolean(isWorking), hoverAnimate: true }),
                 this.el("span", "", m.name),
-                ...(m.room_role ? [this.el("span", "member-chip-role", m.room_role)] : []),
+                ...(chipRole ? [this.el("span", "member-chip-role", chipRole)] : []),
                 ...(isWorking ? [this.el("span", "member-work-dot")] : []),
                 this.el("span", "member-chip-state", stateText),
             );

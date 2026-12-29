@@ -98,12 +98,43 @@ def _match_member_by_name(name: str, members: list[dict[str, Any]]) -> dict[str,
     return None
 
 
+def is_vm_executor_candidate(member: dict[str, Any]) -> bool:
+    """Only enabled muse.ai Linux VM accounts may execute files, scripts, or media."""
+    return bool(member.get("enabled", 1)) and (member.get("kind") or "muse") == "muse"
+
+
+def gemini_member_duty(member: dict[str, Any]) -> str:
+    if (member.get("kind") or "muse") != "gemini":
+        return ""
+    return str(member.get("agent_duty") or "advisor_reviewer").strip().lower()
+
+
+def can_advise_in_discussion(member: dict[str, Any]) -> bool:
+    if not member.get("enabled", 1):
+        return False
+    duty = gemini_member_duty(member)
+    return not duty or duty in ("advisor", "advisor_reviewer")
+
+
+def can_review_qc(member: dict[str, Any]) -> bool:
+    if not member.get("enabled", 1):
+        return False
+    duty = gemini_member_duty(member)
+    return not duty or duty in ("reviewer", "advisor_reviewer")
+
+
+def is_priority_qc_reviewer(member: dict[str, Any]) -> bool:
+    return str(member.get("org_role") or "") == "mandor" or (
+        (member.get("kind") or "muse") == "gemini" and can_review_qc(member)
+    )
+
+
 def extract_executor_nomination(text: str, members: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Parse ``[EKSEKUTOR: Nama]`` from an agent message and match an enabled member."""
+    """Parse ``[EKSEKUTOR: Nama]`` from an agent message and match an enabled VM member."""
     matches = _EXECUTOR_TAG_RE.findall(text or "")
     if not matches:
         return None
-    return _match_member_by_name(matches[-1], members)
+    return _match_member_by_name(matches[-1], [m for m in members if is_vm_executor_candidate(m)])
 
 
 def wants_execution_consensus(user_text: str) -> bool:
@@ -118,7 +149,7 @@ def elect_single_executor(
     nominations: list[tuple[dict[str, Any], dict[str, Any]]],
     members: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Pick exactly one executor from ``(voter, nominee)`` pairs.
+    """Pick exactly one VM executor from ``(voter, nominee)`` pairs.
 
     Tie-break priority:
     1. Highest vote count.
@@ -127,7 +158,7 @@ def elect_single_executor(
     """
     if not nominations:
         return None
-    enabled_by_id = {m["id"]: m for m in members if m.get("enabled", 1)}
+    enabled_by_id = {m["id"]: m for m in members if is_vm_executor_candidate(m)}
     votes: dict[str, int] = {}
     mandor_pick: set[str] = set()
     first_seen: dict[str, int] = {}
@@ -235,14 +266,49 @@ def needs_auto_revision(verdicts: list[tuple[dict[str, Any], str, str]]) -> tupl
     if not revisi_items:
         return False, ""
     lolos_count = sum(1 for _m, v, _r in verdicts if v == "lolos")
-    mandor_revisi = any(str(m.get("org_role") or "") == "mandor" for m, _r in revisi_items)
-    if not mandor_revisi and len(revisi_items) < lolos_count:
+    priority_revisi = any(is_priority_qc_reviewer(m) for m, _r in revisi_items)
+    if not priority_revisi and len(revisi_items) < lolos_count:
         return False, ""
     notes = "\n".join(
         f"- {m.get('name', 'Penilai')}: {r or 'Perlu perbaikan sesuai tujuan pemilik.'}"
         for m, r in revisi_items
     )
     return True, notes
+
+
+def _build_discuss_lines(
+    mode: str,
+    round_idx: int,
+    total_rounds: int,
+    member: dict[str, Any],
+    room_members: list[dict[str, Any]],
+    want_exec: bool,
+) -> list[str]:
+    peer_list = _format_peer_list(room_members, str(member.get("id") or ""))
+    lines = [
+        f"[Protokol Diskusi Bergantian — Putaran {round_idx}/{max(1, total_rounds)}]",
+        f"Rekan di ruang ini: {peer_list}.",
+        "- Baca pesan agen sebelumnya di riwayat lalu jawab secara spesifik — jangan mengulang hal yang sudah disepakati.",
+        "- Untuk membalas pesan tertentu, awali jawaban dengan `[REPLY:#id]` (ganti id sesuai angka `#id` di riwayat).",
+        "- Sebut `@NamaAgen` bila ingin menanggapi atau mengarahkan pertanyaan ke rekan tertentu.",
+        "- JANGAN membuat/generate file hasil atau skrip final selama fase diskusi.",
+    ]
+    if (member.get("kind") or "muse") == "gemini":
+        lines.append(
+            "[BATAS PERAN GEMINI — KHUSUS SARAN & PENILAI (TANPA VM)]: "
+            "Fokus memberi saran tajam, kritik ide, atau penilaian kualitas. "
+            "JANGAN mengklaim membuat/menyimpan file sendiri dan jangan menunjuk dirimu sebagai eksekutor."
+        )
+    if want_exec:
+        vm_names = [str(m.get("name") or "") for m in room_members if is_vm_executor_candidate(m)]
+        cand_hint = f" Kandidat eksekutor VM yang sah: {', '.join(vm_names)}." if vm_names else ""
+        lines.append(
+            "- Karena pemilik meminta perbaikan/pembuatan/pemilihan pelaksana, rekomendasikan SATU agen VM muse.ai "
+            "paling mampu untuk mengerjakannya dengan menulis baris PERSIS: `[EKSEKUTOR: NamaAgen]`." + cand_hint
+        )
+    if round_idx > 1 and mode == "discuss":
+        lines.append("- Putaran ini fokus menanggapi argumen rekan, menyepakati kesimpulan, atau memperjelas eksekutor.")
+    return lines
 
 
 def build_group_protocol_instruction(
@@ -298,20 +364,5 @@ def build_group_protocol_instruction(
         )
         return "\n\n".join(x for x in (media_block, rev_inst) if x)
 
-    peer_list = _format_peer_list(room_members, str(member.get("id") or ""))
-    lines = [
-        f"[Protokol Diskusi Bergantian — Putaran {round_idx}/{max(1, total_rounds)}]",
-        f"Rekan di ruang ini: {peer_list}.",
-        "- Baca pesan agen sebelumnya di riwayat lalu jawab secara spesifik — jangan mengulang hal yang sudah disepakati.",
-        "- Untuk membalas pesan tertentu, awali jawaban dengan `[REPLY:#id]` (ganti id sesuai angka `#id` di riwayat).",
-        "- Sebut `@NamaAgen` bila ingin menanggapi atau mengarahkan pertanyaan ke rekan tertentu.",
-        "- JANGAN membuat/generate file hasil atau skrip final selama fase diskusi.",
-    ]
-    if want_exec:
-        lines.append(
-            "- Karena pemilik meminta perbaikan/pembuatan/pemilihan pelaksana, rekomendasikan SATU agen paling mampu "
-            "untuk mengerjakannya dengan menulis baris PERSIS: `[EKSEKUTOR: NamaAgen]`."
-        )
-    if round_idx > 1 and mode == "discuss":
-        lines.append("- Putaran ini fokus menanggapi argumen rekan, menyepakati kesimpulan, atau memperjelas eksekutor.")
+    lines = _build_discuss_lines(mode, round_idx, total_rounds, member, room_members, want_exec)
     return "\n\n".join(x for x in (media_block, "\n".join(lines)) if x)

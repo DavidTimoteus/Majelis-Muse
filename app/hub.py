@@ -19,11 +19,15 @@ from app.attachments import MAX_GENERATED_MEDIA_BYTES, AttachmentStore
 from app.crypto import SecretStore
 from app.discussion import (
     build_group_protocol_instruction,
+    can_advise_in_discussion,
+    can_review_qc,
     elect_single_executor,
     extract_executor_nomination,
     extract_reply_target_tag,
     find_followup_mentions,
     format_attachments_summary,
+    gemini_member_duty,
+    is_vm_executor_candidate,
     needs_auto_revision,
     parse_review_verdict,
     reorder_queue_for_mentions,
@@ -103,22 +107,23 @@ def plan_responders(
     mentioned, all_used = extract_mentions(text, enabled)
     if mentioned:
         return [(m, 1) for m in mentioned], "mention"
+    speakers = [m for m in enabled if can_advise_in_discussion(m)] or enabled
     if all_used:
-        rounds = 1 if len(enabled) == 1 else 2
-        return [(m, r) for r in range(1, rounds + 1) for m in enabled], "discuss"
-    if reply_preview and reply_preview.get("sender_kind") == "muse":
+        rounds = 1 if len(speakers) == 1 else 2
+        return [(m, r) for r in range(1, rounds + 1) for m in speakers], "discuss"
+    if reply_preview and reply_preview.get("sender_kind") in ("muse", "gemini", "agent"):
         target = next((m for m in enabled if m["id"] == reply_preview.get("sender_id")), None)
         if target:
             return [(target, 1)], "reply"
 
     mode = room.get("auto_mode") or "none"
     if mode == "majelis":
-        return _plan_majelis(room, enabled), "majelis"
+        return _plan_majelis(room, speakers), "majelis"
     if mode == "discuss":
-        rounds = 1 if len(enabled) == 1 else 2
-        return [(m, r) for r in range(1, rounds + 1) for m in enabled], "discuss"
+        rounds = 1 if len(speakers) == 1 else 2
+        return [(m, r) for r in range(1, rounds + 1) for m in speakers], "discuss"
     if mode in ("all", "relay"):
-        return [(m, 1) for m in enabled], mode
+        return [(m, 1) for m in speakers], mode
     return [], "none"
 
 
@@ -1971,6 +1976,8 @@ class MuseHub:
             target = next((m for m in room.get("members", []) if m["id"] == account_id and m.get("enabled", 1)), None)
             if not target:
                 raise ValueError("Agen eksekutor tidak ditemukan di ruang ini.")
+            if not is_vm_executor_candidate(target):
+                raise ValueError("Agen Gemini API bertugas khusus sebagai Pemberi Saran / Penilai QC — pilih agen VM muse.ai sebagai Eksekutor.")
             text = (instruction or "").strip() or f"Pemilik menunjuk @{target['name']} sebagai eksekutor tunggal. Kerjakan hasil final sekarang."
             msg = db.add_message(conn, room_id, "user", "Kamu", "user", text)
         bus.publish("message.created", {"room_id": room_id, "message": msg})
@@ -2133,6 +2140,15 @@ class MuseHub:
                 )
         return last_output, nominations
 
+    @staticmethod
+    def _reviewer_sort_key(member: dict) -> int:
+        duty = gemini_member_duty(member)
+        if duty == "reviewer":
+            return 0
+        if duty == "advisor_reviewer" or str(member.get("org_role") or "") == "mandor":
+            return 1
+        return 2
+
     async def _run_peer_reviews(
         self,
         room: dict,
@@ -2147,8 +2163,8 @@ class MuseHub:
         max_reviewers: int = 3,
     ) -> tuple[str, list[tuple[dict, str, str]]]:
         reviewers = sorted(
-            (m for m in room_members if m["id"] != elected["id"]),
-            key=lambda m: 0 if str(m.get("org_role") or "") == "mandor" else 1,
+            (m for m in room_members if m["id"] != elected["id"] and can_review_qc(m)),
+            key=self._reviewer_sort_key,
         )[:max_reviewers]
         last_out = ""
         verdicts: list[tuple[dict, str, str]] = []
@@ -2360,6 +2376,7 @@ class MuseHub:
                 if (
                     h["id"] != failed_account_id
                     and h.get("enabled", 1)
+                    and (h.get("kind") or "muse") == "muse"
                     and not h["cooldown"]
                     and h["quota_alert"] != "habis"
                 ):

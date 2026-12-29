@@ -176,10 +176,10 @@ class TestV101MuseNetwork(unittest.IsolatedAsyncioTestCase):
 
         root = Path(__file__).parent.parent
         pkg = json.loads((root / "desktop" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(pkg["version"], "10.2.0")
+        self.assertEqual(pkg["version"], "10.2.1")
         static = root / "app" / "static"
         sw = (static / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("majelis-shell-v55", sw)
+        self.assertIn("majelis-shell-v56", sw)
         self.assertIn("/static/muse_network_ui.js", sw)
         for js in static.glob("*.js"):
             self.assertNotIn("inner" + "HTML", js.read_text(encoding="utf-8"), f"Unsafe markup in {js.name}")
