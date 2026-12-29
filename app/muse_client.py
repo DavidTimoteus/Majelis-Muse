@@ -1899,7 +1899,7 @@ class MuseAccountClient:
         profile_dir: Path | None = None,
         on_sso_refresh: Callable[[str, list[dict[str, Any]]], None] | None = None,
     ) -> None:
-        self.cookies = parse_cookies(cookies)
+        self.cookies = parse_cookies(cookies) if (cookies or "").strip() else ""
         self.vm_id = vm_id
         self.proxy_url = proxy_url
         self._on_cookie_refresh = on_cookie_refresh
@@ -1936,6 +1936,8 @@ class MuseAccountClient:
             if stale:
                 self._drop_gw()
             if self._gw is None:
+                if not self.cookies:
+                    raise MuseError("Akun belum login ke muse.ai — silakan login di panel muse.ai atau Auto-Login.")
                 self._gw = await asyncio.to_thread(MuseGateway, self.cookies, vm_id=self.vm_id, proxy_url=self.proxy_url)
                 self.vm_id = self._gw.vm_id
             self._last_used = time.monotonic()

@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-APP_VERSION = "10.2.2"
+APP_VERSION = "10.2.3"
 app = FastAPI(title="Majelis Muse Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -139,11 +139,24 @@ class LoginStartIn(BaseModel):
 class LoginCompleteIn(BaseModel):
     session_id: str = Field(min_length=4, max_length=64)
     code: str = Field(min_length=1, max_length=128)
-    name: str = Field(min_length=1, max_length=48)
+    name: str = Field(default="", max_length=48)
     desk_role: str = Field(default="Agen Muse", max_length=48)
     role_prompt: str = Field(default="", max_length=3000)
     avatar_style: Literal["cat", "fox", "owl", "bot", "bear", "bunny", "panda", "dog", "frog", "dragon"] = "cat"
     proxy_url: str = Field(default="", max_length=300)
+
+
+class ResendLoginIn(BaseModel):
+    session_id: str = Field(min_length=4, max_length=64)
+
+
+class SlotAccountIn(BaseModel):
+    name: str = Field(default="", max_length=48)
+    linked_email: str = Field(default="", max_length=160)
+    desk_role: str = Field(default="Agen Muse", max_length=48)
+    avatar_style: Literal["cat", "fox", "owl", "bot", "bear", "bunny", "panda", "dog", "frog", "dragon"] = "cat"
+    proxy_url: str = Field(default="", max_length=300)
+    proxy_id: str = Field(default="", max_length=64)
 
 
 class ScheduleIn(BaseModel):
@@ -443,6 +456,57 @@ async def muse_login_start(payload: LoginStartIn) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _next_unique_agent_name(conn, raw_name: str) -> str:
+    taken = {str(r[0]).lower() for r in conn.execute("SELECT name FROM accounts").fetchall()}
+    clean = " ".join((raw_name or "").split())[:48]
+    if clean and clean.lower() != "muse" and clean.lower() not in taken:
+        return clean
+    base = clean if (clean and clean.lower() != "muse") else "Muse"
+    idx = 1
+    while f"{base} {idx}".lower() in taken:
+        idx += 1
+    return f"{base} {idx}"[:48]
+
+
+def _resolve_slot_proxy(payload: SlotAccountIn, aid: str) -> tuple[str, bytes | None]:
+    if payload.proxy_id.strip():
+        with db.get_db() as conn:
+            row = db.get_proxy(conn, payload.proxy_id.strip())
+        if not row:
+            raise HTTPException(status_code=404, detail="Proxy pool tidak ditemukan.")
+        raw = HUB.secrets.decrypt(bytes(row["encrypted_url"]), f"proxy:{row['id']}".encode("utf-8"))
+        return mask_proxy_url(raw), HUB.secrets.encrypt(raw, f"acct-proxy:{aid}".encode("utf-8"))
+    return _resolve_account_proxy((payload.proxy_url or "").strip(), None, aid)
+
+
+@app.post("/api/accounts/slot")
+def create_instant_account_slot(payload: SlotAccountIn) -> dict:
+    """Create an isolated muse-deck-style account slot in <50ms before live WebView login."""
+    aid = f"muse-{uuid.uuid4().hex[:12]}"
+    stored_proxy, enc_proxy = _resolve_slot_proxy(payload, aid)
+    ciphertext = HUB.secrets.encrypt("", f"acct:{aid}".encode("utf-8"))
+    with db.get_db() as conn:
+        final_name = _next_unique_agent_name(conn, payload.name)
+        db.upsert_account(
+            conn,
+            account_id=aid,
+            name=final_name,
+            ciphertext=ciphertext,
+            desk_role=(payload.desk_role or "Agen Muse").strip()[:48] or "Agen Muse",
+            avatar_style=payload.avatar_style,
+            proxy_url=stored_proxy,
+            encrypted_proxy=enc_proxy,
+            hint="slot:belum-login",
+            enabled=True,
+            status="needs_login",
+            linked_email=(payload.linked_email or "").strip()[:160] or None,
+        )
+        room_id = db.create_room(conn, final_name, "direct", [aid], auto_mode="none", auto_mesh=False)
+    bus.publish("accounts.changed", {"account_id": aid})
+    bus.publish("rooms.changed", {"room_id": room_id})
+    return {"ok": True, "id": aid, "name": final_name, "room_id": room_id}
+
+
 def _save_completed_login(payload: LoginCompleteIn, res: dict, cookies: str) -> str:
     chosen_proxy = (payload.proxy_url or "").strip() or str(res.get("proxy_url") or "")
     norm_proxy = _validate_proxy(chosen_proxy)
@@ -450,12 +514,14 @@ def _save_completed_login(payload: LoginCompleteIn, res: dict, cookies: str) -> 
     ciphertext = HUB.secrets.encrypt(cookies, f"acct:{aid}".encode("utf-8"))
     enc_proxy = HUB.secrets.encrypt(norm_proxy, f"acct-proxy:{aid}".encode("utf-8")) if norm_proxy else None
     sso_jar_list = res.get("sso_jar") if isinstance(res.get("sso_jar"), list) else []
+    raw_name = payload.name.strip()[:48]
     with db.get_db() as conn:
+        final_name = _next_unique_agent_name(conn, raw_name) if (not raw_name or raw_name.lower() == "muse") else raw_name
         try:
             aid = db.upsert_account(
                 conn,
                 account_id=aid,
-                name=payload.name,
+                name=final_name,
                 ciphertext=ciphertext,
                 desk_role=payload.desk_role,
                 role_prompt=payload.role_prompt,
@@ -475,12 +541,12 @@ def _save_completed_login(payload: LoginCompleteIn, res: dict, cookies: str) -> 
 
 @app.post("/api/muse/login/complete")
 async def muse_login_complete(payload: LoginCompleteIn) -> dict:
-    with db.get_db() as conn:
-        dup = conn.execute(
-            "SELECT 1 FROM accounts WHERE name = ?", (payload.name.strip()[:48],)
-        ).fetchone()
-    if dup:
-        raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai. Ganti nama lalu klik Selesaikan lagi (tanpa ulang OTP).")
+    raw_name = payload.name.strip()[:48]
+    if raw_name and raw_name.lower() != "muse":
+        with db.get_db() as conn:
+            dup = conn.execute("SELECT 1 FROM accounts WHERE name = ?", (raw_name,)).fetchone()
+        if dup:
+            raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai. Ganti nama lalu klik Selesaikan lagi (tanpa ulang OTP).")
     try:
         res = await LOGIN_MANAGER.complete(payload.session_id, payload.code)
     except BrowserLoginError as exc:
@@ -505,6 +571,14 @@ async def muse_login_complete(payload: LoginCompleteIn) -> dict:
     HUB.schedule_avatar_sync(aid)
     bus.publish("accounts.changed", {"account_id": aid})
     return {"ok": True, "needs_more": False, "id": aid}
+
+
+@app.post("/api/muse/login/resend")
+async def muse_login_resend(payload: ResendLoginIn) -> dict:
+    try:
+        return await LOGIN_MANAGER.resend_code(payload.session_id)
+    except BrowserLoginError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/muse/login/cancel")

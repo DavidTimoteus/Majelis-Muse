@@ -430,9 +430,14 @@ class MuseStudioApp {
             });
         });
 
+        document.getElementById("createInstantSlotBtn")?.addEventListener("click", () => this.createInstantAccountSlot());
         document.getElementById("saveCookieBtn").addEventListener("click", () => this.saveCookieAccount());
         document.getElementById("startLoginBtn").addEventListener("click", () => this.startMuseLogin());
         document.getElementById("completeLoginBtn").addEventListener("click", () => this.completeMuseLogin());
+        document.getElementById("resendLoginBtn")?.addEventListener("click", () => this.resendMuseLoginCode());
+        document.getElementById("eCode")?.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") { e.preventDefault(); this.completeMuseLogin(); }
+        });
         document.getElementById("saveLockBtn").addEventListener("click", () => this.saveStudioLock());
         document.getElementById("setupBtn").addEventListener("click", () => this.setupStudioPassword());
         document.getElementById("setupPwConfirm").addEventListener("keydown", (e) => { if (e.key === "Enter") this.setupStudioPassword(); });
@@ -560,7 +565,10 @@ class MuseStudioApp {
         this._lastFocus = document.activeElement;
         const st = document.getElementById("drawerStatus");
         if (st) st.textContent = "";
-        if (!acct) this.resetAgentForm();
+        if (!acct) {
+            this.resetAgentForm();
+            this.activateDrawerTab("tabInstant");
+        }
         document.getElementById("agentsBackdrop").hidden = false;
         document.getElementById("agentsDrawer").hidden = false;
         document.getElementById("closeAgentsBtn").focus();
@@ -916,7 +924,73 @@ class MuseStudioApp {
         }
     }
 
+    async createInstantAccountSlot() {
+        const btn = document.getElementById("createInstantSlotBtn");
+        if (btn) { btn.disabled = true; btn.textContent = "Membuat slot…"; }
+        const emailVal = (document.getElementById("iEmail")?.value || "").trim();
+        try {
+            const r = await this.api("/api/accounts/slot", {
+                method: "POST",
+                body: JSON.stringify({
+                    name: (document.getElementById("iName")?.value || "").trim(),
+                    linked_email: emailVal,
+                    desk_role: (document.getElementById("iDeskRole")?.value || "").trim() || "Agen Muse",
+                    avatar_style: this.selectedMascot,
+                    proxy_url: (document.getElementById("iProxy")?.value || "").trim(),
+                }),
+            });
+            ["iName", "iEmail", "iDeskRole", "iProxy"].forEach((id) => {
+                const el = document.getElementById(id);
+                if (el) el.value = "";
+            });
+            await Promise.all([this.loadAccounts(), this.loadRooms()]);
+            if (window.majelisDesktop?.isDesktop) {
+                localStorage.setItem("majelis.nativeMode", "1");
+                this.closeDrawer();
+                this.switchView?.("chat");
+                await this.selectRoom(r.room_id);
+                this.toast?.(`Slot ${r.name} siap — silakan login di layar muse.ai!`);
+            } else {
+                const eEmail = document.getElementById("eEmail");
+                const eName = document.getElementById("eName");
+                if (eEmail && emailVal) eEmail.value = emailVal;
+                if (eName) eName.value = r.name;
+                this.api("/api/desktop/launch", { method: "POST" }).catch(() => {});
+                this.closeDrawer();
+                this.switchView?.("chat");
+                await this.selectRoom(r.room_id);
+                this.toast?.(`Slot ${r.name} dibuat — jendela Desktop dibuka untuk login langsung.`);
+            }
+        } catch (err) {
+            this.setDrawerStatus(`Gagal: ${err.message}`, true);
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = "Buat Slot & Buka Login muse.ai"; }
+        }
+    }
+
+    async resendMuseLoginCode() {
+        if (!this.loginSessionId) return;
+        const btn = document.getElementById("resendLoginBtn");
+        if (btn) btn.disabled = true;
+        try {
+            const r = await this.api("/api/muse/login/resend", {
+                method: "POST",
+                body: JSON.stringify({ session_id: this.loginSessionId }),
+            });
+            const codeIn = document.getElementById("eCode");
+            if (codeIn) { codeIn.value = ""; codeIn.focus(); }
+            this.setDrawerStatus(r.message || "Kode baru dikirim ke email.");
+        } catch (err) {
+            this.setDrawerStatus(`Gagal: ${err.message}`, true);
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
     async startMuseLogin() {
+        const btn = document.getElementById("startLoginBtn");
+        if (btn?.disabled) return;
+        if (btn) { btn.disabled = true; btn.textContent = "Mengirim…"; }
         this.setDrawerStatus("Menghubungi halaman login muse.ai…");
         try {
             const r = await this.api("/api/muse/login/start", {
@@ -933,12 +1007,18 @@ class MuseStudioApp {
                 ? "Kode 6 Digit Authenticator App (2FA)"
                 : (r.stage === "password" ? "Password Akun muse.ai" : "Kode Verifikasi 6 Digit");
             this.setDrawerStatus(r.stage === "password" ? "Masukkan password muse.ai kamu." : "Kode verifikasi siap! Cek email lalu masukkan di bawah.");
+            document.getElementById("eCode")?.focus();
         } catch (err) {
             this.setDrawerStatus(`Gagal: ${err.message}`, true);
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = "Kirim Kode"; }
         }
     }
 
     async completeMuseLogin() {
+        const btn = document.getElementById("completeLoginBtn");
+        if (btn?.disabled) return;
+        if (btn) { btn.disabled = true; btn.textContent = "Memverifikasi…"; }
         this.setDrawerStatus("Memverifikasi kode dengan muse.ai…");
         try {
             const r = await this.api("/api/muse/login/complete", {
@@ -946,7 +1026,7 @@ class MuseStudioApp {
                 body: JSON.stringify({
                     session_id: this.loginSessionId,
                     code: document.getElementById("eCode").value.trim(),
-                    name: document.getElementById("eName").value.trim() || "Muse",
+                    name: document.getElementById("eName").value.trim(),
                     desk_role: document.getElementById("eDeskRole").value.trim() || "Agen Muse",
                     avatar_style: this.selectedMascot,
                     proxy_url: (document.getElementById("eProxy")?.value || "").trim(),
@@ -966,9 +1046,11 @@ class MuseStudioApp {
             document.getElementById("eCode").value = "";
             this.loginSessionId = null;
             this.setDrawerStatus("Login muse.ai berhasil! Agen siap dipakai di studio.");
-            await this.loadAccounts();
+            await Promise.all([this.loadAccounts(), this.loadRooms()]);
         } catch (err) {
             this.setDrawerStatus(`Gagal: ${err.message}`, true);
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = "Selesaikan"; }
         }
     }
 

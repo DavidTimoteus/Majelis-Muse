@@ -147,14 +147,16 @@ function bindPartitionLocaleHeader(ses, partition, acceptLanguage) {
 function bindCookieAutoSync(ses, partition, accountId) {
     if (cookieWatchersBound.has(partition)) return;
     cookieWatchersBound.add(partition);
-    ses.cookies.on("changed", (_ev, cookie) => {
+    ses.cookies.on("changed", (_ev, cookie, _cause, removed) => {
         if (!cookie || !isAllowedSsoDomain(cookie.domain)) return;
         const prev = cookieSyncTimers.get(partition);
         if (prev) clearTimeout(prev);
+        const fastLogin = cookie.name === "hatch_sess" && !removed && cookie.value && cookie.value.toLowerCase() !== "deleted";
+        const delayMs = fastLogin ? 400 : 3000;
         const timer = setTimeout(() => {
             cookieSyncTimers.delete(partition);
             syncCookiesFromPartition(accountId).catch(() => {});
-        }, 3500);
+        }, delayMs);
         cookieSyncTimers.set(partition, timer);
     });
 }
@@ -227,6 +229,7 @@ async function applyAccountPartition(accountId, forceReload = false) {
         region: payload.region || "",
         timezone: payload.timezone || "",
         accept_language: payload.accept_language || "",
+        linked_email: payload.linked_email || "",
     });
     const existing = forceReload ? [] : await collectPartitionSsoCookies(ses);
     const hasFreshMuse = existing.some((c) => c.name === "hatch_sess" && String(c.domain || "").includes("muse.ai"));
@@ -273,19 +276,29 @@ function createWindow() {
     });
 }
 
-function lookupTimezoneForSession(ses) {
+function lookupMetaForSession(ses) {
     for (const [partition, meta] of partitionMeta.entries()) {
-        if (meta && meta.timezone && session.fromPartition(partition) === ses) {
-            return meta.timezone;
+        if (meta && session.fromPartition(partition) === ses) {
+            return meta;
         }
     }
-    return "";
+    return {};
+}
+
+function injectEmailAutofill(contents) {
+    const email = String(lookupMetaForSession(contents.session).linked_email || "").trim();
+    if (!email) return;
+    const url = String(contents.getURL() || "");
+    if (!/^https:\/\/(auth\.)?muse\.ai\b/i.test(url)) return;
+    const encoded = JSON.stringify(email);
+    const script = `(function(){var v=${encoded};var tries=0;function f(){tries++;var els=document.querySelectorAll('input[type="email"],input[autocomplete*="username" i],input[placeholder*="email" i]');for(var i=0;i<els.length;i++){var e=els[i];if(e.value)continue;var s=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value');if(s&&s.set)s.set.call(e,v);else e.value=v;e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}if(tries<12)setTimeout(f,350);}f();})();`;
+    contents.executeJavaScript(script).catch(() => {});
 }
 
 function applyWebviewTimezone(contents) {
     if (!contents || contents.getType() !== "webview") return;
     const apply = () => {
-        const tz = lookupTimezoneForSession(contents.session);
+        const tz = lookupMetaForSession(contents.session).timezone || "";
         if (!tz) return;
         try {
             if (!contents.debugger.isAttached()) contents.debugger.attach("1.3");
@@ -296,6 +309,7 @@ function applyWebviewTimezone(contents) {
     };
     contents.once("did-start-loading", apply);
     contents.on("did-navigate", apply);
+    contents.on("did-finish-load", () => injectEmailAutofill(contents));
 }
 
 app.on("web-contents-created", (_event, contents) => {

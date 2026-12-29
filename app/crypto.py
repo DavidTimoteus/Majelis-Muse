@@ -112,7 +112,7 @@ class SecretStore:
         return plain
 
     def decrypt(self, value: bytes, associated_data: bytes) -> str:
-        if len(value) < 29:
+        if len(value) < 28:
             raise ValueError("Encrypted provider credential is invalid.")
         try:
             return AESGCM(self._get_key()).decrypt(value[:12], value[12:], associated_data).decode("utf-8")

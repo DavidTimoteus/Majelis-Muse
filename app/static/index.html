@@ -673,11 +673,25 @@
         <div id="mascotPicker" class="mascot-picker"></div>
 
         <div class="tab-strip">
-            <button type="button" class="tab-pill active" data-tab="tabCookie">Tempel Cookie / Edit</button>
-            <button type="button" class="tab-pill" data-tab="tabEmail">Auto-Login Email / OTP</button>
+            <button type="button" class="tab-pill active" data-tab="tabInstant">Login Langsung (0d)</button>
+            <button type="button" class="tab-pill" data-tab="tabEmail">Auto-Login OTP</button>
+            <button type="button" class="tab-pill" data-tab="tabCookie">Tempel Cookie / Edit</button>
         </div>
 
-        <div id="tabCookie" class="tab-pane active">
+        <div id="tabInstant" class="tab-pane active">
+            <p class="muted">Buat slot terisolasi instan seperti Muse Deck, lalu langsung buka layar login <code>muse.ai</code> (cookie otomatis tersimpan &amp; aktif begitu masuk).</p>
+            <label for="iName">Nama Agen (opsional — kosongkan = otomatis Muse 1, Muse 2…)</label>
+            <input id="iName" type="text" placeholder="Otomatis jika dikosongkan" maxlength="48">
+            <label for="iEmail">Email Auto-Fill di muse.ai (opsional)</label>
+            <input id="iEmail" type="email" placeholder="nama@email.com (otomatis terisi di layar login)" maxlength="160">
+            <label for="iDeskRole">Jabatan di Workspace</label>
+            <input id="iDeskRole" type="text" placeholder="Agen Muse" maxlength="48">
+            <label for="iProxy">Proxy Khusus Akun (opsional, 1 akun 1 IP)</label>
+            <input id="iProxy" type="text" placeholder="socks5://user:pass@host:port atau kosongkan">
+            <button id="createInstantSlotBtn" class="btn primary block" type="button">Buat Slot &amp; Buka Login muse.ai</button>
+        </div>
+
+        <div id="tabCookie" class="tab-pane">
             <label for="cName">Nama Agen (dipakai untuk @tag)</label>
             <input id="cName" type="text" placeholder="Mis. Muse-Riset / Muse-Kreatif" maxlength="48">
             <label for="cEmail">Email Tertaut muse.ai (opsional)</label>
@@ -722,6 +736,7 @@
                 <div class="row-gap">
                     <input id="eCode" type="text" placeholder="Masukkan kode dari email">
                     <button id="completeLoginBtn" class="btn primary" type="button">Selesaikan</button>
+                    <button id="resendLoginBtn" class="btn soft sm" type="button">Kirim Ulang Kode</button>
                 </div>
             </div>
         </div>

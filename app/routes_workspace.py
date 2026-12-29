@@ -809,15 +809,40 @@ class DesktopCookieSyncedIn(BaseModel):
     account_id: str = Field(min_length=1, max_length=64)
 
 
+async def _verify_synced_desktop_account(hub, aid: str) -> None:
+    try:
+        with db.get_db() as conn:
+            acct = db.get_account(conn, aid)
+        if not acct:
+            return
+        client = hub._get_client(acct)
+        if not getattr(client, "cookies", ""):
+            return
+        ok, detail, vm_id = await client.test()
+        if ok:
+            with db.get_db() as conn:
+                db.set_account_status(conn, aid, "online", error="", vm_id=vm_id or None)
+            hub.schedule_avatar_sync(aid)
+        else:
+            with db.get_db() as conn:
+                db.set_account_status(conn, aid, "error", error=detail[:240])
+        bus.publish("accounts.changed", {"account_id": aid})
+    except Exception:
+        pass
+
+
 @router.post("/api/desktop/cookie-synced")
 async def notify_desktop_cookie_synced(payload: DesktopCookieSyncedIn) -> dict:
-    """Refresh in-memory client after Electron syncs rotated muse.ai cookies back to SQLite."""
+    """Refresh in-memory client and verify account online after Electron syncs muse.ai cookies."""
+    import asyncio as _asyncio
+
     assert _hub_getter is not None
     hub = _hub_getter()
     aid = payload.account_id.strip()
     await hub.drop_client(aid)
     hub.invalidate_session_cache(aid)
     bus.publish("accounts.changed", {"account_id": aid})
+    _asyncio.create_task(_verify_synced_desktop_account(hub, aid))
     return {"ok": True, "account_id": aid}
 
 
@@ -1268,7 +1293,7 @@ def dev_info() -> dict:
                     "SELECT COUNT(*) FROM " + table).fetchone()[0])  # noqa: S608 fixed list
             except Exception:
                 counts[table] = None
-    return {"version": "10.2.2", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
+    return {"version": "10.2.3", "sw_cache": _read_sw_cache_name(), "gateway_routes": sorted(ROUTES),
             "direct_features": {k: list(v) for k, v in DIRECT_FEATURES.items()},
             "tables": counts}
 
@@ -2277,7 +2302,7 @@ async def check_github_updates() -> dict:
     """Check public GitHub Releases/commits for DavidTimoteus/Majelis-Muse (zero token required)."""
     import asyncio as _asyncio
 
-    current = "10.2.2"
+    current = "10.2.3"
     try:
         return await _asyncio.wait_for(_asyncio.to_thread(_fetch_github_latest, current), timeout=12.0)
     except Exception as exc:

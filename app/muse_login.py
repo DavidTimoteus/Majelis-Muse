@@ -78,6 +78,8 @@ PASSWORD_SELECTORS: tuple[str, ...] = ('input[type="password"]',)
 BOX_SELECTOR = 'input[inputmode="numeric"], input[aria-label*="digit" i], input[maxlength="1"]'
 
 SUBMIT_SELECTORS: tuple[str, ...] = (
+    'button:has-text("Next")',
+    'button:has-text("Berikutnya")',
     'button:has-text("Continue")',
     'button:has-text("Verify")',
     'button:has-text("Confirm")',
@@ -88,6 +90,24 @@ SUBMIT_SELECTORS: tuple[str, ...] = (
     'button:has-text("Verifikasi")',
     'button:has-text("Masuk")',
     'button[type="submit"]',
+)
+
+RESEND_SELECTORS: tuple[str, ...] = (
+    'button:has-text("Resend code")',
+    'a:has-text("Resend code")',
+    'button:has-text("Kirim ulang")',
+    'text="Resend code"',
+)
+
+INVALID_CODE_MARKERS: tuple[str, ...] = (
+    "incorrect or has expired",
+    "code is incorrect",
+    "code has expired",
+    "invalid code",
+    "wrong code",
+    "kode salah",
+    "kode tidak valid",
+    "kedaluwarsa",
 )
 
 TOTP_KEYWORDS: tuple[str, ...] = (
@@ -160,7 +180,7 @@ async def _wait_visible(page: Any, selectors: Sequence[str], timeout_ms: int) ->
                 continue
         if time.monotonic() >= deadline:
             return None
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.10)
 
 
 async def _click_any(page: Any, selectors: Sequence[str], timeout_ms: int) -> bool:
@@ -177,32 +197,36 @@ async def _click_any(page: Any, selectors: Sequence[str], timeout_ms: int) -> bo
 async def _fill_stable(page: Any, selector: str, value: str) -> bool:
     loc = page.locator(selector).first
     try:
-        await loc.click(timeout=8_000)
+        await loc.click(timeout=5_000)
+        await loc.fill(value, timeout=5_000)
+        if await loc.input_value(timeout=1_500) == value:
+            return True
+    except Exception:
+        pass
+    try:
+        await loc.fill("")
+        await loc.press_sequentially(value, delay=12, timeout=10_000)
+        return (await loc.input_value(timeout=1_500)) == value
     except Exception:
         return False
-    for attempt in range(2):
-        try:
-            await loc.fill("")
-            await loc.press_sequentially(value, delay=35, timeout=12_000)
-        except Exception:
-            try:
-                await loc.fill(value)
-            except Exception:
-                return False
-        try:
-            current = await loc.input_value(timeout=2_000)
-        except Exception:
-            return True
-        if current == value:
-            return True
-        if attempt == 0:
-            await asyncio.sleep(0.5)
-            await loc.click(timeout=8_000)
-    return False
+
+
+def _has_invalid_code_text(hint: str) -> bool:
+    low = (hint or "").lower()
+    return any(m in low for m in INVALID_CODE_MARKERS)
+
+
+async def _ensure_remember_device(page: Any) -> None:
+    try:
+        cb = page.locator('input[type="checkbox"]').first
+        if await cb.count() and await cb.is_visible() and not await cb.is_checked():
+            await cb.check(timeout=1_500)
+    except Exception:
+        pass
 
 
 async def _fill_code(page: Any, code: str) -> bool:
-    """Fill 6-digit OTP/TOTP via real keyboard events so React controlled inputs fire onChange."""
+    """Fill 6-digit OTP/TOTP cleanly (clearing stale React boxes) at high speed."""
     clean = "".join(code.split())
     try:
         boxes = page.locator(BOX_SELECTOR)
@@ -210,19 +234,24 @@ async def _fill_code(page: Any, code: str) -> bool:
         if count >= len(clean) and count >= 4:
             for idx, ch in enumerate(clean):
                 box = boxes.nth(idx)
-                await box.click(timeout=5_000)
-                await box.fill("")
-                await box.press_sequentially(ch, delay=30, timeout=5_000)
-            await boxes.nth(len(clean) - 1).press("Enter")
+                await box.click(timeout=3_000)
+                await box.press("Control+a")
+                await box.press("Backspace")
+                await box.press_sequentially(ch, delay=10, timeout=3_000)
+            await _ensure_remember_device(page)
+            if not await _click_any(page, SUBMIT_SELECTORS, 600):
+                await boxes.nth(len(clean) - 1).press("Enter")
             return True
     except Exception:
         pass
-    sel = await _wait_visible(page, CODE_SELECTORS, 5_000)
+    sel = await _wait_visible(page, CODE_SELECTORS, 4_000)
     if sel and await _fill_stable(page, sel, clean):
-        try:
-            await page.locator(sel).first.press("Enter")
-        except Exception:
-            pass
+        await _ensure_remember_device(page)
+        if not await _click_any(page, SUBMIT_SELECTORS, 600):
+            try:
+                await page.locator(sel).first.press("Enter")
+            except Exception:
+                pass
         return True
     return False
 
@@ -246,6 +275,9 @@ class BrowserLoginManager:
         self._sessions: dict[str, _LoginSession] = {}
         self._completed_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._sweeper: asyncio.Task | None = None
+        self._shared_pw: Any = None
+        self._shared_browser: Any = None
+        self._shared_lock = asyncio.Lock()
 
     def start_sweeper(self) -> None:
         if self._sweeper is None or self._sweeper.done():
@@ -295,25 +327,45 @@ class BrowserLoginManager:
                 continue
         raise BrowserLoginError("Tidak ada browser Edge/Chrome/Chromium headless yang tersedia.")
 
+    async def _get_shared_browser(self) -> Any:
+        from playwright.async_api import async_playwright
+
+        async with self._shared_lock:
+            if self._shared_browser is not None and self._shared_browser.is_connected():
+                return self._shared_browser
+            if self._shared_pw is None:
+                self._shared_pw = await async_playwright().start()
+            self._shared_browser = await self._launch_browser(self._shared_pw, proxy=None)
+            return self._shared_browser
+
     async def _prepare_context(
         self, sess: _LoginSession, norm_proxy: str, region: str
     ) -> None:
         from playwright.async_api import async_playwright
 
-        proxy_cfg, needs_bridge = parse_playwright_proxy(norm_proxy)
-        if needs_bridge:
-            sess.bridge = Socks5AuthBridge(norm_proxy)
-            proxy_cfg = {"server": await sess.bridge.start()}
-        sess.pw = await async_playwright().start()
-        sess.browser = await self._launch_browser(sess.pw, proxy=proxy_cfg)
         ctx_kw: dict[str, Any] = {"viewport": {"width": 1280, "height": 800}}
         if norm_proxy:
+            proxy_cfg, needs_bridge = parse_playwright_proxy(norm_proxy)
+            if needs_bridge:
+                sess.bridge = Socks5AuthBridge(norm_proxy)
+                proxy_cfg = {"server": await sess.bridge.start()}
+            sess.pw = await async_playwright().start()
+            sess.browser = await self._launch_browser(sess.pw, proxy=proxy_cfg)
             tz, loc = region_to_browser_profile(region or "US")
             ctx_kw.update(timezone_id=tz, locale=loc)
-        sess.context = await sess.browser.new_context(**ctx_kw)
+            sess.context = await sess.browser.new_context(**ctx_kw)
+        else:
+            browser = await self._get_shared_browser()
+            sess.context = await browser.new_context(**ctx_kw)
+        await sess.context.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ("image", "media", "font")
+            else route.continue_(),
+        )
 
     async def _advance_to_code_step(self, page: Any, identifier: str) -> str:
-        field_sel = await _wait_visible(page, IDENTIFIER_SELECTORS, 25_000)
+        field_sel = await _wait_visible(page, IDENTIFIER_SELECTORS, 18_000)
         if not field_sel:
             hint = await _page_hint(page)
             reg_err = detect_region_lock_text(hint)
@@ -322,18 +374,20 @@ class BrowserLoginManager:
             raise BrowserLoginError(f"Kolom login muse.ai tidak muncul ({hint[:90] or 'timeout'}). Gunakan tab Tempel Cookie.")
         if not await _fill_stable(page, field_sel, identifier):
             raise BrowserLoginError("Gagal mengisi email di halaman muse.ai.")
-        if not await _click_any(page, CONTINUE_SELECTORS, 10_000):
+        if not await _click_any(page, CONTINUE_SELECTORS, 2_500):
             await page.locator(field_sel).first.press("Enter")
 
-        step = await _detect_step(page, 4_000)
-        if step is None:
-            await _click_any(page, CONTINUE_SELECTORS, 3_000)
-            wait_ms = 15_000 if await _click_any(page, CODE_CHOICE_SELECTORS, 3_000) else 20_000
-            step = await _detect_step(page, wait_ms)
-        if step is None:
-            hint = await _page_hint(page)
-            raise BrowserLoginError(f"muse.ai belum pindah ke layar kode ({hint[:100]}). Coba ulangi atau pakai Tempel Cookie.")
-        return step
+        deadline = time.monotonic() + 15.0
+        clicked_choice = False
+        while time.monotonic() < deadline:
+            step = await _detect_step(page, 0)
+            if step is not None:
+                return step
+            if not clicked_choice and await _click_any(page, CODE_CHOICE_SELECTORS, 0):
+                clicked_choice = True
+            await asyncio.sleep(0.12)
+        hint = await _page_hint(page)
+        raise BrowserLoginError(f"muse.ai belum pindah ke layar kode ({hint[:100]}). Coba ulangi atau pakai Tempel Cookie.")
 
     async def start(self, email: str, *, proxy_url: str = "", region: str = "") -> dict[str, Any]:
         identifier = email.strip()
@@ -354,12 +408,7 @@ class BrowserLoginManager:
             await self._prepare_context(sess, norm_proxy, region)
             await sess.context.add_init_script(WEBDRIVER_INIT)
             sess.page = await sess.context.new_page()
-            await sess.page.goto(LOGIN_URL, wait_until="load", timeout=45_000)
-            try:
-                await sess.page.wait_for_load_state("networkidle", timeout=5_000)
-            except Exception:
-                log.debug('suppressed exception', exc_info=True)
-            await asyncio.sleep(0.6)
+            await sess.page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=25_000)
             step = await self._advance_to_code_step(sess.page, identifier)
             sess.stage = step
             self._sessions[sid] = sess
@@ -379,36 +428,57 @@ class BrowserLoginManager:
             and await _fill_stable(sess.page, PASSWORD_SELECTORS[0], secret)
         )
 
+    async def _check_login_page_state(self, sess: _LoginSession, session_id: str) -> dict[str, Any] | None:
+        hint = await _page_hint(sess.page)
+        if _has_invalid_code_text(hint):
+            raise BrowserLoginError(
+                "Kode OTP salah atau sudah kedaluwarsa. Klik 'Kirim Ulang Kode' atau masukkan kode terbaru."
+            )
+        has_pw = bool(await _wait_visible(sess.page, PASSWORD_SELECTORS, 80))
+        next_step = detect_secondary_stage(hint, sess.stage, has_password_input=has_pw)
+        if next_step is not None:
+            next_stage, prompt = next_step
+            sess.stage = next_stage
+            sess.created_at = time.monotonic()
+            log.info("muse login transitioned to secondary stage=%s sid=%s", next_stage, session_id)
+            return {"done": False, "stage": next_stage, "session_id": session_id, "prompt": prompt}
+        return None
+
     async def _wait_for_session_or_next_step(self, sess: _LoginSession, session_id: str) -> dict[str, Any] | None:
         nudged = False
+        last_hint_at = 0.0
         start_wait = time.monotonic()
-        deadline = start_wait + 45.0
+        deadline = start_wait + 25.0
         while time.monotonic() < deadline:
             jar = extract_sso_cookie_jar(await sess.context.cookies())
             raw = extract_muse_header_from_jar(jar)
             if "hatch_sess=" in raw:
-                used_proxy = sess.proxy_url
-                used_email = sess.email
-                done_payload = {"done": True, "cookies": raw, "sso_jar": jar, "proxy_url": used_proxy, "email": used_email}
+                done_payload = {"done": True, "cookies": raw, "sso_jar": jar, "proxy_url": sess.proxy_url, "email": sess.email}
                 self._completed_cache[session_id] = (time.monotonic(), dict(done_payload))
                 await self.cancel(session_id)
                 return done_payload
-            elapsed = time.monotonic() - start_wait
-            if elapsed >= 2.5:
-                hint = await _page_hint(sess.page)
-                has_pw = bool(await _wait_visible(sess.page, PASSWORD_SELECTORS, 100))
-                next_step = detect_secondary_stage(hint, sess.stage, has_password_input=has_pw)
-                if next_step is not None:
-                    next_stage, prompt = next_step
-                    sess.stage = next_stage
-                    sess.created_at = time.monotonic()
-                    log.info("muse login transitioned to secondary stage=%s sid=%s", next_stage, session_id)
-                    return {"done": False, "stage": next_stage, "session_id": session_id, "prompt": prompt}
-            if not nudged and elapsed > 8.0:
+            now = time.monotonic()
+            elapsed = now - start_wait
+            if elapsed >= 0.6 and (now - last_hint_at) >= 0.5:
+                last_hint_at = now
+                nxt = await self._check_login_page_state(sess, session_id)
+                if nxt is not None:
+                    return nxt
+            if not nudged and elapsed > 3.5:
                 nudged = True
-                await _click_any(sess.page, SUBMIT_SELECTORS, 1_500)
-            await asyncio.sleep(0.5)
+                await _click_any(sess.page, SUBMIT_SELECTORS, 800)
+            await asyncio.sleep(0.15)
         return None
+
+    async def resend_code(self, session_id: str) -> dict[str, Any]:
+        sess = self._sessions.get(session_id)
+        if not sess:
+            raise BrowserLoginError("Sesi login sudah kedaluwarsa. Klik Kirim Kode lagi.")
+        clicked = await _click_any(sess.page, RESEND_SELECTORS, 3_000)
+        if not clicked:
+            raise BrowserLoginError("Tombol kirim ulang kode belum tersedia di muse.ai.")
+        sess.created_at = time.monotonic()
+        return {"ok": True, "session_id": session_id, "message": "Kode OTP baru sudah dikirim ke email."}
 
     async def complete(self, session_id: str, code_or_password: str) -> dict[str, Any]:
         """Submit OTP, password, or 2FA TOTP code (reuses cached cookies on rename retry)."""
@@ -466,6 +536,14 @@ class BrowserLoginManager:
             self._sweeper.cancel()
         for sid in list(self._sessions.keys()):
             await self.cancel(sid)
+        for obj, method in ((self._shared_browser, "close"), (self._shared_pw, "stop")):
+            if obj is not None:
+                try:
+                    await getattr(obj, method)()
+                except Exception:
+                    pass
+        self._shared_browser = None
+        self._shared_pw = None
 
 
 async def _poll_profile_cookies(ctx: Any, timeout_seconds: float) -> tuple[str, list[dict[str, Any]]] | None:

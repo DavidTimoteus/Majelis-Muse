@@ -185,7 +185,12 @@ def export_account_session(account_id: str, *, data_dir: Path | None = None) -> 
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         has_jar = _has_col(conn, "accounts", "encrypted_sso_jar")
-        sel = "id, name, encrypted_secret, encrypted_proxy, proxy_url" + (", encrypted_sso_jar" if has_jar else "")
+        has_email = _has_col(conn, "accounts", "linked_email")
+        sel = "id, name, encrypted_secret, encrypted_proxy, proxy_url"
+        if has_jar:
+            sel += ", encrypted_sso_jar"
+        if has_email:
+            sel += ", linked_email"
         row = conn.execute(f"SELECT {sel} FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if not row:
             raise KeyError(f"Akun tidak ditemukan: {account_id}")
@@ -201,8 +206,9 @@ def export_account_session(account_id: str, *, data_dir: Path | None = None) -> 
         "ok": True,
         "id": str(row["id"]),
         "name": str(row["name"]),
+        "linked_email": str(row["linked_email"] or "") if has_email else "",
         "url": "https://muse.ai/",
-        "cookies": parse_cookie_items(raw_secret, sso_jar=sso_jar),
+        "cookies": parse_cookie_items(raw_secret, sso_jar=sso_jar) if (raw_secret.strip() or sso_jar) else [],
         "proxy": normalize_electron_proxy(raw_proxy),
         **profile,
     }
@@ -268,7 +274,10 @@ def import_account_cookies(
         if not row:
             raise KeyError(f"Akun tidak ditemukan: {account_id}")
         existing = secrets.decrypt(bytes(row["encrypted_secret"]), f"acct:{account_id}".encode("utf-8"))
-        merged, changed = merge_cookie_updates(existing, updates)
+        if existing.strip():
+            merged, changed = merge_cookie_updates(existing, updates)
+        else:
+            merged, changed = ("; ".join(updates), bool(updates))
         jar_changed = _persist_sso_jar_if_changed(conn, secrets, account_id, row["encrypted_sso_jar"], sso_items) if has_jar else False
         if changed:
             ct = secrets.encrypt(merged, f"acct:{account_id}".encode("utf-8"))

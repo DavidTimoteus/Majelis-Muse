@@ -203,10 +203,10 @@ class TestV102GeminiConnectorAndUsage(unittest.IsolatedAsyncioTestCase):
     def test_v102_static_assets_and_zero_innerhtml(self) -> None:
         root = Path(__file__).parent.parent
         pkg = json.loads((root / "desktop" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(pkg["version"], "10.2.2")
+        self.assertEqual(pkg["version"], "10.2.3")
         static = root / "app" / "static"
         sw = (static / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("majelis-shell-v57", sw)
+        self.assertIn("majelis-shell-v58", sw)
         self.assertIn("/static/gemini_ui.js", sw)
         for js in static.glob("*.js"):
             self.assertNotIn("inner" + "HTML", js.read_text(encoding="utf-8"), f"Unsafe markup in {js.name}")
