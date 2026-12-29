@@ -69,7 +69,7 @@ export function attachDirectSessions(Cls) {
     proto.syncDirectSessionsVisibility = function (room) {
         const panel = document.getElementById("sessionSidebar");
         const toggleBtn = document.getElementById("toggleSessionsBtn");
-        const isDirect = Boolean(room && room.kind === "direct");
+        const isDirect = Boolean(room && room.kind === "direct" && (room.members?.[0]?.kind || "muse") === "muse");
         if (panel) {
             panel.hidden = !isDirect;
             panel.classList.remove("force-open");
@@ -84,7 +84,7 @@ export function attachDirectSessions(Cls) {
 
     proto.loadDirectSessions = async function () {
         const room = this.currentRoom();
-        if (!room || room.kind !== "direct") return;
+        if (!room || room.kind !== "direct" || (room.members?.[0]?.kind || "muse") !== "muse") return;
         const listEl = document.getElementById("sessionList");
         if (listEl && !(this._directSessions || []).length) {
             listEl.replaceChildren(this.el("p", "muted session-empty", "Memuat chat Muse…"));
@@ -158,7 +158,7 @@ export function attachDirectSessions(Cls) {
 
     proto.createSideChat = async function () {
         const room = this.currentRoom();
-        if (!room || room.kind !== "direct") return;
+        if (!room || room.kind !== "direct" || (room.members?.[0]?.kind || "muse") !== "muse") return;
         try {
             const res = await this.api(`/api/rooms/${encodeURIComponent(room.id)}/sessions`, { method: "POST" });
             if (this.currentRoomId !== room.id) return;

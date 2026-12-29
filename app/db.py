@@ -403,6 +403,63 @@ def init_db() -> None:
         _ensure_column(conn, "proxy_pool", "last_latency_ms", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "proxy_pool", "last_status", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "proxy_pool", "last_checked_at", "TEXT NOT NULL DEFAULT ''")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS gemini_connectors (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL,
+                project_label TEXT NOT NULL DEFAULT 'default',
+                tier TEXT NOT NULL DEFAULT 'free',
+                default_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+                available_models_json TEXT NOT NULL DEFAULT '[]',
+                encrypted_key BLOB NOT NULL,
+                key_hint TEXT NOT NULL DEFAULT '',
+                proxy_url TEXT NOT NULL DEFAULT '',
+                encrypted_proxy BLOB,
+                rpm_limit INTEGER NOT NULL DEFAULT 15,
+                tpm_limit INTEGER NOT NULL DEFAULT 250000,
+                rpd_limit INTEGER NOT NULL DEFAULT 500,
+                rpd_baseline INTEGER NOT NULL DEFAULT 0,
+                rpd_baseline_date_pt TEXT NOT NULL DEFAULT '',
+                as_agent INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'idle',
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                last_error_code INTEGER NOT NULL DEFAULT 0,
+                last_error_kind TEXT NOT NULL DEFAULT '',
+                cooldown_until TEXT NOT NULL DEFAULT '',
+                last_checked_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS gemini_usage_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                connector_id TEXT NOT NULL,
+                project_label TEXT NOT NULL DEFAULT 'default',
+                model TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'chat',
+                room_id TEXT NOT NULL DEFAULT '',
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                thought_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                status_code INTEGER NOT NULL DEFAULT 200,
+                ok INTEGER NOT NULL DEFAULT 1,
+                error_kind TEXT NOT NULL DEFAULT '',
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                created_at_ts REAL NOT NULL,
+                date_pt TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (connector_id) REFERENCES gemini_connectors(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_gemini_usage_conn_ts ON gemini_usage_events(connector_id, created_at_ts);
+            CREATE INDEX IF NOT EXISTS idx_gemini_usage_proj_ts ON gemini_usage_events(project_label, created_at_ts);
+            """
+        )
         db_maintenance.ensure_perf_indexes(conn)
         db_maintenance.repair_orphans(conn)
         recovered = db_maintenance.recover_stale_streaming(conn)
@@ -412,10 +469,10 @@ def init_db() -> None:
         if version < 2:
             # One-time v5 migration: drop pre-pure-muse accounts exactly once,
             # with a file backup first, never on every startup.
-            legacy = int(conn.execute("SELECT COUNT(*) FROM accounts WHERE kind != 'muse'").fetchone()[0])
+            legacy = int(conn.execute("SELECT COUNT(*) FROM accounts WHERE kind NOT IN ('muse', 'gemini')").fetchone()[0])
             if legacy and DB_FILE.exists():
                 shutil.copy2(DB_FILE, DB_FILE.with_suffix(".pre-v2.bak"))
-            conn.execute("DELETE FROM accounts WHERE kind != 'muse'")
+            conn.execute("DELETE FROM accounts WHERE kind NOT IN ('muse', 'gemini')")
             version = 2
             conn.execute("PRAGMA user_version = 2")
         if version < 3:
@@ -467,7 +524,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
              "has_redeemed_invite, avatar_videos_json, linked_email, system_session_id, "
              "latency_ms, last_error, last_checked_at, color, created_at, updated_at"
     )
-    rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind = 'muse' ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
+    rows = conn.execute(f"SELECT {cols} FROM accounts WHERE kind IN ('muse', 'gemini') ORDER BY created_at ASC").fetchall()  # noqa: S608 - cols is a fixed literal, never user input
     out = [dict(r) for r in rows]
     if not include_secret:
         for item in out:
@@ -478,7 +535,7 @@ def list_accounts(conn: sqlite3.Connection, *, include_secret: bool = False) -> 
 
 
 def get_account(conn: sqlite3.Connection, account_id: str) -> dict | None:
-    row = conn.execute("SELECT * FROM accounts WHERE id = ? AND kind = 'muse'", (account_id,)).fetchone()
+    row = conn.execute("SELECT * FROM accounts WHERE id = ? AND kind IN ('muse', 'gemini')", (account_id,)).fetchone()
     return dict(row) if row else None
 
 
@@ -488,6 +545,7 @@ def upsert_account(
     account_id: str | None,
     name: str,
     ciphertext: bytes,
+    kind: str = "muse",
     desk_role: str = "Agen Muse",
     role_prompt: str = "",
     avatar_style: str = "cat",
@@ -502,6 +560,7 @@ def upsert_account(
 ) -> str:
     aid = (account_id or f"muse-{uuid.uuid4().hex[:8]}").strip()
     now = now_iso()
+    safe_kind = kind if kind in ("muse", "gemini") else "muse"
     count = int(conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
     chosen_color = color or AVATAR_COLORS[count % len(AVATAR_COLORS)]
     chosen_avatar = avatar_style if avatar_style in AVATAR_STYLES else AVATAR_STYLES[count % len(AVATAR_STYLES)]
@@ -513,9 +572,10 @@ def upsert_account(
         INSERT INTO accounts
             (id, name, kind, desk_role, role_prompt, avatar_style, vm_id, proxy_url, encrypted_proxy,
              enabled, encrypted_secret, hint, status, color, linked_email, created_at, updated_at)
-        VALUES (?, ?, 'muse', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
+            kind = excluded.kind,
             desk_role = excluded.desk_role,
             role_prompt = excluded.role_prompt,
             avatar_style = excluded.avatar_style,
@@ -530,7 +590,7 @@ def upsert_account(
             updated_at = excluded.updated_at
         """,
         (
-            aid, name.strip()[:48], (desk_role or "Agen Muse").strip()[:48],
+            aid, name.strip()[:48], safe_kind, (desk_role or "Agen Muse").strip()[:48],
             role_prompt.strip()[:3000], chosen_avatar, vm_id.strip()[:120],
             stored_proxy[:300], encrypted_proxy, int(bool(enabled)), ciphertext, hint[:120],
             status[:40], chosen_color, clean_email, now, now, int(keep_email),
@@ -574,7 +634,7 @@ def set_account_status(
 def set_account_enabled(conn: sqlite3.Connection, account_id: str, enabled: bool) -> bool:
     """Toggle awake (1) vs sleeping RAM-saver (0) without clearing cookies or roles."""
     cur = conn.execute(
-        "UPDATE accounts SET enabled = ?, updated_at = ? WHERE id = ? AND kind = 'muse'",
+        "UPDATE accounts SET enabled = ?, updated_at = ? WHERE id = ? AND kind IN ('muse', 'gemini')",
         (1 if enabled else 0, now_iso(), account_id),
     )
     return cur.rowcount > 0
@@ -620,7 +680,7 @@ def list_rooms(conn: sqlite3.Connection) -> list[dict]:
                a.vm_id, a.proxy_url, a.enabled, a.status, a.org_role, a.auto_allow, a.avatar_image, a.color,
                rm.sort_order, rm.muse_session_id, rm.room_role, rm.room_role_prompt
         FROM room_members rm JOIN accounts a ON a.id = rm.account_id
-        WHERE a.kind = 'muse' ORDER BY rm.sort_order ASC, a.name ASC
+        WHERE a.kind IN ('muse', 'gemini') ORDER BY rm.sort_order ASC, a.name ASC
         """
     ):
         d = _hydrate_room_member(row)
@@ -656,7 +716,7 @@ def get_room_members(conn: sqlite3.Connection, room_id: str) -> list[dict]:
                a.vm_id, a.proxy_url, a.enabled, a.status, a.org_role, a.auto_allow, a.avatar_image,
                a.color, rm.sort_order, rm.muse_session_id, rm.room_role, rm.room_role_prompt
         FROM room_members rm JOIN accounts a ON a.id = rm.account_id
-        WHERE rm.room_id = ? AND a.kind = 'muse' ORDER BY rm.sort_order ASC, a.name ASC
+        WHERE rm.room_id = ? AND a.kind IN ('muse', 'gemini') ORDER BY rm.sort_order ASC, a.name ASC
         """,
         (room_id,),
     ).fetchall()
@@ -1297,8 +1357,8 @@ def _select_best_quota_snap(conn, account_id: str) -> tuple[dict | None, dict | 
 def usage_summary(conn) -> list[dict]:
     """Per-account estimated tokens: today / 7d / 30d / total + replies."""
     accounts = conn.execute(
-        "SELECT id, name, status, linked_email, referral_code, referral_uses_left, referral_reward, referral_updated_at "
-        "FROM accounts WHERE kind = 'muse' ORDER BY name"
+        "SELECT id, name, kind, status, linked_email, referral_code, referral_uses_left, referral_reward, referral_updated_at "
+        "FROM accounts WHERE kind IN ('muse', 'gemini') ORDER BY name"
     ).fetchall()
     out = []
     for acct in accounts:
@@ -1306,6 +1366,7 @@ def usage_summary(conn) -> list[dict]:
             "id": acct["id"],
             "account_id": acct["id"],
             "name": acct["name"],
+            "kind": acct["kind"] or "muse",
             "status": acct["status"],
             "linked_email": acct["linked_email"] or "",
             "referral_code": acct["referral_code"] or "",

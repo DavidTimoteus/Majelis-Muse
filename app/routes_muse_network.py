@@ -50,7 +50,10 @@ class ShareSpaceIn(BaseModel):
 async def get_muse_network_overview() -> dict:
     hub = _hub()
     with db.get_db() as conn:
-        accounts = [a for a in db.list_accounts(conn, include_secret=True) if a.get("enabled", 1)]
+        accounts = [
+            a for a in db.list_accounts(conn, include_secret=True)
+            if a.get("enabled", 1) and a.get("kind", "muse") == "muse"
+        ]
     sem = asyncio.Semaphore(4)
 
     async def _one(acct: dict) -> dict:

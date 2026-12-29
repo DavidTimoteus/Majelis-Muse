@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app import db, resilience
+from app import db, gemini_client, gemini_db, resilience
 
 router = APIRouter()
 _hub_getter: Callable | None = None
@@ -150,7 +150,42 @@ async def _run_pooled_chat(hub, model: str, prompt: str) -> tuple[dict, str]:
     raise HTTPException(status_code=503, detail=last_err)
 
 
-def _completion_payload(cid: str, model: str, acct_name: str, text: str, created: int) -> dict:
+def _decrypt_gemini_creds(hub, row: dict) -> tuple[str, str]:
+    api_key = hub.secrets.decrypt(bytes(row["encrypted_key"]), f"gemini-key:{row['id']}".encode("utf-8"))
+    px = hub.secrets.decrypt(bytes(row["encrypted_proxy"]), f"gemini-proxy:{row['id']}".encode("utf-8")) if row.get("encrypted_proxy") else ""
+    return api_key, px
+
+
+async def _run_gemini_v1_chat(hub, model: str, prompt: str, temperature: float | None, max_tokens: int | None) -> tuple[dict, str, dict]:
+    hint = model.split("/", 1)[1].strip() if model.startswith("gemini/") else ""
+    excluded: set[str] = set()
+    last_err = "Tidak ada konektor Gemini API aktif."
+    for _ in range(3):
+        with db.get_db() as conn:
+            row = gemini_db.pick_healthy_connector(conn, model_hint=hint, exclude_ids=excluded)
+        if not row:
+            break
+        excluded.add(row["id"])
+        api_key, px = _decrypt_gemini_creds(hub, row)
+        chosen_model = hint or str(row.get("default_model") or "gemini-2.5-flash")
+        res = await asyncio.to_thread(
+            gemini_client.stream_gemini_generate, api_key, chosen_model, [{"text": prompt}],
+            proxy_url=px, temperature=temperature, max_tokens=max_tokens,
+        )
+        gemini_client.record_and_publish_gemini_result(row, chosen_model, res, source="v1")
+        if res.get("ok"):
+            return {"name": row["label"]}, str(res.get("text") or ""), res.get("usage") or {}
+        last_err = str((res.get("error") or {}).get("message") or last_err)
+        if res.get("status_code") != 429:
+            break
+    raise HTTPException(status_code=503, detail=last_err)
+
+
+def _completion_payload(cid: str, model: str, acct_name: str, text: str, created: int, usage: dict | None = None) -> dict:
+    u = usage or {}
+    pt = int(u.get("prompt_tokens") or 0)
+    ct = int(u.get("output_tokens") or 0) + int(u.get("thought_tokens") or 0)
+    tt = int(u.get("total_tokens") or (pt + ct))
     return {
         "id": cid,
         "object": "chat.completion",
@@ -162,7 +197,7 @@ def _completion_payload(cid: str, model: str, acct_name: str, text: str, created
             "message": {"role": "assistant", "content": text},
             "finish_reason": "stop",
         }],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt},
     }
 
 
@@ -198,13 +233,18 @@ def v1_models(request: Request) -> dict:
     ]
     with db.get_db() as conn:
         for acct in db.list_accounts(conn):
-            if acct.get("enabled", 1):
+            if acct.get("enabled", 1) and acct.get("kind", "muse") == "muse":
                 models.append({
                     "id": f"muse/{acct['name']}",
                     "object": "model",
                     "created": now_ts,
                     "owned_by": "muse.ai",
                 })
+        gem_conns = [c for c in gemini_db.list_connectors(conn) if c.get("enabled")]
+        if gem_conns:
+            models.append({"id": "gemini-pool", "object": "model", "created": now_ts, "owned_by": "google-gemini"})
+            for m in sorted({c.get("default_model") for c in gem_conns if c.get("default_model")}):
+                models.append({"id": f"gemini/{m}", "object": "model", "created": now_ts, "owned_by": "google-gemini"})
     return {"object": "list", "data": models}
 
 
@@ -215,7 +255,11 @@ async def v1_chat_completions(request: Request, payload: ChatCompletionIn):
     prompt = _flatten_messages(payload.messages)
     if not prompt:
         raise HTTPException(status_code=422, detail="Pesan tidak boleh kosong.")
-    acct, text = await _run_pooled_chat(_hub_getter(), payload.model, prompt)
+    exact_usage: dict | None = None
+    if payload.model == "gemini-pool" or payload.model.startswith("gemini/"):
+        acct, text, exact_usage = await _run_gemini_v1_chat(_hub_getter(), payload.model, prompt, payload.temperature, payload.max_tokens)
+    else:
+        acct, text = await _run_pooled_chat(_hub_getter(), payload.model, prompt)
     cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
     created = int(time.time())
     if payload.stream:
@@ -224,4 +268,4 @@ async def v1_chat_completions(request: Request, payload: ChatCompletionIn):
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache"},
         )
-    return _completion_payload(cid, payload.model, acct["name"], text, created)
+    return _completion_payload(cid, payload.model, acct["name"], text, created, exact_usage)

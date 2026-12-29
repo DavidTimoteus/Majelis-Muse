@@ -1705,6 +1705,7 @@ class MuseAccountClient:
         self._session_seq: dict[str, int] = {}
         self._seen_media_by_session: dict[str, set[str]] = {}
         self._uploaded_paths: set[str] = set()
+        self._approval_lock = asyncio.Lock()
 
     def _handle_cookie_refresh(self, updated_cookies: str) -> None:
         self.cookies = updated_cookies
@@ -1829,12 +1830,25 @@ class MuseAccountClient:
         self._remember_session_progress(session_id, last_seq, new_seq, merged_refs)
         return merged_text, merged_refs, new_seq
 
-    async def test(self) -> tuple[bool, str, str]:
+    async def _fetch_session_with_wake_retry(self) -> dict[str, Any]:
         try:
-            info = await asyncio.to_thread(
+            return await asyncio.to_thread(
                 fetch_session_info, self.cookies, proxy_url=self.proxy_url,
                 on_cookie_refresh=self._handle_cookie_refresh,
             )
+        except Exception as exc:
+            if "retryable" not in str(exc).lower() or not self.vm_id:
+                raise
+            await self.wake()
+            await asyncio.sleep(2.5)
+            return await asyncio.to_thread(
+                fetch_session_info, self.cookies, proxy_url=self.proxy_url,
+                on_cookie_refresh=self._handle_cookie_refresh,
+            )
+
+    async def test(self) -> tuple[bool, str, str]:
+        try:
+            info = await self._fetch_session_with_wake_retry()
             self.vm_id = str(info.get("vm_id") or "")
             access = await asyncio.to_thread(
                 fetch_access_token, self.cookies, proxy_url=self.proxy_url,
@@ -1845,24 +1859,58 @@ class MuseAccountClient:
         except Exception as exc:
             return False, sanitize_error_text(str(exc)), self.vm_id
 
-    # Bilingual on purpose: Majelis prompts and approval summaries mix EN/ID,
-    # so an English-only denylist lets "bayar/kirim/hapus" straight through.
-    RISKY_KEYWORDS = (
+    # Smart Auto-Approve v2 (muse-deck v0.5.2 parity):
+    # - Always allow_once (never standing allow_always)
+    # - Never auto-click combined multi-item approval cards
+    # - Allow explicit read-only connector lookups while blocking write/send/money/delete actions
+    WRITE_OR_MONEY_KEYWORDS = (
         "pay", "bayar", "checkout", "order", "purchase", "beli", "subscribe",
-        "langgan", "invoice", "tagihan", "transfer", "kirim", "send", "email",
-        "message", "pesan", "publish", "upload", "share", "bagikan", "delete",
-        "hapus", "remove", "credential", "password", "secret", "webhook",
+        "langgan", "invoice", "tagihan", "transfer", "kirim", "send", "post",
+        "publish", "upload", "share", "bagikan", "delete", "hapus", "remove",
+        "credential", "password", "secret", "webhook",
     )
+    AMBIGUOUS_COMM_KEYWORDS = ("email", "message", "pesan")
+    READ_ONLY_VERBS = ("read", "baca", "list", "get", "check", "cek", "search", "cari", "inbox", "view", "lihat", "fetch")
+    RISKY_KEYWORDS = WRITE_OR_MONEY_KEYWORDS + AMBIGUOUS_COMM_KEYWORDS
 
-    def _is_safe_approval_row(self, row: Any, skip_keywords: tuple[str, ...]) -> tuple[str, str] | None:
-        if not isinstance(row, dict) or row.get("status") not in (None, "pending"):
-            return None
+    def _is_multi_item_approval(self, row: dict[str, Any]) -> bool:
+        if bool(row.get("combined")):
+            return True
+        items = row.get("items") or row.get("actions")
+        return isinstance(items, list) and len(items) > 1
+
+    def _is_read_only_comm_safe(self, row: dict[str, Any], text: str, method: str) -> bool:
+        if any(k in text for k in self.WRITE_OR_MONEY_KEYWORDS):
+            return False
+        if row.get("read_only") is True or str(row.get("access_level") or "").lower() in ("read", "read_only"):
+            return True
+        if method and method not in ("GET", "HEAD"):
+            return False
+        return any(v in text for v in self.READ_ONLY_VERBS)
+
+    def _approval_text_and_method(self, row: dict[str, Any]) -> tuple[str, str, str]:
         aid = str(row.get("approval_id") or "")
         text = " ".join(str(row.get(k) or "") for k in ("host", "path", "purpose_summary", "short_explanation", "action_description")).strip().lower()
         method = str(row.get("method") or row.get("http_method") or "").upper()
-        if not aid or not text or (method and method not in ("GET", "HEAD")) or any(k in text for k in skip_keywords):
+        return aid, text, method
+
+    def _matches_default_safety(self, row: dict[str, Any], text: str, method: str) -> bool:
+        if any(k in text for k in self.WRITE_OR_MONEY_KEYWORDS):
+            return False
+        if any(k in text for k in self.AMBIGUOUS_COMM_KEYWORDS) and not self._is_read_only_comm_safe(row, text, method):
+            return False
+        return not (method and method not in ("GET", "HEAD") and row.get("read_only") is not True)
+
+    def _is_safe_approval_row(self, row: Any, skip_keywords: tuple[str, ...]) -> tuple[str, str] | None:
+        if not isinstance(row, dict) or row.get("status") not in (None, "pending") or self._is_multi_item_approval(row):
             return None
-        return aid, text
+        aid, text, method = self._approval_text_and_method(row)
+        if not aid or not text:
+            return None
+        if skip_keywords is not self.RISKY_KEYWORDS:
+            blocked = (method and method not in ("GET", "HEAD")) or any(k in text for k in skip_keywords)
+            return None if blocked else (aid, text)
+        return (aid, text) if self._matches_default_safety(row, text, method) else None
 
     def _approval_decision_body(self, row: Any, skip_keywords: tuple[str, ...]) -> tuple[str, dict[str, Any], dict[str, str]] | None:
         safe = self._is_safe_approval_row(row, skip_keywords)
@@ -1879,23 +1927,26 @@ class MuseAccountClient:
         return aid, body, {"host": str(row.get("host") or ""), "path": str(row.get("path") or ""), "summary": text[:200], "decision": "allow_once"}
 
     async def approve_pending(self, *, skip_keywords: tuple[str, ...] | None = None) -> list[dict]:
-        """Auto-allow: approve pending egress approvals once, skipping risky ones."""
-        skip_keywords = skip_keywords or self.RISKY_KEYWORDS
-        data = await self._gw_json("egress.approvals", body={}, timeout=10)
-        rows = (data.get("pending_approvals") or data.get("pending") or []) if isinstance(data, dict) else []
-        gw = await self._gw_live()
-        approved: list[dict] = []
-        for row in rows if isinstance(rows, list) else []:
-            item = self._approval_decision_body(row, skip_keywords)
-            if item is None:
-                continue
-            aid, body, rec = item
-            try:
-                await asyncio.to_thread(gw.call_json, "egress.approval.decide", path_params={"approval_id": aid}, body=body)
-                approved.append(rec)
-            except Exception:
-                continue
-        return approved
+        """Auto-allow (single watcher per account): approve safe pending approvals once."""
+        if self._approval_lock.locked():
+            return []
+        async with self._approval_lock:
+            skip_keywords = skip_keywords or self.RISKY_KEYWORDS
+            data = await self._gw_json("egress.approvals", body={}, timeout=10)
+            rows = (data.get("pending_approvals") or data.get("pending") or []) if isinstance(data, dict) else []
+            gw = await self._gw_live()
+            approved: list[dict] = []
+            for row in rows if isinstance(rows, list) else []:
+                item = self._approval_decision_body(row, skip_keywords)
+                if item is None:
+                    continue
+                aid, body, rec = item
+                try:
+                    await asyncio.to_thread(gw.call_json, "egress.approval.decide", path_params={"approval_id": aid}, body=body)
+                    approved.append(rec)
+                except Exception:
+                    continue
+            return approved
 
     async def direct_feature(self, action: str) -> dict:
         """Read Muse features straight over the gateway; no agent turn, no tokens."""

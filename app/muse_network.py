@@ -213,9 +213,23 @@ def _load_enabled_pair(account_a_id: str, account_b_id: str) -> tuple[dict, dict
         b = db.get_account(conn, account_b_id)
     if not a or not b:
         raise KeyError("Hanya akun yang terdaftar di sistem Majelis yang boleh auto-accept.")
+    if a.get("kind", "muse") != "muse" or b.get("kind", "muse") != "muse":
+        raise ValueError("Muse Network pairing hanya berlaku untuk akun muse.ai.")
     if not a.get("enabled", 1) or not b.get("enabled", 1):
         raise ValueError("Kedua akun harus dalam keadaan aktif.")
     return a, b
+
+
+async def _await_verified_pairing(cli_a: Any, cli_b: Any, gen_id: str, muse_b: str) -> dict[str, Any] | None:
+    """Retry confirm & poll peers.list until both sides settle at status='verified'."""
+    after: dict[str, Any] | None = None
+    for delay in (0.9, 1.3, 1.8, 2.2):
+        await asyncio.sleep(delay)
+        await _confirm_if_pending(cli_a, cli_b, gen_id)
+        after = extract_peer_by_id(await _safe_peer_call(cli_a, "peers.list", {}), muse_b)
+        if after and after.get("status") == "verified":
+            return after
+    return after
 
 
 async def _confirm_if_pending(cli_a: Any, cli_b: Any, gen_id: str) -> None:
@@ -231,6 +245,29 @@ async def _confirm_if_pending(cli_a: Any, cli_b: Any, gen_id: str) -> None:
                 log.debug("peer confirm skipped for %s: %s", gen_id, exc)
 
 
+async def _finish_new_pair(
+    cli_a: Any, cli_b: Any, name_a: str, name_b: str, muse_a: str, muse_b: str, preset_id: str,
+) -> dict[str, Any]:
+    inv = await cli_a.call_peer_json(
+        "peers.invites.create",
+        body={"create_request_id": str(uuid.uuid4()), "preset_id": "restricted"},
+    )
+    fragment = str(inv.get("fragment") or "")
+    gen_id = str(inv.get("relationship_generation_id") or "")
+    if not fragment or not gen_id:
+        return {"ok": False, "a": name_a, "b": name_b, "error": "Invite Muse tidak mengembalikan fragment."}
+    await cli_b.call_peer_json("peers.invites.accept", body={"fragment": fragment})
+    after = await _await_verified_pairing(cli_a, cli_b, gen_id, muse_b)
+    if preset_id == "trusted":
+        await _safe_peer_call(cli_a, "peers.update", path_params={"muse_id": muse_b}, body={"trust_preset": "trusted"})
+        await _safe_peer_call(cli_b, "peers.update", path_params={"muse_id": muse_a}, body={"trust_preset": "trusted"})
+    return {
+        "ok": True, "already_connected": False, "a": name_a, "b": name_b,
+        "status": str((after or {}).get("status") or "verified"),
+        "relationship_generation_id": gen_id,
+    }
+
+
 async def auto_pair_internal_accounts(
     hub: Any,
     account_a_id: str,
@@ -240,47 +277,23 @@ async def auto_pair_internal_accounts(
 ) -> dict[str, Any]:
     """Automatically pair two Majelis-owned Muse accounts end-to-end (no manual click)."""
     acct_a, acct_b = _load_enabled_pair(account_a_id, account_b_id)
-    cli_a = hub._get_client(acct_a)
-    cli_b = hub._get_client(acct_b)
-    st_a = await cli_a.call_peer_json("peers.status")
-    st_b = await cli_b.call_peer_json("peers.status")
-    muse_a = extract_muse_id(st_a)
-    muse_b = extract_muse_id(st_b)
+    cli_a, cli_b = hub._get_client(acct_a), hub._get_client(acct_b)
+    muse_a = extract_muse_id(await cli_a.call_peer_json("peers.status"))
+    muse_b = extract_muse_id(await cli_b.call_peer_json("peers.status"))
     if not muse_a or not muse_b:
         return {"ok": False, "a": acct_a["name"], "b": acct_b["name"], "error": "muse_id tidak ditemukan."}
-
     existing = extract_peer_by_id(await _safe_peer_call(cli_a, "peers.list", {}), muse_b)
     if existing and existing.get("status") == "verified":
         return {"ok": True, "already_connected": True, "a": acct_a["name"], "b": acct_b["name"], "muse_b": muse_b}
     if existing and existing.get("status") == "pending":
         gen_id = str(existing.get("relationship_generation_id") or "")
-        await _confirm_if_pending(cli_a, cli_b, gen_id)
-        return {"ok": True, "already_connected": False, "confirmed_pending": True, "a": acct_a["name"], "b": acct_b["name"]}
-
-    inv = await cli_a.call_peer_json(
-        "peers.invites.create",
-        body={"create_request_id": str(uuid.uuid4()), "preset_id": "restricted"},
-    )
-    fragment = str(inv.get("fragment") or "")
-    gen_id = str(inv.get("relationship_generation_id") or "")
-    if not fragment or not gen_id:
-        return {"ok": False, "a": acct_a["name"], "b": acct_b["name"], "error": "Invite Muse tidak mengembalikan fragment."}
-
-    await cli_b.call_peer_json("peers.invites.accept", body={"fragment": fragment})
-    await asyncio.sleep(0.8)
-    await _confirm_if_pending(cli_a, cli_b, gen_id)
-    if preset_id == "trusted":
-        await _safe_peer_call(cli_a, "peers.update", path_params={"muse_id": muse_b}, body={"trust_preset": "trusted"})
-        await _safe_peer_call(cli_b, "peers.update", path_params={"muse_id": muse_a}, body={"trust_preset": "trusted"})
-    after = extract_peer_by_id(await _safe_peer_call(cli_a, "peers.list", {}), muse_b)
-    return {
-        "ok": True,
-        "already_connected": False,
-        "a": acct_a["name"],
-        "b": acct_b["name"],
-        "status": str((after or {}).get("status") or "verified"),
-        "relationship_generation_id": gen_id,
-    }
+        after = await _await_verified_pairing(cli_a, cli_b, gen_id, muse_b)
+        return {
+            "ok": True, "already_connected": False, "confirmed_pending": True,
+            "a": acct_a["name"], "b": acct_b["name"],
+            "status": str((after or {}).get("status") or "pending"),
+        }
+    return await _finish_new_pair(cli_a, cli_b, acct_a["name"], acct_b["name"], muse_a, muse_b, preset_id)
 
 
 async def auto_mesh_room(hub: Any, room_id: str, *, delay_seconds: float = 2.0) -> dict[str, Any]:
@@ -289,7 +302,7 @@ async def auto_mesh_room(hub: Any, room_id: str, *, delay_seconds: float = 2.0) 
         room = db.get_room(conn, room_id)
     if not room or room.get("kind") != "group":
         return {"ok": True, "room_id": room_id, "paired": 0, "already_connected": 0, "failed": 0, "pairs": []}
-    members = [m for m in (room.get("members") or []) if m.get("enabled", 1)]
+    members = [m for m in (room.get("members") or []) if m.get("enabled", 1) and m.get("kind", "muse") == "muse"]
     if len(members) < 2:
         return {"ok": True, "room_id": room_id, "paired": 0, "already_connected": 0, "failed": 0, "pairs": []}
 
@@ -316,6 +329,18 @@ async def auto_mesh_room(hub: Any, room_id: str, *, delay_seconds: float = 2.0) 
     return summary
 
 
+async def _share_space_with_one(hub: Any, host_cli: Any, slug: str, member_id: str) -> bool:
+    with db.get_db() as conn:
+        peer_acct = db.get_account(conn, member_id)
+    if not peer_acct:
+        return False
+    muse_id = extract_muse_id(await hub._get_client(peer_acct).call_peer_json("peers.status"))
+    if not muse_id:
+        return False
+    await host_cli.call_peer_json("peerSpaces.share", body={"slug": slug, "muse_id": muse_id})
+    return True
+
+
 async def share_space_with_room(hub: Any, host_account_id: str, slug: str, room_id: str) -> dict[str, Any]:
     """Share one Muse Space directly with every other verified internal member in a room."""
     clean_slug = (slug or "").strip()
@@ -327,21 +352,13 @@ async def share_space_with_room(hub: Any, host_account_id: str, slug: str, room_
     if not host or not room:
         raise KeyError("Akun host atau ruang tidak ditemukan.")
     host_cli = hub._get_client(host)
+    targets = [m for m in (room.get("members") or []) if m["id"] != host_account_id and m.get("enabled", 1) and m.get("kind", "muse") == "muse"]
     shared: list[str] = []
     errors: list[dict[str, str]] = []
-    for m in room.get("members") or []:
-        if m["id"] == host_account_id or not m.get("enabled", 1):
-            continue
+    for m in targets:
         try:
-            with db.get_db() as conn:
-                peer_acct = db.get_account(conn, m["id"])
-            if not peer_acct:
-                continue
-            muse_id = extract_muse_id(await hub._get_client(peer_acct).call_peer_json("peers.status"))
-            if not muse_id:
-                continue
-            await host_cli.call_peer_json("peerSpaces.share", body={"slug": clean_slug, "muse_id": muse_id})
-            shared.append(m["name"])
+            if await _share_space_with_one(hub, host_cli, clean_slug, m["id"]):
+                shared.append(m["name"])
         except Exception as exc:
             errors.append({"name": m["name"], "error": str(exc)[:180]})
-    return {"ok": len(shared) > 0 or not errors, "slug": clean_slug, "shared_with": shared, "errors": errors}
+    return {"ok": bool(shared) or not errors, "slug": clean_slug, "shared_with": shared, "errors": errors}

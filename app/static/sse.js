@@ -278,6 +278,9 @@ const sseMethods = {
             }
             if (this.activeView === "network") this.loadMuseNetwork?.();
         });
+        es.addEventListener("gemini.usage_changed", () => {
+            if (this.activeView === "quota") this.loadGeminiConnectors?.();
+        });
         es.onerror = () => {
             es.close();
             setTimeout(() => this.connectSSE(), 3000);

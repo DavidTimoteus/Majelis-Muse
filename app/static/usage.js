@@ -33,6 +33,10 @@ function appendAdditionalQuota(app, container, q) {
 }
 
 function appendQuotaDetails(app, container, a) {
+    if (a.kind === "gemini") {
+        container.append(app.el("small", "muted", "Konektor Gemini API · lihat RPM/TPM/RPD & token exact di panel atas."));
+        return;
+    }
     const q = a.quota;
     if (q && (q.plan || q.weekly_used_pct !== null || q.additional_left)) {
         appendWeeklyQuota(app, container, q);
@@ -170,7 +174,8 @@ export function attachUsage(AppClass) {
             askBtn.type = "button";
             askBtn.title = `Minta ${a.name} melaporkan kuota resminya di chat 1-on-1`;
             askBtn.addEventListener("click", () => this.askAgentForQuota(a));
-            head.append(left, askBtn);
+            if (a.kind === "gemini") head.append(left);
+            else head.append(left, askBtn);
 
             const mini = this.el("div", "quota-mini-grid");
             for (const [lbl, val] of [

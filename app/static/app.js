@@ -24,6 +24,7 @@ import { attachAgentOps } from "/static/agent_ops.js";
 import { attachChatDrop } from "/static/chat_drop.js";
 import { attachDesktopWebview } from "/static/desktop_webview.js";
 import { attachMuseNetwork } from "/static/muse_network_ui.js";
+import { attachGeminiConnectors } from "/static/gemini_ui.js";
 import { createIcon, setBtnIconLabel } from "/static/icons.js";
 
 const AVATAR_VIDEO_PRIORITY = {
@@ -984,6 +985,18 @@ class MuseStudioApp {
 
     // ---------- Workspace Rooms & 2-Zone Living Studio Floor ----------
 
+    _syncRoomHeaderControls(room) {
+        const isDirectMuse = room.kind === "direct" && (room.members?.[0]?.kind || "muse") === "muse";
+        const strip = document.querySelector(".studio-floor.member-strip");
+        if (strip) strip.hidden = room.kind === "direct";
+        const hoBtn = document.getElementById("roomHandoffBtn");
+        if (hoBtn) hoBtn.hidden = !isDirectMuse;
+        const talkBtn = document.getElementById("roomTalkBtn");
+        if (talkBtn) talkBtn.hidden = room.kind === "direct" && !isDirectMuse;
+        const meshBtn = document.getElementById("roomAutoMeshBtn");
+        if (meshBtn) meshBtn.hidden = room.kind !== "group";
+    }
+
     renderRoomHeader() {
         const room = this.currentRoom();
         if (!room) return;
@@ -991,10 +1004,7 @@ class MuseStudioApp {
         document.getElementById("roomMeta").textContent = room.kind === "direct"
             ? "1-on-1"
             : `${room.members.length} agen · ${MODE_LABELS[room.auto_mode] || room.auto_mode}`;
-        const strip = document.querySelector(".studio-floor.member-strip");
-        if (strip) strip.hidden = room.kind === "direct";
-        const hoBtn = document.getElementById("roomHandoffBtn");
-        if (hoBtn) hoBtn.hidden = room.kind !== "direct";
+        this._syncRoomHeaderControls(room);
         const bar = document.getElementById("modeBar");
         bar.hidden = room.kind !== "group";
         const modeSel = document.getElementById("modeSelect");
@@ -2232,6 +2242,7 @@ attachAgentOps(MuseStudioApp);
 attachChatDrop(MuseStudioApp);
 attachDesktopWebview(MuseStudioApp);
 attachMuseNetwork(MuseStudioApp);
+attachGeminiConnectors(MuseStudioApp);
 
 document.addEventListener("DOMContentLoaded", () => {
     const app = new MuseStudioApp();

@@ -250,6 +250,35 @@ function createWindow() {
     });
 }
 
+function lookupTimezoneForSession(ses) {
+    for (const [partition, meta] of partitionMeta.entries()) {
+        if (meta && meta.timezone && session.fromPartition(partition) === ses) {
+            return meta.timezone;
+        }
+    }
+    return "";
+}
+
+function applyWebviewTimezone(contents) {
+    if (!contents || contents.getType() !== "webview") return;
+    const apply = () => {
+        const tz = lookupTimezoneForSession(contents.session);
+        if (!tz) return;
+        try {
+            if (!contents.debugger.isAttached()) contents.debugger.attach("1.3");
+            contents.debugger.sendCommand("Emulation.setTimezoneOverride", { timezoneId: tz }).catch(() => {});
+        } catch (_) {
+            // Debugger already attached or unavailable in this Electron build
+        }
+    };
+    contents.once("did-start-loading", apply);
+    contents.on("did-navigate", apply);
+}
+
+app.on("web-contents-created", (_event, contents) => {
+    applyWebviewTimezone(contents);
+});
+
 app.on("login", (event, webContents, _details, authInfo, callback) => {
     if (!authInfo.isProxy) return;
     const ses = webContents.session;

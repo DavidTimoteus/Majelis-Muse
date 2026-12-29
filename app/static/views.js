@@ -68,7 +68,7 @@ function maybeAutoSyncReferrals(app) {
 
 function loadActiveViewData(app, valid) {
     if (valid === "agents") { app.renderAgentsView(); maybeAutoSyncReferrals(app); }
-    else if (valid === "quota") { app.loadUsage(false); app.renderReferralOverview(); maybeAutoSyncReferrals(app); }
+    else if (valid === "quota") { app.loadUsage(false); app.renderReferralOverview(); app.loadGeminiConnectors?.(); maybeAutoSyncReferrals(app); }
     else if (valid === "network") { app.loadProxies(); app.loadWireGuard(); app.loadMuseNetwork?.(); }
     else if (valid === "org" && !document.getElementById("orgPanel")?.childElementCount) {
         app.loadDashboard().catch(() => {});
@@ -162,6 +162,7 @@ function buildAgentListItem(app, a, idx, active) {
 }
 
 function agentStatusSummary(a) {
+    if (a.kind === "gemini") return `${a.desk_role || "Gemini API"} · API Key · ${a.status || "idle"}`;
     const vmTag = a.vm_id ? `VM ${a.vm_id.slice(0, 8)}` : "VM siap";
     if (a.status === "online") return `${a.desk_role || "Agen"} · ${vmTag} · online`;
     if (a.last_error) return `Kendala: ${a.last_error.slice(0, 68)}`;
@@ -176,10 +177,11 @@ function buildDetailHeader(app, a, idx) {
     idWrap.append(app.avatarNode(a, idx, 46), meta);
 
     const headActs = app.el("div", "agent-card-acts");
+    const isGem = a.kind === "gemini";
     const editBtn = app.el("button", "btn soft sm", "Edit");
     editBtn.type = "button";
-    editBtn.addEventListener("click", () => app.startEditAccount(a));
-    const testBtn = app.el("button", "btn primary sm", "Uji VM");
+    editBtn.addEventListener("click", () => (isGem ? (app.switchView("quota"), app.loadGeminiConnectors?.()) : app.startEditAccount(a)));
+    const testBtn = app.el("button", "btn primary sm", isGem ? "Uji Key" : "Uji VM");
     testBtn.type = "button";
     testBtn.addEventListener("click", async () => {
         testBtn.textContent = "…";
@@ -190,7 +192,7 @@ function buildDetailHeader(app, a, idx) {
             await app.loadAccounts();
         } catch (e) {
             app.toast(e.message, true);
-            testBtn.textContent = "Uji VM";
+            testBtn.textContent = isGem ? "Uji Key" : "Uji VM";
         }
     });
     headActs.append(editBtn, testBtn, app.buildAgentMoreMenu(a));
@@ -201,7 +203,10 @@ function buildDetailHeader(app, a, idx) {
 function buildDetailTabs(app, box, a, idx, activeTab) {
     const tabs = app.el("div", "detail-tabs");
     tabs.setAttribute("role", "tablist");
-    for (const [id, label] of DETAIL_TABS) {
+    const allowed = a.kind === "gemini"
+        ? DETAIL_TABS.filter(([id]) => id === "profile" || id === "quota")
+        : DETAIL_TABS;
+    for (const [id, label] of allowed) {
         const t = app.el("button", `tab-pill${activeTab === id ? " active" : ""}`, label);
         t.type = "button";
         t.setAttribute("role", "tab");
@@ -609,12 +614,13 @@ const viewMethods = {
             const box = document.getElementById("referralOverview");
             if (!box) return;
             box.replaceChildren();
-            if (!this.accounts.length) {
+            const museAccts = (this.accounts || []).filter((a) => (a.kind || "muse") === "muse");
+            if (!museAccts.length) {
                 box.append(this.el("p", "muted", "Belum ada akun muse.ai."));
                 return;
             }
             box.append(this.el("div", "ref-rule-banner", "Aturan Muse: klaim kode invite di Settings → General dalam 48 jam setelah akun dibuat (bonus ~1B token)."));
-            for (const a of this.accounts) box.append(this.buildReferralCard(a));
+            for (const a of museAccts) box.append(this.buildReferralCard(a));
         },
 };
 

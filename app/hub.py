@@ -624,6 +624,15 @@ class MuseHub:
         proxy_url = self.resolve_proxy(account_row)
         if self._client_factory is not None:
             client = self._client_factory(account_row, secret)
+        elif account_row.get("kind") == "gemini":
+            from app.gemini_client import GeminiAccountClient
+            client = GeminiAccountClient(
+                secret,
+                account_id=aid,
+                model=account_row.get("vm_id") or "gemini-2.5-flash",
+                proxy_url=proxy_url,
+                hub=self,
+            )
         else:
             client = MuseAccountClient(
                 secret,

@@ -240,7 +240,7 @@ const desktopWebviewMethods = {
         const side = document.getElementById("sessionSidebar");
         if (!pane || !collab) return;
 
-        const isDirect = Boolean(room && room.kind === "direct" && room.members?.length);
+        const isDirect = Boolean(room && room.kind === "direct" && room.members?.length && (room.members[0]?.kind || "muse") === "muse");
         const useNative = isDesktopMode() && isDirect && getNativePref();
         _syncToggleButton(toggleBtn, isDirect, useNative);
 

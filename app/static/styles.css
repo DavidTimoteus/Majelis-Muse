@@ -3213,3 +3213,29 @@ html[data-theme="twilight"] .msg.user .msg-bubble {
 }
 .muse-net-section select, .muse-net-section input[type="text"] { min-width: 0; flex: 1 1 120px; }
 .muse-net-inbox { display: flex; flex-direction: column; gap: 4px; }
+
+/* v10.2.0 — Gemini API Key Connector & Exact Usage Readability */
+.api-connectors-card { margin: 12px 0 14px; display: flex; flex-direction: column; gap: 12px; }
+.gem-kpi-grid { margin: 0; }
+.gem-cards-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 12px; }
+.gem-card { display: flex; flex-direction: column; gap: 10px; }
+.gem-form {
+    padding: 12px; border-radius: 12px;
+    background: var(--surface-2); border: 1px solid var(--line-strong);
+    display: flex; flex-direction: column; gap: 10px;
+}
+.gem-form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+.gem-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.gem-check-row { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer; }
+.gem-rate-bars { display: flex; flex-direction: column; gap: 6px; }
+.gem-rate-row { display: flex; flex-direction: column; gap: 3px; }
+.gem-rate-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); }
+.gem-fill.is-warn { background: #f59e0b; }
+.gem-fill.is-crit { background: var(--danger, #e05252); }
+.gem-token-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+    padding: 8px 10px; border-radius: 9px;
+    background: var(--surface-2); border: 1px solid var(--line);
+}
+.gem-model-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.gem-vault-row select { max-width: 210px; }
