@@ -32,7 +32,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from app.muse_cookies import merge_cookie_updates, parse_cookies
+from app.muse_cookies import (
+    extract_muse_header_from_jar,
+    is_allowed_sso_domain,
+    merge_cookie_updates,
+    merge_set_cookies_into_jar,
+    normalize_sso_jar,
+    parse_cookies,
+)
 from app.muse_noise import NoiseXXSession
 from app.muse_proto import get_proto_classes
 from app.proxy_utils import (
@@ -295,15 +302,32 @@ _ACCESS_TOKEN_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
 _ACCESS_TOKEN_TTL = 240.0
 
 
-def _get_http_session(proxy_url: str = ""):
-    key = proxy_url or "__direct__"
+def _cookie_fingerprint(cookies: str) -> str:
+    import hashlib
+    return hashlib.sha256((cookies or "").encode("utf-8")).hexdigest()[:24] if cookies else "__anon__"
+
+
+def _session_pool_key(proxy_url: str = "", cookies: str = "") -> tuple[str, str]:
+    """Isolate HTTP sessions strictly per account cookie + proxy (never share jars across accounts)."""
+    return (_cookie_fingerprint(cookies), proxy_url or "__direct__")
+
+
+def _extract_cookie_header(kwargs: dict[str, Any]) -> str:
+    hdrs = kwargs.get("headers")
+    if isinstance(hdrs, dict):
+        return str(hdrs.get("Cookie") or hdrs.get("cookie") or "")
+    return ""
+
+
+def _get_http_session(proxy_url: str = "", cookies: str = ""):
+    key = _session_pool_key(proxy_url, cookies)
     with _SESSION_POOL_LOCK:
         sess = _SESSION_POOL.get(key)
         if sess is not None:
             return sess
         rq = _rq()
         sess = rq.Session(impersonate="chrome")
-        if len(_SESSION_POOL) >= 16:
+        if len(_SESSION_POOL) >= 24:
             old_key = next(iter(_SESSION_POOL))
             old_sess = _SESSION_POOL.pop(old_key, None)
             try:
@@ -316,15 +340,25 @@ def _get_http_session(proxy_url: str = ""):
 
 
 def _invalidate_access_token(cookies: str, proxy_url: str = "") -> None:
-    import hashlib
-    ck = hashlib.sha256((cookies or "").encode("utf-8")).hexdigest()[:24]
+    cache_key = (_cookie_fingerprint(cookies), proxy_url or "")
     with _SESSION_POOL_LOCK:
-        _ACCESS_TOKEN_CACHE.pop((ck, proxy_url or ""), None)
+        _ACCESS_TOKEN_CACHE.pop(cache_key, None)
 
 
-def _pick_request_callable(method: str, proxy_url: str):
+def _clear_session_cookies(sess: Any) -> None:
     try:
-        sess = _get_http_session(proxy_url)
+        jar = getattr(sess, "cookies", None)
+        if jar is not None and hasattr(jar, "clear"):
+            jar.clear()
+    except Exception:
+        pass
+
+
+def _pick_request_callable(method: str, proxy_url: str, cookies: str = ""):
+    try:
+        sess = _get_http_session(proxy_url, cookies)
+        # Keep curl_cffi's internal cookie jar empty so explicit Cookie headers stay 100% isolated.
+        _clear_session_cookies(sess)
         return sess.get if method == "GET" else sess.post
     except Exception:
         rq = _rq()
@@ -342,8 +376,10 @@ def _cap_proxy_timeout(kwargs: dict[str, Any], proxy_url: str) -> None:
 def _request_with_retry(method: str, url: str, *, retries: int = 3, **kwargs: Any):
     px = kwargs.get("proxies")
     proxy_url = str(px.get("https") or px.get("http") or "") if isinstance(px, dict) else ""
+    ck_hdr = _extract_cookie_header(kwargs)
+    pool_key = _session_pool_key(proxy_url, ck_hdr)
     _cap_proxy_timeout(kwargs, proxy_url)
-    fn = _pick_request_callable(method, proxy_url)
+    fn = _pick_request_callable(method, proxy_url, ck_hdr)
     last_resp = None
     total = max(1, retries)
     for attempt in range(total):
@@ -351,7 +387,7 @@ def _request_with_retry(method: str, url: str, *, retries: int = 3, **kwargs: An
             resp = fn(url, impersonate="chrome", **kwargs)
         except Exception as exc:
             with _SESSION_POOL_LOCK:
-                _SESSION_POOL.pop(proxy_url or "__direct__", None)
+                _SESSION_POOL.pop(pool_key, None)
             max_attempts = min(total, 2) if (proxy_url and is_proxy_connect_error(str(exc))) else total
             if attempt + 1 >= max_attempts:
                 raise
@@ -395,16 +431,178 @@ def _raise_session_error(resp: Any, info: Any = None) -> None:
     raise MuseError(f"VM Muse sedang tidur/belum siap ({issue or 'no vm_id'}). Coba Wake VM.")
 
 
+def _seed_aymh_session(sess: Any, cookies: str, sso_jar: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    norm = normalize_sso_jar(sso_jar or [])
+    for item in norm:
+        dom = item["domain"]
+        sess.cookies.set(item["name"], item["value"], domain=dom, path=item.get("path") or "/")
+    for chunk in (cookies or "").split(";"):
+        if "=" not in chunk:
+            continue
+        k, v = (s.strip() for s in chunk.split("=", 1))
+        if not k or v.lower() in ("", "deleted", "null", "none"):
+            continue
+        sess.cookies.set(k, v, domain="muse.ai", path="/")
+        sess.cookies.set(k, v, domain="auth.muse.ai", path="/")
+    return norm
+
+
+def _walk_aymh_redirects(sess: Any, region: str) -> list[dict[str, Any]]:
+    url = "https://muse.ai/"
+    collected: list[dict[str, Any]] = []
+    hdrs = {
+        "User-Agent": UA,
+        "Accept-Language": accept_language_for_region(region),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    for _ in range(9):
+        resp = sess.get(url, headers=hdrs, allow_redirects=False, timeout=15)
+        host = urllib.parse.urlparse(url).hostname or "muse.ai"
+        sc = _extract_set_cookies(resp)
+        if sc and is_allowed_sso_domain(host):
+            collected, _ = merge_set_cookies_into_jar(collected, sc, default_domain=host)
+        loc = (getattr(resp, "headers", None) or {}).get("location") if hasattr(resp, "headers") else None
+        if not loc:
+            break
+        nxt = urllib.parse.urljoin(url, str(loc))
+        nxt_host = urllib.parse.urlparse(nxt).hostname or ""
+        if not is_allowed_sso_domain(nxt_host):
+            break
+        url = nxt
+    return collected
+
+
+def _aymh_http_refresh(
+    cookies: str,
+    *,
+    sso_jar: list[dict[str, Any]] | None = None,
+    proxy_url: str = "",
+    region: str = "US",
+) -> tuple[str, list[dict[str, Any]]] | None:
+    rq = _rq()
+    with rq.Session(impersonate="chrome") as sess:
+        if proxy_url:
+            sess.proxies = _proxies(proxy_url) or {}
+        base_jar = _seed_aymh_session(sess, cookies, sso_jar)
+        updates = _walk_aymh_redirects(sess, region)
+        merged_jar = normalize_sso_jar(base_jar + updates)
+        check = sess.post(
+            "https://muse.ai/api/auth/check",
+            headers={"Origin": "https://muse.ai", "Referer": "https://muse.ai/", "Accept": "application/json"},
+            data=b"",
+            allow_redirects=False,
+            timeout=15,
+        )
+        if check.status_code != 200:
+            return None
+        sc = _extract_set_cookies(check)
+        if sc:
+            merged_jar, _ = merge_set_cookies_into_jar(merged_jar, sc, default_domain="muse.ai")
+        refreshed_muse = extract_muse_header_from_jar(merged_jar)
+        if "hatch_sess=" not in refreshed_muse:
+            return None
+        merged_hdr, _ = merge_cookie_updates(cookies, [p.strip() for p in refreshed_muse.split(";") if "=" in p])
+        return merged_hdr, merged_jar
+
+
+def _run_profile_refresh_sync(profile_dir: Path | None, proxy_url: str, region: str) -> tuple[str, list[dict[str, Any]]] | None:
+    if profile_dir is None or not profile_dir.is_dir():
+        return None
+    try:
+        from app.muse_login import refresh_from_persistent_profile
+        return asyncio.run(refresh_from_persistent_profile(profile_dir, proxy_url=proxy_url, region=region))
+    except Exception as exc:
+        log.debug("headless profile refresh failed: %s", sanitize_error_text(str(exc)))
+        return None
+
+
+def silent_refresh_cookies(
+    cookies: str,
+    *,
+    sso_jar: list[dict[str, Any]] | None = None,
+    proxy_url: str = "",
+    region: str = "US",
+    profile_dir: Path | None = None,
+) -> tuple[str, list[dict[str, Any]]] | None:
+    """Attempt silent multi-domain AYMH HTTP renewal, falling back to persistent headless Chromium profile."""
+    try:
+        res = _aymh_http_refresh(cookies, sso_jar=sso_jar, proxy_url=proxy_url, region=region)
+        if res is not None:
+            return res
+    except Exception as exc:
+        log.debug("AYMH HTTP refresh skipped: %s", sanitize_error_text(str(exc)))
+    return _run_profile_refresh_sync(profile_dir, proxy_url, region)
+
+
+def _apply_sso_refresh_callbacks(
+    new_cookie: str,
+    new_jar: list[dict[str, Any]],
+    on_cookie_refresh: Callable[[str], None] | None,
+    on_sso_refresh: Callable[[str, list[dict[str, Any]]], None] | None,
+) -> None:
+    if on_sso_refresh is not None:
+        try:
+            on_sso_refresh(new_cookie, new_jar)
+        except Exception:
+            log.debug("sso refresh callback ignored", exc_info=True)
+    elif on_cookie_refresh is not None:
+        try:
+            on_cookie_refresh(new_cookie)
+        except Exception:
+            log.debug("cookie refresh callback ignored", exc_info=True)
+
+
+def _is_auth_redirect_or_reject(resp: Any) -> bool:
+    return int(getattr(resp, "status_code", 0) or 0) in (302, 307, 401, 403)
+
+
+def _call_with_aymh_retry(
+    method: str,
+    url: str,
+    cookies: str,
+    *,
+    proxy_url: str,
+    region: str,
+    data: bytes | None = None,
+    on_cookie_refresh: Callable[[str], None] | None = None,
+    sso_jar: list[dict[str, Any]] | None = None,
+    profile_dir: Path | None = None,
+    on_sso_refresh: Callable[[str, list[dict[str, Any]]], None] | None = None,
+) -> tuple[Any, str]:
+    req_kw: dict[str, Any] = {
+        "headers": _headers(cookies, region=region),
+        "proxies": _proxies(proxy_url),
+        "allow_redirects": False,
+        "timeout": 25,
+    }
+    if data is not None:
+        req_kw["data"] = data
+    r = _request_with_retry(method, url, **req_kw)
+    if _is_auth_redirect_or_reject(r):
+        refreshed = silent_refresh_cookies(cookies, sso_jar=sso_jar, proxy_url=proxy_url, region=region, profile_dir=profile_dir)
+        if refreshed is not None:
+            cookies, new_jar = refreshed
+            _apply_sso_refresh_callbacks(cookies, new_jar, on_cookie_refresh, on_sso_refresh)
+            req_kw["headers"] = _headers(cookies, region=region)
+            r = _request_with_retry(method, url, **req_kw)
+    return r, cookies
+
+
 def fetch_session_info(
     cookies: str,
     *,
     proxy_url: str = "",
     region: str = "US",
     on_cookie_refresh: Callable[[str], None] | None = None,
+    sso_jar: list[dict[str, Any]] | None = None,
+    profile_dir: Path | None = None,
+    on_sso_refresh: Callable[[str, list[dict[str, Any]]], None] | None = None,
 ) -> dict[str, Any]:
-    r = _request_with_retry(
-        "GET", "https://muse.ai/api/session",
-        headers=_headers(cookies, region=region), proxies=_proxies(proxy_url), timeout=25,
+    r, cookies = _call_with_aymh_retry(
+        "GET", "https://muse.ai/api/session", cookies,
+        proxy_url=proxy_url, region=region,
+        on_cookie_refresh=on_cookie_refresh, sso_jar=sso_jar,
+        profile_dir=profile_dir, on_sso_refresh=on_sso_refresh,
     )
     if r.status_code != 200:
         _raise_session_error(r)
@@ -422,22 +620,26 @@ def fetch_access_token(
     region: str = "US",
     on_cookie_refresh: Callable[[str], None] | None = None,
     force_refresh: bool = False,
+    sso_jar: list[dict[str, Any]] | None = None,
+    profile_dir: Path | None = None,
+    on_sso_refresh: Callable[[str, list[dict[str, Any]]], None] | None = None,
 ) -> str:
-    import hashlib
-    ck = hashlib.sha256((cookies or "").encode("utf-8")).hexdigest()[:24]
-    cache_key = (ck, proxy_url or "")
+    cache_key = (_cookie_fingerprint(cookies), proxy_url or "")
     if not force_refresh:
         with _SESSION_POOL_LOCK:
             hit = _ACCESS_TOKEN_CACHE.get(cache_key)
         if hit and (time.monotonic() - hit[0]) < _ACCESS_TOKEN_TTL:
             return hit[1]
-    r = _request_with_retry(
-        "POST", "https://muse.ai/api/auth/check",
-        headers=_headers(cookies, region=region), proxies=_proxies(proxy_url), data=b"", timeout=25,
+    r, cookies = _call_with_aymh_retry(
+        "POST", "https://muse.ai/api/auth/check", cookies,
+        proxy_url=proxy_url, region=region, data=b"",
+        on_cookie_refresh=on_cookie_refresh, sso_jar=sso_jar,
+        profile_dir=profile_dir, on_sso_refresh=on_sso_refresh,
     )
+    cache_key = (_cookie_fingerprint(cookies), proxy_url or "")
     if r.status_code == 200:
         _apply_cookie_refresh(cookies, r, on_cookie_refresh)
-    if r.status_code in (401, 403):
+    if r.status_code in (302, 307, 401, 403):
         _invalidate_access_token(cookies, proxy_url)
         raise MuseError(f"Sesi Muse kedaluwarsa (/api/auth/check HTTP {r.status_code}).")
     if r.status_code != 200:
@@ -1693,11 +1895,17 @@ class MuseAccountClient:
         vm_id: str = "",
         proxy_url: str = "",
         on_cookie_refresh: Callable[[str], None] | None = None,
+        sso_jar: list[dict[str, Any]] | None = None,
+        profile_dir: Path | None = None,
+        on_sso_refresh: Callable[[str, list[dict[str, Any]]], None] | None = None,
     ) -> None:
         self.cookies = parse_cookies(cookies)
         self.vm_id = vm_id
         self.proxy_url = proxy_url
         self._on_cookie_refresh = on_cookie_refresh
+        self.sso_jar: list[dict[str, Any]] = list(sso_jar or [])
+        self.profile_dir = profile_dir
+        self._on_sso_refresh = on_sso_refresh
         self._lock = asyncio.Lock()
         self._gw_lock = asyncio.Lock()
         self._gw: MuseGateway | None = None
@@ -1710,6 +1918,14 @@ class MuseAccountClient:
     def _handle_cookie_refresh(self, updated_cookies: str) -> None:
         self.cookies = updated_cookies
         if self._on_cookie_refresh is not None:
+            self._on_cookie_refresh(updated_cookies)
+
+    def _handle_sso_refresh(self, updated_cookies: str, updated_jar: list[dict[str, Any]]) -> None:
+        self.cookies = updated_cookies
+        self.sso_jar = list(updated_jar)
+        if self._on_sso_refresh is not None:
+            self._on_sso_refresh(updated_cookies, updated_jar)
+        elif self._on_cookie_refresh is not None:
             self._on_cookie_refresh(updated_cookies)
 
     async def _gw_live(self) -> MuseGateway:
@@ -1831,20 +2047,21 @@ class MuseAccountClient:
         return merged_text, merged_refs, new_seq
 
     async def _fetch_session_with_wake_retry(self) -> dict[str, Any]:
+        kw = {
+            "proxy_url": self.proxy_url,
+            "on_cookie_refresh": self._handle_cookie_refresh,
+            "sso_jar": self.sso_jar,
+            "profile_dir": self.profile_dir,
+            "on_sso_refresh": self._handle_sso_refresh,
+        }
         try:
-            return await asyncio.to_thread(
-                fetch_session_info, self.cookies, proxy_url=self.proxy_url,
-                on_cookie_refresh=self._handle_cookie_refresh,
-            )
+            return await asyncio.to_thread(fetch_session_info, self.cookies, **kw)
         except Exception as exc:
             if "retryable" not in str(exc).lower() or not self.vm_id:
                 raise
             await self.wake()
             await asyncio.sleep(2.5)
-            return await asyncio.to_thread(
-                fetch_session_info, self.cookies, proxy_url=self.proxy_url,
-                on_cookie_refresh=self._handle_cookie_refresh,
-            )
+            return await asyncio.to_thread(fetch_session_info, self.cookies, **kw)
 
     async def test(self) -> tuple[bool, str, str]:
         try:
@@ -1853,6 +2070,8 @@ class MuseAccountClient:
             access = await asyncio.to_thread(
                 fetch_access_token, self.cookies, proxy_url=self.proxy_url,
                 on_cookie_refresh=self._handle_cookie_refresh,
+                sso_jar=self.sso_jar, profile_dir=self.profile_dir,
+                on_sso_refresh=self._handle_sso_refresh,
             )
             await asyncio.to_thread(fetch_hatch_token, self.cookies, access, self.vm_id, proxy_url=self.proxy_url)
             return True, f"Tersambung penuh · VM {self.vm_id}", self.vm_id
@@ -2388,9 +2607,19 @@ class MuseAccountClient:
     async def wake(self) -> tuple[bool, str]:
         try:
             if not self.vm_id:
-                info = await asyncio.to_thread(fetch_session_info, self.cookies, proxy_url=self.proxy_url)
+                info = await asyncio.to_thread(
+                    fetch_session_info, self.cookies, proxy_url=self.proxy_url,
+                    on_cookie_refresh=self._handle_cookie_refresh,
+                    sso_jar=self.sso_jar, profile_dir=self.profile_dir,
+                    on_sso_refresh=self._handle_sso_refresh,
+                )
                 self.vm_id = str(info.get("vm_id") or "")
-            access = await asyncio.to_thread(fetch_access_token, self.cookies, proxy_url=self.proxy_url)
+            access = await asyncio.to_thread(
+                fetch_access_token, self.cookies, proxy_url=self.proxy_url,
+                on_cookie_refresh=self._handle_cookie_refresh,
+                sso_jar=self.sso_jar, profile_dir=self.profile_dir,
+                on_sso_refresh=self._handle_sso_refresh,
+            )
             ok = await asyncio.to_thread(wake_vm, self.cookies, access, self.vm_id, proxy_url=self.proxy_url)
             return ok, (f"Wake terkirim ke VM {self.vm_id}" if ok else "Gagal mengirim wake")
         except Exception as exc:

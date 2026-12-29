@@ -12,45 +12,101 @@ import os
 import sqlite3
 import sys
 import urllib.parse
+import time
 from pathlib import Path
 from typing import Any
 
 from app.crypto import SecretStore
-from app.muse_cookies import merge_cookie_updates, parse_cookies
+from app.muse_cookies import (
+    is_allowed_sso_domain,
+    merge_cookie_updates,
+    normalize_sso_jar,
+    parse_cookies,
+)
 from app.proxy_utils import REGION_PROFILES, accept_language_for_region, mask_proxy_url, normalize_proxy_url
 
 HTTP_ONLY_COOKIES = frozenset({"hatch_sess", "hatch_gw", "hatch_vml", "datr", "sb", "xs"})
+DEFAULT_COOKIE_TTL_SECONDS = 365 * 86_400
 
 
-def parse_cookie_items(raw_cookie: str) -> list[dict[str, Any]]:
-    """Convert raw cookie header/JSON string into Electron session.cookies.set items."""
+def _build_electron_cookie(
+    name: str,
+    value: str,
+    domain: str,
+    path: str,
+    *,
+    http_only: bool,
+    secure: bool,
+    host_only: bool,
+    expires: int,
+) -> dict[str, Any]:
+    clean_dom = (domain or "muse.ai").strip().lower()
+    is_host = bool(host_only) or name.startswith("__Host-")
+    url_host = clean_dom.lstrip(".") or "muse.ai"
+    clean_path = "/" if name.startswith("__Host-") else (path or "/")
+    item: dict[str, Any] = {
+        "url": f"https://{url_host}{clean_path}",
+        "name": name,
+        "value": value,
+        "path": clean_path,
+        "secure": True if name.startswith("__Host-") else bool(secure),
+        "httpOnly": bool(http_only),
+        "sameSite": "lax",
+        "expirationDate": int(expires) if expires > 0 else int(time.time()) + DEFAULT_COOKIE_TTL_SECONDS,
+    }
+    if not is_host:
+        item["domain"] = clean_dom if clean_dom.startswith(".") else f".{clean_dom}"
+    return item
+
+
+def _append_raw_cookie_items(
+    raw_cookie: str,
+    items: list[dict[str, Any]],
+    seen: set[tuple[str, str]],
+    default_exp: int,
+) -> None:
     text = (raw_cookie or "").strip()
     if not text:
-        return []
+        return
     try:
         normalized = parse_cookies(text)
     except Exception:
         normalized = text
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
     for part in normalized.split(";"):
-        chunk = part.strip()
-        if not chunk or "=" not in chunk:
+        if "=" not in part:
             continue
-        name, value = chunk.split("=", 1)
-        clean_name = name.strip()
-        if not clean_name or clean_name in seen:
+        clean_name, clean_val = (s.strip() for s in part.split("=", 1))
+        if not clean_name or clean_val.lower() in ("", "deleted", "null", "none") or (clean_name, "muse.ai") in seen:
             continue
-        seen.add(clean_name)
-        items.append({
-            "url": "https://muse.ai",
-            "name": clean_name,
-            "value": value.strip(),
-            "domain": ".muse.ai",
-            "path": "/",
-            "secure": True,
-            "httpOnly": clean_name in HTTP_ONLY_COOKIES,
-        })
+        seen.add((clean_name, "muse.ai"))
+        is_host = clean_name.startswith("__Host-")
+        items.append(_build_electron_cookie(
+            clean_name, clean_val, "muse.ai" if is_host else ".muse.ai", "/",
+            http_only=clean_name in HTTP_ONLY_COOKIES, secure=True, host_only=is_host, expires=default_exp,
+        ))
+
+
+def parse_cookie_items(
+    raw_cookie: str,
+    sso_jar: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Convert cookie header + optional multi-domain SSO jar into persistent Electron cookie items."""
+    default_exp = int(time.time()) + DEFAULT_COOKIE_TTL_SECONDS
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in normalize_sso_jar(sso_jar or []):
+        key = (entry["name"], entry["domain"].lstrip("."))
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append(_build_electron_cookie(
+            entry["name"], entry["value"], entry["domain"], entry["path"],
+            http_only=bool(entry.get("httpOnly") or entry["name"] in HTTP_ONLY_COOKIES),
+            secure=bool(entry.get("secure", True)),
+            host_only=bool(entry.get("hostOnly")),
+            expires=int(entry.get("expires") or default_exp),
+        ))
+    _append_raw_cookie_items(raw_cookie, items, seen, default_exp)
     return items
 
 
@@ -107,20 +163,35 @@ def _lookup_region_profile(conn: sqlite3.Connection, account_id: str) -> dict[st
     }
 
 
+def _load_sso_jar(secrets: SecretStore, account_id: str, raw_blob: Any) -> list[dict[str, Any]]:
+    if not raw_blob:
+        return []
+    try:
+        text = secrets.decrypt(bytes(raw_blob), f"acct-jar:{account_id}".encode("utf-8"))
+        data = json.loads(text)
+        return normalize_sso_jar(data) if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _has_col(conn: sqlite3.Connection, table: str, col: str) -> bool:
+    return any(r[1] == col for r in conn.execute(f"PRAGMA table_info({table})").fetchall())
+
+
 def export_account_session(account_id: str, *, data_dir: Path | None = None) -> dict[str, Any]:
-    """Load and decrypt one account's cookie jar, proxy settings, and region profile from SQLite."""
+    """Load and decrypt one account's cookie jar, SSO jar, proxy settings, and region profile from SQLite."""
     db_path, key_path = _resolve_db_paths(data_dir)
     secrets = SecretStore(key_path)
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT id, name, encrypted_secret, encrypted_proxy, proxy_url FROM accounts WHERE id = ?",
-            (account_id,),
-        ).fetchone()
+        has_jar = _has_col(conn, "accounts", "encrypted_sso_jar")
+        sel = "id, name, encrypted_secret, encrypted_proxy, proxy_url" + (", encrypted_sso_jar" if has_jar else "")
+        row = conn.execute(f"SELECT {sel} FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if not row:
             raise KeyError(f"Akun tidak ditemukan: {account_id}")
         profile = _lookup_region_profile(conn, account_id)
     raw_secret = secrets.decrypt(bytes(row["encrypted_secret"]), f"acct:{account_id}".encode("utf-8"))
+    sso_jar = _load_sso_jar(secrets, account_id, row["encrypted_sso_jar"] if has_jar else None)
     raw_proxy = ""
     if row["encrypted_proxy"]:
         raw_proxy = secrets.decrypt(bytes(row["encrypted_proxy"]), f"acct-proxy:{account_id}".encode("utf-8"))
@@ -131,7 +202,7 @@ def export_account_session(account_id: str, *, data_dir: Path | None = None) -> 
         "id": str(row["id"]),
         "name": str(row["name"]),
         "url": "https://muse.ai/",
-        "cookies": parse_cookie_items(raw_secret),
+        "cookies": parse_cookie_items(raw_secret, sso_jar=sso_jar),
         "proxy": normalize_electron_proxy(raw_proxy),
         **profile,
     }
@@ -142,14 +213,38 @@ def _extract_muse_cookie_headers(cookie_items: list[dict[str, Any]]) -> list[str
     for item in cookie_items or ():
         if not isinstance(item, dict):
             continue
-        domain = str(item.get("domain") or ".muse.ai").lower()
-        if "muse.ai" not in domain:
+        domain = str(item.get("domain") or ".muse.ai").lower().lstrip(".")
+        if domain != "muse.ai" and not domain.endswith(".muse.ai"):
             continue
         name = str(item.get("name") or "").strip()
         value = str(item.get("value") or "").strip()
-        if name and value:
+        if name and value.lower() not in ("", "deleted", "null", "none"):
             headers.append(f"{name}={value}")
     return headers
+
+
+def _extract_sso_items(cookie_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    raw = [
+        it for it in (cookie_items or ())
+        if isinstance(it, dict) and is_allowed_sso_domain(str(it.get("domain") or ""))
+    ]
+    return normalize_sso_jar(raw)
+
+
+def _persist_sso_jar_if_changed(
+    conn: sqlite3.Connection,
+    secrets: SecretStore,
+    account_id: str,
+    old_blob: Any,
+    sso_items: list[dict[str, Any]],
+) -> bool:
+    if not sso_items:
+        return False
+    if _load_sso_jar(secrets, account_id, old_blob) == sso_items:
+        return False
+    enc_jar = secrets.encrypt(json.dumps(sso_items, ensure_ascii=False), f"acct-jar:{account_id}".encode("utf-8"))
+    conn.execute("UPDATE accounts SET encrypted_sso_jar = ?, updated_at = datetime('now') WHERE id = ?", (enc_jar, account_id))
+    return True
 
 
 def import_account_cookies(
@@ -158,27 +253,29 @@ def import_account_cookies(
     *,
     data_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Merge rotated muse.ai cookies from Electron webview back into encrypted SQLite."""
+    """Merge rotated muse.ai & Meta SSO cookies from Electron webview back into encrypted SQLite."""
     db_path, key_path = _resolve_db_paths(data_dir)
     updates = _extract_muse_cookie_headers(cookie_items)
-    if not updates:
+    sso_items = _extract_sso_items(cookie_items)
+    if not updates and not sso_items:
         return {"ok": True, "changed": False, "cookie_count": 0}
     secrets = SecretStore(key_path)
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
-        row = conn.execute("SELECT encrypted_secret FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        has_jar = _has_col(conn, "accounts", "encrypted_sso_jar")
+        sel = "encrypted_secret" + (", encrypted_sso_jar" if has_jar else "")
+        row = conn.execute(f"SELECT {sel} FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if not row:
             raise KeyError(f"Akun tidak ditemukan: {account_id}")
         existing = secrets.decrypt(bytes(row["encrypted_secret"]), f"acct:{account_id}".encode("utf-8"))
         merged, changed = merge_cookie_updates(existing, updates)
+        jar_changed = _persist_sso_jar_if_changed(conn, secrets, account_id, row["encrypted_sso_jar"], sso_items) if has_jar else False
         if changed:
             ct = secrets.encrypt(merged, f"acct:{account_id}".encode("utf-8"))
-            conn.execute(
-                "UPDATE accounts SET encrypted_secret = ?, updated_at = datetime('now') WHERE id = ?",
-                (ct, account_id),
-            )
+            conn.execute("UPDATE accounts SET encrypted_secret = ?, updated_at = datetime('now') WHERE id = ?", (ct, account_id))
+        if changed or jar_changed:
             conn.commit()
-    return {"ok": True, "changed": changed, "cookie_count": len(updates)}
+    return {"ok": True, "changed": bool(changed or jar_changed), "cookie_count": len(sso_items) or len(updates)}
 
 
 def _main(argv: list[str]) -> int:

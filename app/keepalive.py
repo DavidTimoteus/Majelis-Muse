@@ -9,7 +9,7 @@ import time
 
 from app import db, resilience
 from app.events import bus
-from app.muse_client import classify_error, fetch_session_info
+from app.muse_client import classify_error, fetch_access_token, fetch_session_info
 from app.proxy_utils import sanitize_error_text
 
 log = logging.getLogger("majelis.keepalive")
@@ -112,6 +112,16 @@ class SessionKeepalive:
         except Exception as exc:
             log.debug("auto-failover skipped for %s: %s", account_id, exc)
 
+    def _auth_refresh_kwargs(self, acct: dict) -> dict:
+        aid = acct["id"]
+        return {
+            "proxy_url": self.hub.resolve_proxy(acct),
+            "on_cookie_refresh": self.hub._make_cookie_saver(aid),
+            "sso_jar": self.hub.resolve_sso_jar(acct) if hasattr(self.hub, "resolve_sso_jar") else None,
+            "profile_dir": self.hub.profile_dir_for_account(aid) if hasattr(self.hub, "profile_dir_for_account") else None,
+            "on_sso_refresh": self.hub._make_sso_saver(aid) if hasattr(self.hub, "_make_sso_saver") else None,
+        }
+
     async def _ping_one(self, acct: dict, sem: asyncio.Semaphore, *, skip_breaker: bool = False, jitter: bool = True) -> bool:
         aid = acct["id"]
         if not skip_breaker and self._should_skip_account(aid):
@@ -122,14 +132,8 @@ class SessionKeepalive:
             _t0 = time.monotonic()
             try:
                 cookies = self.hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
-                real_proxy = self.hub.resolve_proxy(acct)
                 info = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        fetch_session_info,
-                        cookies,
-                        proxy_url=real_proxy,
-                        on_cookie_refresh=self.hub._make_cookie_saver(aid),
-                    ),
+                    asyncio.to_thread(fetch_session_info, cookies, **self._auth_refresh_kwargs(acct)),
                     timeout=40,
                 )
                 lat_ms = int((time.monotonic() - _t0) * 1000)
@@ -158,9 +162,31 @@ class SessionKeepalive:
             finally:
                 bus.publish("accounts.changed", {"account_id": aid})
 
+    async def _refresh_sleeping_auth_once(self, acct: dict, sem: asyncio.Semaphore) -> bool:
+        """0-token sliding cookie refresh for disabled muse.ai accounts without waking their VM."""
+        aid = acct["id"]
+        if str(acct.get("last_error") or "").startswith("[auth]"):
+            return False
+        async with sem:
+            try:
+                cookies = self.hub.secrets.decrypt(bytes(acct["encrypted_secret"]), f"acct:{aid}".encode("utf-8"))
+                await asyncio.wait_for(
+                    asyncio.to_thread(fetch_access_token, cookies, force_refresh=True, **self._auth_refresh_kwargs(acct)),
+                    timeout=30,
+                )
+                return True
+            except Exception as exc:
+                log.debug("sleeping auth refresh skipped for %s: %s", aid, sanitize_error_text(str(exc)))
+                return False
+
     async def ping_all_once(self) -> int:
         with db.get_db() as conn:
-            accounts = [a for a in db.list_accounts(conn, include_secret=True) if a.get("enabled", 1)]
+            all_accts = db.list_accounts(conn, include_secret=True)
+        enabled = [a for a in all_accts if a.get("enabled", 1)]
+        sleeping = [a for a in all_accts if not a.get("enabled", 1) and (a.get("kind") or "muse") == "muse"]
         sem = asyncio.Semaphore(4)
-        results = await asyncio.gather(*(self._ping_one(a, sem) for a in accounts))
+        results = await asyncio.gather(*(self._ping_one(a, sem) for a in enabled))
+        if sleeping:
+            sleep_sem = asyncio.Semaphore(2)
+            await asyncio.gather(*(self._refresh_sleeping_auth_once(a, sleep_sem) for a in sleeping))
         return sum(1 for ok in results if ok)

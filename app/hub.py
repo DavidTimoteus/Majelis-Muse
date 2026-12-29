@@ -457,11 +457,41 @@ class MuseHub:
             return self.secrets.decrypt(bytes(enc), f"acct-proxy:{aid}".encode("utf-8"))
         return str(account_row.get("proxy_url") or "")
 
+    def resolve_sso_jar(self, account_row: dict) -> list[dict[str, Any]]:
+        enc = account_row.get("encrypted_sso_jar")
+        if not enc:
+            return []
+        try:
+            import json as _j
+            from app.muse_cookies import normalize_sso_jar
+            data = _j.loads(self.secrets.decrypt(bytes(enc), f"acct-jar:{account_row['id']}".encode("utf-8")))
+            return normalize_sso_jar(data) if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def profile_dir_for_account(self, account_id: str) -> Path:
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", str(account_id or "default"))[:64]
+        return db.DB_FILE.parent / "browser_profiles" / safe
+
     def _make_cookie_saver(self, account_id: str) -> Callable[[str], None]:
         def _save(updated_cookie: str) -> None:
             ct = self.secrets.encrypt(updated_cookie, f"acct:{account_id}".encode("utf-8"))
             with db.get_db() as conn:
                 db.update_account_secret(conn, account_id, ct, mask_cookies(updated_cookie))
+        return _save
+
+    def _make_sso_saver(self, account_id: str) -> Callable[[str, list[dict[str, Any]]], None]:
+        def _save(updated_cookie: str, updated_jar: list[dict[str, Any]]) -> None:
+            import json as _j
+            ct = self.secrets.encrypt(updated_cookie, f"acct:{account_id}".encode("utf-8"))
+            ct_jar = (
+                self.secrets.encrypt(_j.dumps(updated_jar, ensure_ascii=False), f"acct-jar:{account_id}".encode("utf-8"))
+                if updated_jar else None
+            )
+            with db.get_db() as conn:
+                db.update_account_secret(conn, account_id, ct, mask_cookies(updated_cookie))
+                if ct_jar is not None:
+                    db.update_account_sso_jar(conn, account_id, ct_jar)
         return _save
 
     def _evict_idle_clients_if_needed(self, *, keep_id: str) -> None:
@@ -644,6 +674,9 @@ class MuseHub:
                 vm_id=account_row.get("vm_id") or "",
                 proxy_url=proxy_url,
                 on_cookie_refresh=self._make_cookie_saver(aid),
+                sso_jar=self.resolve_sso_jar(account_row),
+                profile_dir=self.profile_dir_for_account(aid),
+                on_sso_refresh=self._make_sso_saver(aid),
             )
         self._clients[aid] = client
         self._client_last_used[aid] = _t.monotonic()

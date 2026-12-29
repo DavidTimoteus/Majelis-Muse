@@ -23,7 +23,7 @@ from app.avatar_utils import delete_avatar_files
 from app.events import bus
 from app.hub import MuseHub, QueueFullError
 from app.keepalive import SessionKeepalive
-from app.muse_cookies import CookieParseError, mask_cookies, parse_cookies
+from app.muse_cookies import CookieParseError, mask_cookies, parse_cookies, parse_cookies_with_jar
 from app.muse_login import BrowserLoginError, BrowserLoginManager
 from app.proxy_utils import is_masked_proxy, mask_proxy_url, normalize_proxy_url
 from app.routes_agent_ops import bind_ops_hub
@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
         await HUB.aclose()
 
 
-APP_VERSION = "10.2.1"
+APP_VERSION = "10.2.2"
 app = FastAPI(title="Majelis Muse Studio", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(StudioSecurityMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -327,6 +327,13 @@ def get_accounts() -> dict:
         return {"accounts": db.list_accounts(conn), "avatars": list(db.AVATAR_STYLES)}
 
 
+def _persist_sso_jar(conn, account_id: str, sso_jar: list[dict] | None) -> None:
+    if not sso_jar:
+        return
+    ct_jar = HUB.secrets.encrypt(json.dumps(sso_jar, ensure_ascii=False), f"acct-jar:{account_id}".encode("utf-8"))
+    db.update_account_sso_jar(conn, account_id, ct_jar)
+
+
 def _resolve_account_proxy(
     raw_proxy: str, existing: dict | None, account_id: str
 ) -> tuple[str, bytes | None]:
@@ -349,9 +356,10 @@ async def save_account(payload: MuseAccountIn) -> dict:
         existing = db.get_account(conn, payload.id) if payload.id else None
         secret = (payload.secret or "").strip()
         hint = existing["hint"] if existing else ""
+        sso_jar_list: list[dict] = []
         if secret:
             try:
-                secret = parse_cookies(secret)
+                secret, sso_jar_list = parse_cookies_with_jar(secret)
             except CookieParseError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             hint = mask_cookies(secret)
@@ -379,6 +387,7 @@ async def save_account(payload: MuseAccountIn) -> dict:
                 enabled=payload.enabled,
                 linked_email=payload.linked_email,
             )
+            _persist_sso_jar(conn, aid, sso_jar_list)
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai.") from exc
     await HUB.drop_client(aid)
@@ -434,6 +443,36 @@ async def muse_login_start(payload: LoginStartIn) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _save_completed_login(payload: LoginCompleteIn, res: dict, cookies: str) -> str:
+    chosen_proxy = (payload.proxy_url or "").strip() or str(res.get("proxy_url") or "")
+    norm_proxy = _validate_proxy(chosen_proxy)
+    aid = f"muse-{uuid.uuid4().hex[:12]}"
+    ciphertext = HUB.secrets.encrypt(cookies, f"acct:{aid}".encode("utf-8"))
+    enc_proxy = HUB.secrets.encrypt(norm_proxy, f"acct-proxy:{aid}".encode("utf-8")) if norm_proxy else None
+    sso_jar_list = res.get("sso_jar") if isinstance(res.get("sso_jar"), list) else []
+    with db.get_db() as conn:
+        try:
+            aid = db.upsert_account(
+                conn,
+                account_id=aid,
+                name=payload.name,
+                ciphertext=ciphertext,
+                desk_role=payload.desk_role,
+                role_prompt=payload.role_prompt,
+                avatar_style=payload.avatar_style,
+                proxy_url=mask_proxy_url(norm_proxy) if norm_proxy else "",
+                encrypted_proxy=enc_proxy,
+                hint=mask_cookies(cookies),
+                enabled=True,
+                status="online",
+                linked_email=str(res.get("email") or "").strip() or None,
+            )
+            _persist_sso_jar(conn, aid, sso_jar_list)
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai. Ganti nama lalu klik Selesaikan lagi.") from exc
+    return aid
+
+
 @app.post("/api/muse/login/complete")
 async def muse_login_complete(payload: LoginCompleteIn) -> dict:
     with db.get_db() as conn:
@@ -461,30 +500,7 @@ async def muse_login_complete(payload: LoginCompleteIn) -> dict:
     except CookieParseError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    chosen_proxy = (payload.proxy_url or "").strip() or str(res.get("proxy_url") or "")
-    norm_proxy = _validate_proxy(chosen_proxy)
-    aid = f"muse-{uuid.uuid4().hex[:12]}"
-    ciphertext = HUB.secrets.encrypt(cookies, f"acct:{aid}".encode("utf-8"))
-    enc_proxy = HUB.secrets.encrypt(norm_proxy, f"acct-proxy:{aid}".encode("utf-8")) if norm_proxy else None
-    with db.get_db() as conn:
-        try:
-            aid = db.upsert_account(
-                conn,
-                account_id=aid,
-                name=payload.name,
-                ciphertext=ciphertext,
-                desk_role=payload.desk_role,
-                role_prompt=payload.role_prompt,
-                avatar_style=payload.avatar_style,
-                proxy_url=mask_proxy_url(norm_proxy) if norm_proxy else "",
-                encrypted_proxy=enc_proxy,
-                hint=mask_cookies(cookies),
-                enabled=True,
-                status="online",
-                linked_email=str(res.get("email") or "").strip() or None,
-            )
-        except sqlite3.IntegrityError as exc:
-            raise HTTPException(status_code=409, detail="Nama agen Muse sudah dipakai. Ganti nama lalu klik Selesaikan lagi.") from exc
+    aid = _save_completed_login(payload, res, cookies)
     LOGIN_MANAGER.consume_completed(payload.session_id)
     HUB.schedule_avatar_sync(aid)
     bus.publish("accounts.changed", {"account_id": aid})

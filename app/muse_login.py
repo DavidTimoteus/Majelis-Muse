@@ -14,8 +14,10 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from app.muse_cookies import extract_muse_header_from_jar, is_allowed_sso_domain, normalize_sso_jar
 from app.proxy_utils import (
     Socks5AuthBridge,
     detect_region_lock_text,
@@ -116,19 +118,13 @@ class _LoginSession:
     bridge: Socks5AuthBridge | None = None
 
 
+def extract_sso_cookie_jar(cookies: Iterable[dict]) -> list[dict[str, Any]]:
+    raw = [c for c in cookies if isinstance(c, dict) and is_allowed_sso_domain(str(c.get("domain") or ""))]
+    return normalize_sso_jar(raw)
+
+
 def _extract_muse_cookies(cookies: Iterable[dict]) -> str:
-    pairs: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for c in cookies:
-        name = str(c.get("name") or "").strip()
-        value = str(c.get("value") or "")
-        domain = str(c.get("domain") or "").lower().lstrip(".")
-        if not name or name in seen:
-            continue
-        if domain == "muse.ai" or domain.endswith(".muse.ai"):
-            seen.add(name)
-            pairs.append((name, value))
-    return "; ".join(f"{k}={v}" for k, v in pairs)
+    return extract_muse_header_from_jar(extract_sso_cookie_jar(cookies))
 
 
 def detect_secondary_stage(hint: str, current_stage: str, *, has_password_input: bool = False) -> tuple[str, str] | None:
@@ -388,11 +384,12 @@ class BrowserLoginManager:
         start_wait = time.monotonic()
         deadline = start_wait + 45.0
         while time.monotonic() < deadline:
-            raw = _extract_muse_cookies(await sess.context.cookies())
+            jar = extract_sso_cookie_jar(await sess.context.cookies())
+            raw = extract_muse_header_from_jar(jar)
             if "hatch_sess=" in raw:
                 used_proxy = sess.proxy_url
                 used_email = sess.email
-                done_payload = {"done": True, "cookies": raw, "proxy_url": used_proxy, "email": used_email}
+                done_payload = {"done": True, "cookies": raw, "sso_jar": jar, "proxy_url": used_proxy, "email": used_email}
                 self._completed_cache[session_id] = (time.monotonic(), dict(done_payload))
                 await self.cancel(session_id)
                 return done_payload
@@ -469,3 +466,71 @@ class BrowserLoginManager:
             self._sweeper.cancel()
         for sid in list(self._sessions.keys()):
             await self.cancel(sid)
+
+
+async def _poll_profile_cookies(ctx: Any, timeout_seconds: float) -> tuple[str, list[dict[str, Any]]] | None:
+    deadline = time.monotonic() + min(8.0, timeout_seconds)
+    while time.monotonic() < deadline:
+        jar = extract_sso_cookie_jar(await ctx.cookies())
+        hdr = extract_muse_header_from_jar(jar)
+        if "hatch_sess=" in hdr:
+            return hdr, jar
+        await asyncio.sleep(0.6)
+    return None
+
+
+async def _close_profile_resources(ctx: Any, pw: Any, bridge: Socks5AuthBridge | None) -> None:
+    for obj, method in ((ctx, "close"), (pw, "stop"), (bridge, "close")):
+        if obj is None:
+            continue
+        try:
+            await getattr(obj, method)()
+        except Exception:
+            pass
+
+
+async def _open_persistent_ctx(profile_dir: Path, proxy_url: str, region: str) -> tuple[Any, Any, Socks5AuthBridge | None]:
+    from playwright.async_api import async_playwright
+
+    norm_proxy = normalize_proxy_url(proxy_url) if (proxy_url or "").strip() else ""
+    proxy_cfg, needs_bridge = parse_playwright_proxy(norm_proxy)
+    bridge = Socks5AuthBridge(norm_proxy) if needs_bridge else None
+    if bridge is not None:
+        proxy_cfg = {"server": await bridge.start()}
+    pw = await async_playwright().start()
+    launch_kw: dict[str, Any] = {
+        "headless": True,
+        "args": ["--disable-blink-features=AutomationControlled", "--no-first-run"],
+        "viewport": {"width": 1280, "height": 800},
+    }
+    if proxy_cfg:
+        tz, loc = region_to_browser_profile(region or "US")
+        launch_kw.update(proxy=proxy_cfg, timezone_id=tz, locale=loc)
+    ctx = await pw.chromium.launch_persistent_context(str(profile_dir), **launch_kw)
+    return ctx, pw, bridge
+
+
+async def refresh_from_persistent_profile(
+    profile_dir: Path,
+    *,
+    proxy_url: str = "",
+    region: str = "US",
+    timeout_seconds: float = 12.0,
+) -> tuple[str, list[dict[str, Any]]] | None:
+    """Headlessly open one account's persistent Chromium profile to let AYMH silently refresh cookies."""
+    if not profile_dir.is_dir():
+        return None
+    bridge: Socks5AuthBridge | None = None
+    pw: Any = None
+    ctx: Any = None
+    try:
+        ctx, pw, bridge = await _open_persistent_ctx(profile_dir, proxy_url, region)
+        await ctx.add_init_script(WEBDRIVER_INIT)
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+        await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=int(timeout_seconds * 1000))
+        return await _poll_profile_cookies(ctx, timeout_seconds)
+    except Exception as exc:
+        log.debug("persistent profile refresh failed: %s", sanitize_error_text(str(exc)))
+        return None
+    finally:
+        await _close_profile_resources(ctx, pw, bridge)

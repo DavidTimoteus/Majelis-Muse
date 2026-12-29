@@ -112,11 +112,24 @@ function notifyBackendCookieSynced(accountId) {
     req.end();
 }
 
+const SSO_DOMAIN_SUFFIXES = ["muse.ai", "meta.com", "facebook.com", "instagram.com"];
+
+function isAllowedSsoDomain(domain) {
+    const d = String(domain || "").trim().toLowerCase().replace(/^\.+/, "");
+    if (!d) return false;
+    return SSO_DOMAIN_SUFFIXES.some((s) => d === s || d.endsWith(`.${s}`));
+}
+
+async function collectPartitionSsoCookies(ses) {
+    const all = await ses.cookies.get({});
+    return (all || []).filter((c) => c && isAllowedSsoDomain(c.domain) && c.value && c.value.toLowerCase() !== "deleted");
+}
+
 async function syncCookiesFromPartition(accountId) {
     const partition = safePartitionName(accountId);
     const ses = session.fromPartition(partition);
-    const cookies = await ses.cookies.get({ domain: "muse.ai" });
-    if (!cookies || !cookies.length) return { ok: true, changed: false, cookie_count: 0 };
+    const cookies = await collectPartitionSsoCookies(ses);
+    if (!cookies.length) return { ok: true, changed: false, cookie_count: 0 };
     const result = await runCookieImport(accountId, cookies);
     if (result && result.changed) notifyBackendCookieSynced(accountId);
     return result || { ok: false, changed: false };
@@ -135,7 +148,7 @@ function bindCookieAutoSync(ses, partition, accountId) {
     if (cookieWatchersBound.has(partition)) return;
     cookieWatchersBound.add(partition);
     ses.cookies.on("changed", (_ev, cookie) => {
-        if (!cookie || !String(cookie.domain || "").toLowerCase().includes("muse.ai")) return;
+        if (!cookie || !isAllowedSsoDomain(cookie.domain)) return;
         const prev = cookieSyncTimers.get(partition);
         if (prev) clearTimeout(prev);
         const timer = setTimeout(() => {
@@ -186,8 +199,13 @@ async function applyPartitionProxy(ses, partition, px, cookieCount) {
     });
 }
 
-async function seedPartitionCookies(ses, cookies) {
+async function seedPartitionCookies(ses, cookies, existing = null) {
+    const present = new Set(
+        (existing || []).map((c) => `${c.name}|${String(c.domain || "").toLowerCase().replace(/^\.+/, "")}`),
+    );
     for (const c of (cookies || [])) {
+        const dom = String(c.domain || new URL(c.url).hostname || "muse.ai").toLowerCase().replace(/^\.+/, "");
+        if (present.has(`${c.name}|${dom}`)) continue;
         try {
             await ses.cookies.set(c);
         } catch (_) {
@@ -210,7 +228,12 @@ async function applyAccountPartition(accountId, forceReload = false) {
         timezone: payload.timezone || "",
         accept_language: payload.accept_language || "",
     });
-    await seedPartitionCookies(ses, cookies);
+    const existing = forceReload ? [] : await collectPartitionSsoCookies(ses);
+    const hasFreshMuse = existing.some((c) => c.name === "hatch_sess" && String(c.domain || "").includes("muse.ai"));
+    if (hasFreshMuse) {
+        await runCookieImport(accountId, existing).catch(() => {});
+    }
+    await seedPartitionCookies(ses, cookies, hasFreshMuse ? existing : []);
     bindPartitionLocaleHeader(ses, partition, payload.accept_language || "");
     bindCookieAutoSync(ses, partition, accountId);
     preparedPartitions.add(partition);

@@ -395,6 +395,7 @@ def init_db() -> None:
         _ensure_column(conn, "accounts", "desk_role", "TEXT NOT NULL DEFAULT 'Agen Muse'")
         _ensure_column(conn, "accounts", "avatar_style", "TEXT NOT NULL DEFAULT 'cat'")
         _ensure_column(conn, "accounts", "encrypted_proxy", "BLOB")
+        _ensure_column(conn, "accounts", "encrypted_sso_jar", "BLOB")
         _ensure_column(conn, "accounts", "last_exit_ip", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "accounts", "last_exit_country", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "rooms", "brief", "TEXT NOT NULL DEFAULT ''")
@@ -618,6 +619,13 @@ def update_account_secret(conn: sqlite3.Connection, account_id: str, ciphertext:
     conn.execute(
         "UPDATE accounts SET encrypted_secret = ?, hint = ?, updated_at = ? WHERE id = ?",
         (ciphertext, hint[:120], now_iso(), account_id),
+    )
+
+
+def update_account_sso_jar(conn: sqlite3.Connection, account_id: str, ciphertext: bytes | None) -> None:
+    conn.execute(
+        "UPDATE accounts SET encrypted_sso_jar = ?, updated_at = ? WHERE id = ?",
+        (ciphertext, now_iso(), account_id),
     )
 
 
